@@ -895,7 +895,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "WorkerObserveCompletion",
-            description: "Report how a worker's session ended so the control plane can classify it: finish_reason \"error\", or \"unknown\" with zero output tokens, marks the worker failed with a provider error; anything else marks it finished.",
+            description: "Report how the session of a worker with a prompt in flight (prompt_accepted or running) ended, so the control plane can classify it: finish_reason \"error\", or \"unknown\" with zero output tokens, marks the worker failed with a provider error; anything else marks it finished. Workers in any other state are rejected.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -906,7 +906,8 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "required": ["worker_id", "finish_reason", "tokens_output"],
                 "additionalProperties": false
             }),
-            required_permission: PermissionMode::ReadOnly,
+            // Ends the worker's lane like WorkerTerminate, so it needs the same mode.
+            required_permission: PermissionMode::DangerFullAccess,
         },
         ToolSpec {
             name: "WorkerResolveTrust",
@@ -5725,6 +5726,64 @@ mod tests {
         )
         .expect_err("unknown worker should fail");
         assert!(missing.contains("worker not found"));
+    }
+
+    #[test]
+    fn worker_observe_completion_needs_the_same_mode_as_terminate() {
+        let permission_of = |name: &str| {
+            mvp_tool_specs()
+                .into_iter()
+                .find(|spec| spec.name == name)
+                .unwrap_or_else(|| panic!("{name} should be registered"))
+                .required_permission
+        };
+        assert_eq!(
+            permission_of("WorkerObserveCompletion"),
+            PermissionMode::DangerFullAccess
+        );
+        assert_eq!(
+            permission_of("WorkerObserveCompletion"),
+            permission_of("WorkerTerminate")
+        );
+
+        // A failed worker cannot be relabelled as finished through the tool.
+        let created: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "WorkerCreate",
+                &json!({ "cwd": "/tmp/repo/worker-relabel" }),
+            )
+            .expect("WorkerCreate should succeed"),
+        )
+        .expect("json");
+        let worker_id = created["worker_id"].as_str().expect("worker id");
+        execute_tool(
+            "WorkerObserve",
+            &json!({ "worker_id": worker_id, "screen_text": "Ready for input\n>" }),
+        )
+        .expect("worker should become ready");
+        execute_tool(
+            "WorkerSendPrompt",
+            &json!({ "worker_id": worker_id, "prompt": "Run the suite" }),
+        )
+        .expect("prompt send should succeed");
+        execute_tool(
+            "WorkerObserveCompletion",
+            &json!({ "worker_id": worker_id, "finish_reason": "error", "tokens_output": 0 }),
+        )
+        .expect("provider failure should be classified");
+        let relabel = execute_tool(
+            "WorkerObserveCompletion",
+            &json!({ "worker_id": worker_id, "finish_reason": "stop", "tokens_output": 5 }),
+        )
+        .expect_err("a failed worker must not be relabelled");
+        assert!(relabel.contains("current status: failed"), "{relabel}");
+        let current: serde_json::Value = serde_json::from_str(
+            &execute_tool("WorkerGet", &json!({ "worker_id": worker_id }))
+                .expect("WorkerGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(current["status"], "failed");
+        assert_eq!(current["last_error"]["kind"], "provider");
     }
 
     #[test]

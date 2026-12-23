@@ -409,6 +409,10 @@ impl WorkerRegistry {
 
     /// Classify session completion and transition worker to appropriate terminal state.
     /// Detects degraded completions (finish="unknown" with zero tokens) as provider failures.
+    ///
+    /// Only a worker with a prompt in flight (`PromptAccepted` or `Running`)
+    /// can complete; anything else is rejected, so a finished or failed
+    /// worker cannot be relabelled and a booting one cannot be ended here.
     pub fn observe_completion(
         &self,
         worker_id: &str,
@@ -420,6 +424,16 @@ impl WorkerRegistry {
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+
+        if !matches!(
+            worker.status,
+            WorkerStatus::PromptAccepted | WorkerStatus::Running
+        ) {
+            return Err(format!(
+                "worker {worker_id} has no prompt in flight to complete; current status: {}",
+                worker.status
+            ));
+        }
 
         // Detect degraded completion: finish=unknown with zero output is provider failure
         let is_provider_failure =
@@ -970,6 +984,64 @@ mod tests {
             .events
             .iter()
             .any(|event| event.kind == WorkerEventKind::Finished));
+    }
+
+    #[test]
+    fn observe_completion_only_applies_to_a_worker_running_a_prompt() {
+        let registry = WorkerRegistry::new();
+
+        let spawning = registry.create("/tmp/repo-u", &[], true);
+        assert!(registry
+            .observe_completion(&spawning.worker_id, "stop", 5)
+            .expect_err("a booting worker has nothing to complete")
+            .contains("current status: spawning"));
+        let ready = registry
+            .observe(&spawning.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+        assert_eq!(ready.status, WorkerStatus::ReadyForPrompt);
+        assert!(registry
+            .observe_completion(&spawning.worker_id, "stop", 5)
+            .is_err());
+        assert_eq!(
+            registry.get(&spawning.worker_id).expect("worker").status,
+            WorkerStatus::ReadyForPrompt
+        );
+
+        // A classified failure cannot be relabelled as a clean finish.
+        let failed = ready_worker_with_prompt(&registry, "/tmp/repo-v", "Run tests");
+        registry
+            .observe_completion(&failed.worker_id, "error", 0)
+            .expect("completion of a sent prompt should succeed");
+        assert!(registry
+            .observe_completion(&failed.worker_id, "stop", 5)
+            .is_err());
+        let still_failed = registry.get(&failed.worker_id).expect("worker");
+        assert_eq!(still_failed.status, WorkerStatus::Failed);
+        assert_eq!(
+            still_failed.last_error.expect("provider error kept").kind,
+            WorkerFailureKind::Provider
+        );
+
+        let finished = ready_worker_with_prompt(&registry, "/tmp/repo-w", "Run tests");
+        registry
+            .terminate(&finished.worker_id)
+            .expect("terminate should succeed");
+        assert!(registry
+            .observe_completion(&finished.worker_id, "error", 0)
+            .is_err());
+        assert_eq!(
+            registry.get(&finished.worker_id).expect("worker").status,
+            WorkerStatus::Finished
+        );
+
+        let running = ready_worker_with_prompt(&registry, "/tmp/repo-x", "Run tests");
+        registry
+            .observe(&running.worker_id, "> Run tests\nThinking…")
+            .expect("observe should succeed");
+        let done = registry
+            .observe_completion(&running.worker_id, "stop", 12)
+            .expect("a running worker can complete");
+        assert_eq!(done.status, WorkerStatus::Finished);
     }
 
     fn ready_worker_with_prompt(registry: &WorkerRegistry, cwd: &str, prompt: &str) -> Worker {
