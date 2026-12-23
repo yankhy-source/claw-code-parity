@@ -12,6 +12,11 @@ pub enum BranchFreshness {
         ahead: usize,
         behind: usize,
     },
+    /// Freshness could not be determined (git failed, unknown or invalid ref,
+    /// not a repository). Never treated as fresh.
+    Unknown {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +53,10 @@ pub enum StaleBranchAction {
     MergeForward,
 }
 
+/// Compare `branch` against `main_ref` in the repository at `repo_path`.
 #[must_use]
-pub fn check_freshness(branch: &str, main_ref: &str) -> BranchFreshness {
-    check_freshness_in(branch, main_ref, Path::new("."))
+pub fn check_freshness(branch: &str, main_ref: &str, repo_path: &Path) -> BranchFreshness {
+    check_freshness_in(branch, main_ref, repo_path)
 }
 
 #[must_use]
@@ -93,6 +99,19 @@ pub fn apply_policy(freshness: &BranchFreshness, policy: StaleBranchPolicy) -> S
             StaleBranchPolicy::AutoRebase => StaleBranchAction::Rebase,
             StaleBranchPolicy::AutoMergeForward => StaleBranchAction::MergeForward,
         },
+        // Fail closed: without a verdict nothing is rebased or merged.
+        BranchFreshness::Unknown { reason } => match policy {
+            StaleBranchPolicy::WarnOnly => StaleBranchAction::Warn {
+                message: format!("Branch freshness against main is unknown: {reason}"),
+            },
+            StaleBranchPolicy::Block
+            | StaleBranchPolicy::AutoRebase
+            | StaleBranchPolicy::AutoMergeForward => StaleBranchAction::Block {
+                message: format!(
+                    "Branch freshness against main could not be determined ({reason}); refusing to proceed automatically."
+                ),
+            },
+        },
     }
 }
 
@@ -101,51 +120,88 @@ pub(crate) fn check_freshness_in(
     main_ref: &str,
     repo_path: &Path,
 ) -> BranchFreshness {
-    let behind = rev_list_count(main_ref, branch, repo_path);
-    let ahead = rev_list_count(branch, main_ref, repo_path);
+    try_check_freshness(branch, main_ref, repo_path)
+        .unwrap_or_else(|reason| BranchFreshness::Unknown { reason })
+}
+
+fn try_check_freshness(
+    branch: &str,
+    main_ref: &str,
+    repo_path: &Path,
+) -> Result<BranchFreshness, String> {
+    validate_ref(branch)?;
+    validate_ref(main_ref)?;
+    let behind = rev_list_count(main_ref, branch, repo_path)?;
+    let ahead = rev_list_count(branch, main_ref, repo_path)?;
 
     if behind == 0 {
-        return BranchFreshness::Fresh;
+        return Ok(BranchFreshness::Fresh);
     }
 
     if ahead > 0 {
-        return BranchFreshness::Diverged { ahead, behind };
+        return Ok(BranchFreshness::Diverged { ahead, behind });
     }
 
-    let missing_fixes = missing_fix_subjects(main_ref, branch, repo_path);
-    BranchFreshness::Stale {
+    let missing_fixes = missing_fix_subjects(main_ref, branch, repo_path)?;
+    Ok(BranchFreshness::Stale {
         commits_behind: behind,
         missing_fixes,
-    }
+    })
 }
 
-fn rev_list_count(a: &str, b: &str, repo_path: &Path) -> usize {
-    let output = Command::new("git")
-        .args(["rev-list", "--count", &format!("{b}..{a}")])
-        .current_dir(repo_path)
-        .output();
-    match output {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .trim()
-            .parse::<usize>()
-            .unwrap_or(0),
-        _ => 0,
+/// Refs are spliced into `<b>..<a>` ranges, so they must not look like
+/// options or carry their own range syntax.
+fn validate_ref(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.contains("..")
+        || name.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("invalid git ref name: {name:?}"));
     }
+    Ok(())
 }
 
-fn missing_fix_subjects(a: &str, b: &str, repo_path: &Path) -> Vec<String> {
+fn rev_list_count(a: &str, b: &str, repo_path: &Path) -> Result<usize, String> {
+    let range = format!("{b}..{a}");
+    let stdout = run_git(
+        repo_path,
+        &["rev-list", "--count", "--end-of-options", &range, "--"],
+    )?;
+    stdout
+        .trim()
+        .parse::<usize>()
+        .map_err(|error| format!("unexpected `git rev-list --count {range}` output: {error}"))
+}
+
+fn missing_fix_subjects(a: &str, b: &str, repo_path: &Path) -> Result<Vec<String>, String> {
+    let range = format!("{b}..{a}");
+    let stdout = run_git(
+        repo_path,
+        &["log", "--format=%s", "--end-of-options", &range, "--"],
+    )?;
+    Ok(stdout
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect())
+}
+
+fn run_git(repo_path: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
-        .args(["log", "--format=%s", &format!("{b}..{a}")])
+        .args(args)
         .current_dir(repo_path)
-        .output();
-    match output {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect(),
-        _ => Vec::new(),
+        .output()
+        .map_err(|error| format!("failed to run git in {}: {error}", repo_path.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`git {}` failed in {}: {}",
+            args.join(" "),
+            repo_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -385,6 +441,115 @@ mod tests {
                 assert!(message.contains("3 commit(s) ahead"));
                 assert!(message.contains("1 commit(s) behind"));
             }
+            other => panic!("expected Warn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn git_failure_reports_unknown_instead_of_fresh() {
+        let root = temp_dir();
+        init_repo(&root);
+
+        // given: the branch does not exist, so git fails
+        // when
+        let freshness = check_freshness_in("no-such-branch", "main", &root);
+
+        // then
+        match freshness {
+            BranchFreshness::Unknown { reason } => {
+                assert!(reason.contains("git rev-list"), "reason: {reason}");
+            }
+            other => panic!("expected Unknown, got {other:?}"),
+        }
+
+        let outside = temp_dir();
+        fs::create_dir_all(&outside).expect("create non-repo dir");
+        assert!(matches!(
+            check_freshness_in("main", "main", &outside.join("missing")),
+            BranchFreshness::Unknown { .. }
+        ));
+
+        fs::remove_dir_all(&root).expect("cleanup");
+        fs::remove_dir_all(&outside).expect("cleanup");
+    }
+
+    #[test]
+    fn public_check_runs_in_the_given_repository() {
+        let root = temp_dir();
+        init_repo(&root);
+
+        // given: a stale topic branch that only exists in `root`
+        run(&root, &["checkout", "-b", "topic-only-in-temp-repo"]);
+        run(&root, &["checkout", "main"]);
+        commit_file(&root, "fix.txt", "fix: only in temp repo");
+
+        // when
+        let freshness = check_freshness("topic-only-in-temp-repo", "main", &root);
+
+        // then
+        assert_eq!(
+            freshness,
+            BranchFreshness::Stale {
+                commits_behind: 1,
+                missing_fixes: vec!["fix: only in temp repo".to_string()],
+            }
+        );
+
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn option_like_or_range_refs_are_rejected() {
+        let root = temp_dir();
+        init_repo(&root);
+        run(&root, &["checkout", "-b", "topic"]);
+
+        for bad in ["--all", "-n1", "main..topic", "", "has space"] {
+            // when
+            let as_branch = check_freshness_in(bad, "main", &root);
+            let as_main = check_freshness_in("topic", bad, &root);
+
+            // then
+            for freshness in [as_branch, as_main] {
+                match freshness {
+                    BranchFreshness::Unknown { reason } => {
+                        assert!(reason.contains("invalid git ref"), "reason: {reason}");
+                    }
+                    other => panic!("expected Unknown for {bad:?}, got {other:?}"),
+                }
+            }
+        }
+
+        // A file named like the branch must not turn the ref into a path.
+        fs::write(root.join("topic"), "not a ref\n").expect("write decoy file");
+        assert_eq!(
+            check_freshness_in("topic", "main", &root),
+            BranchFreshness::Fresh
+        );
+
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn unknown_freshness_fails_closed_for_automatic_policies() {
+        // given
+        let freshness = BranchFreshness::Unknown {
+            reason: "git exploded".to_string(),
+        };
+
+        // when / then
+        for policy in [
+            StaleBranchPolicy::Block,
+            StaleBranchPolicy::AutoRebase,
+            StaleBranchPolicy::AutoMergeForward,
+        ] {
+            match apply_policy(&freshness, policy) {
+                StaleBranchAction::Block { message } => assert!(message.contains("git exploded")),
+                other => panic!("expected Block for {policy:?}, got {other:?}"),
+            }
+        }
+        match apply_policy(&freshness, StaleBranchPolicy::WarnOnly) {
+            StaleBranchAction::Warn { message } => assert!(message.contains("unknown")),
             other => panic!("expected Warn, got {other:?}"),
         }
     }
