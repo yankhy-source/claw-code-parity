@@ -837,6 +837,29 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_shorter_than_the_spinner_label_clears_the_label() {
+        let renderer = TerminalRenderer::new();
+        let theme = *renderer.color_theme();
+        let mut terminal = Vec::new();
+        let mut spinner = Spinner::new();
+        spinner
+            .tick("Thinking...", &theme, &mut terminal)
+            .expect("tick succeeds");
+        {
+            let mut out = SpinnerClearingWriter::new(&mut terminal);
+            let mut state = MarkdownStreamState::default();
+            assert_eq!(state.push(&renderer, "OK."), None);
+            let answer = state.flush(&renderer).expect("pending text");
+            write!(out, "{answer}").expect("write answer");
+        }
+        spinner
+            .finish("Done", &theme, &mut terminal)
+            .expect("finish succeeds");
+
+        assert_eq!(screen(&terminal), vec!["OK.", "✔ Done"]);
+    }
+
+    #[test]
     fn stream_chunks_keep_block_separators_and_end_their_last_line() {
         let renderer = TerminalRenderer::new();
         let mut state = MarkdownStreamState::default();
