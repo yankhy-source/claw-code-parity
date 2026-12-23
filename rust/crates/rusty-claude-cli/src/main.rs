@@ -92,6 +92,10 @@ type AllowedToolSet = BTreeSet<String>;
 
 fn main() {
     if let Err(error) = run() {
+        if is_turn_cancelled(error.as_ref()) {
+            eprintln!("{error}");
+            std::process::exit(130);
+        }
         let message = error.to_string();
         if message.contains("`claw --help`") {
             eprintln!("error: {message}");
@@ -1580,8 +1584,17 @@ fn run_repl(
 
 /// A failed slash command or turn must not end the REPL: the session in `LiveCli` is still the
 /// last good one, so report the error and keep reading input.
-fn report_repl_error(error: &dyn std::error::Error) {
-    eprintln!("error: {error}");
+fn report_repl_error(error: &(dyn std::error::Error + 'static)) {
+    // A cancelled turn was already reported by the spinner line.
+    if !is_turn_cancelled(error) {
+        eprintln!("error: {error}");
+    }
+}
+
+fn is_turn_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<RuntimeError>()
+        .is_some_and(RuntimeError::is_cancelled)
 }
 
 #[derive(Debug, Clone)]
@@ -1624,6 +1637,8 @@ struct RuntimeMcpState {
 
 struct BuiltRuntime {
     runtime: Option<ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>>,
+    /// Shared by the conversation loop, the API client and the tools of this runtime's turns.
+    abort_signal: runtime::HookAbortSignal,
     plugin_registry: PluginRegistry,
     plugins_active: bool,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
@@ -1633,11 +1648,13 @@ struct BuiltRuntime {
 impl BuiltRuntime {
     fn new(
         runtime: ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>,
+        abort_signal: runtime::HookAbortSignal,
         plugin_registry: PluginRegistry,
         mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     ) -> Self {
         Self {
             runtime: Some(runtime),
+            abort_signal,
             plugin_registry,
             plugins_active: true,
             mcp_state,
@@ -1645,13 +1662,8 @@ impl BuiltRuntime {
         }
     }
 
-    fn with_hook_abort_signal(mut self, hook_abort_signal: runtime::HookAbortSignal) -> Self {
-        let runtime = self
-            .runtime
-            .take()
-            .expect("runtime should exist before installing hook abort signal");
-        self.runtime = Some(runtime.with_hook_abort_signal(hook_abort_signal));
-        self
+    fn abort_signal(&self) -> runtime::HookAbortSignal {
+        self.abort_signal.clone()
     }
 
     fn shutdown_plugins(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -1973,6 +1985,29 @@ fn mcp_annotation_flag(tool: &McpTool, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnInterrupt {
+    /// First Ctrl-C of a turn: cancel the turn and return to the prompt.
+    Cancel,
+    /// Ctrl-C again while the cancelled turn is still winding down: quit.
+    Exit,
+}
+
+fn turn_interrupt_action(
+    interrupts: usize,
+    abort_signal: &runtime::HookAbortSignal,
+) -> TurnInterrupt {
+    if interrupts <= 1 {
+        abort_signal.abort();
+        TurnInterrupt::Cancel
+    } else {
+        TurnInterrupt::Exit
+    }
+}
+
+/// Watches for Ctrl-C while a turn runs. Once Tokio's handler is installed it replaces the
+/// default SIGINT action for the whole process, so this monitor is what gives Ctrl-C an effect
+/// during a turn: the first one cancels it, a second one quits.
 struct HookAbortMonitor {
     stop_tx: Option<Sender<()>>,
     join_handle: Option<JoinHandle<()>>,
@@ -1989,17 +2024,30 @@ impl HookAbortMonitor {
             };
 
             runtime.block_on(async move {
-                let wait_for_stop = tokio::task::spawn_blocking(move || {
+                let mut wait_for_stop = tokio::task::spawn_blocking(move || {
                     let _ = stop_rx.recv();
                 });
+                let mut interrupts = 0;
 
-                tokio::select! {
-                    result = tokio::signal::ctrl_c() => {
-                        if result.is_ok() {
-                            abort_signal.abort();
+                loop {
+                    tokio::select! {
+                        result = tokio::signal::ctrl_c() => {
+                            if result.is_err() {
+                                break;
+                            }
+                            interrupts += 1;
+                            match turn_interrupt_action(interrupts, &abort_signal) {
+                                TurnInterrupt::Cancel => eprintln!(
+                                    "\n⏹ Cancelling the turn… press Ctrl-C again to quit"
+                                ),
+                                TurnInterrupt::Exit => {
+                                    eprintln!();
+                                    std::process::exit(130);
+                                }
+                            }
                         }
+                        _ = &mut wait_for_stop => break,
                     }
-                    _ = wait_for_stop => {}
                 }
             });
         })
@@ -2120,7 +2168,6 @@ impl LiveCli {
         &self,
         emit_output: bool,
     ) -> Result<(BuiltRuntime, HookAbortMonitor), Box<dyn std::error::Error>> {
-        let hook_abort_signal = runtime::HookAbortSignal::new();
         let runtime = build_runtime(
             self.runtime.session().clone(),
             &self.session.id,
@@ -2131,9 +2178,8 @@ impl LiveCli {
             self.allowed_tools.clone(),
             self.permission_mode,
             None,
-        )?
-        .with_hook_abort_signal(hook_abort_signal.clone());
-        let hook_abort_monitor = HookAbortMonitor::spawn(hook_abort_signal);
+        )?;
+        let hook_abort_monitor = HookAbortMonitor::spawn(runtime.abort_signal());
 
         Ok((runtime, hook_abort_monitor))
     }
@@ -2174,6 +2220,15 @@ impl LiveCli {
                 self.persist_session()?;
                 Ok(())
             }
+            Err(error) if error.is_cancelled() => {
+                spinner.fail(
+                    "⏹ Turn cancelled",
+                    TerminalRenderer::new().color_theme(),
+                    &mut stdout,
+                )?;
+                self.keep_cancelled_turn(runtime)?;
+                Err(Box::new(error))
+            }
             Err(error) => {
                 runtime.shutdown_plugins()?;
                 spinner.fail(
@@ -2184,6 +2239,16 @@ impl LiveCli {
                 Err(Box::new(error))
             }
         }
+    }
+
+    /// A cancelled turn keeps what it did so far (the prompt, finished tool calls): the runtime
+    /// answered every tool use before stopping, so its session is valid to continue from.
+    fn keep_cancelled_turn(
+        &mut self,
+        runtime: BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.replace_runtime(runtime)?;
+        self.persist_session()
     }
 
     fn run_turn_with_output(
@@ -2202,7 +2267,14 @@ impl LiveCli {
         let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
-        let summary = result?;
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(error) if error.is_cancelled() => {
+                self.keep_cancelled_turn(runtime)?;
+                return Err(Box::new(error));
+            }
+            Err(error) => return Err(Box::new(error)),
+        };
         self.replace_runtime(runtime)?;
         self.persist_session()?;
         println!(
@@ -3108,6 +3180,7 @@ fn render_repl_help() -> String {
         "  Up/Down              Navigate prompt history".to_string(),
         "  Tab                  Complete commands, modes, and recent sessions".to_string(),
         "  Ctrl-C               Clear input (or exit on empty prompt)".to_string(),
+        "  Ctrl-C during a turn Cancel the turn (press again to quit)".to_string(),
         "  Shift+Enter/Ctrl+J   Insert a newline".to_string(),
         "  Auto-save            .claw/sessions/<session-id>.jsonl".to_string(),
         "  Resume latest        /resume latest".to_string(),
@@ -4447,6 +4520,7 @@ fn build_runtime_with_plugin_state(
     plugin_registry.initialize()?;
     let policy = permission_policy(permission_mode, &feature_config, &tool_registry)
         .map_err(std::io::Error::other)?;
+    let abort_signal = runtime::HookAbortSignal::new();
     let mut runtime = ConversationRuntime::new_with_features(
         session,
         AnthropicRuntimeClient::new(
@@ -4457,6 +4531,7 @@ fn build_runtime_with_plugin_state(
             allowed_tools.clone(),
             tool_registry.clone(),
             progress_reporter,
+            abort_signal.clone(),
         )?,
         CliToolExecutor::new(
             allowed_tools.clone(),
@@ -4468,10 +4543,16 @@ fn build_runtime_with_plugin_state(
         system_prompt,
         &feature_config,
     );
+    runtime = runtime.with_hook_abort_signal(abort_signal.clone());
     if emit_output {
         runtime = runtime.with_hook_progress_reporter(Box::new(CliHookProgressReporter));
     }
-    Ok(BuiltRuntime::new(runtime, plugin_registry, mcp_state))
+    Ok(BuiltRuntime::new(
+        runtime,
+        abort_signal,
+        plugin_registry,
+        mcp_state,
+    ))
 }
 
 struct CliHookProgressReporter;
@@ -4565,9 +4646,11 @@ struct AnthropicRuntimeClient {
     allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
     progress_reporter: Option<InternalPromptProgressReporter>,
+    abort_signal: runtime::HookAbortSignal,
 }
 
 impl AnthropicRuntimeClient {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         session_id: &str,
         model: String,
@@ -4576,6 +4659,7 @@ impl AnthropicRuntimeClient {
         allowed_tools: Option<AllowedToolSet>,
         tool_registry: GlobalToolRegistry,
         progress_reporter: Option<InternalPromptProgressReporter>,
+        abort_signal: runtime::HookAbortSignal,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
@@ -4588,6 +4672,7 @@ impl AnthropicRuntimeClient {
             allowed_tools,
             tool_registry,
             progress_reporter,
+            abort_signal,
         })
     }
 }
@@ -4620,12 +4705,15 @@ impl ApiClient for AnthropicRuntimeClient {
             stream: true,
         };
 
+        let abort_signal = self.abort_signal.clone();
         self.runtime.block_on(async {
-            let mut stream = self
-                .client
-                .stream_message(&message_request)
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+            // Ctrl-C cancels the request while it waits for the first byte or between events.
+            let mut stream = tokio::select! {
+                stream = self.client.stream_message(&message_request) => {
+                    stream.map_err(|error| RuntimeError::new(error.to_string()))?
+                }
+                () = abort_signal.aborted() => return Err(RuntimeError::cancelled()),
+            };
             let mut stdout = SpinnerClearingWriter::new(io::stdout());
             let mut sink = io::sink();
             let out: &mut dyn Write = if self.emit_output {
@@ -4639,11 +4727,22 @@ impl ApiClient for AnthropicRuntimeClient {
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
 
-            while let Some(event) = stream
-                .next_event()
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?
-            {
+            loop {
+                let next = tokio::select! {
+                    next = stream.next_event() => {
+                        next.map_err(|error| RuntimeError::new(error.to_string()))?
+                    }
+                    () = abort_signal.aborted() => {
+                        if let Some(rendered) = markdown_stream.flush(&renderer) {
+                            let _ = write!(out, "{rendered}");
+                        }
+                        let _ = out.flush();
+                        return Err(RuntimeError::cancelled());
+                    }
+                };
+                let Some(event) = next else {
+                    break;
+                };
                 match event {
                     ApiStreamEvent::MessageStart(start) => {
                         for block in start.message.content {
@@ -4731,14 +4830,16 @@ impl ApiClient for AnthropicRuntimeClient {
                 return Ok(events);
             }
 
-            let response = self
-                .client
-                .send_message(&MessageRequest {
-                    stream: false,
-                    ..message_request.clone()
-                })
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+            let fallback_request = MessageRequest {
+                stream: false,
+                ..message_request.clone()
+            };
+            let response = tokio::select! {
+                response = self.client.send_message(&fallback_request) => {
+                    response.map_err(|error| RuntimeError::new(error.to_string()))?
+                }
+                () = abort_signal.aborted() => return Err(RuntimeError::cancelled()),
+            };
             let mut events = response_to_events(response, out)?;
             push_prompt_cache_record(&self.client, &mut events);
             Ok(events)
@@ -7326,6 +7427,7 @@ UU conflicted.rs",
         assert!(help.contains("Up/Down"));
         assert!(help.contains("Tab"));
         assert!(help.contains("Shift+Enter/Ctrl+J"));
+        assert!(help.contains("Ctrl-C during a turn Cancel the turn (press again to quit)"));
     }
 
     #[test]
@@ -7940,8 +8042,11 @@ fn write_mcp_server_fixture(script_path: &Path) {
 
 #[cfg(test)]
 mod sandbox_report_tests {
-    use super::{format_sandbox_report, HookAbortMonitor};
-    use runtime::HookAbortSignal;
+    use super::{
+        format_sandbox_report, is_turn_cancelled, turn_interrupt_action, HookAbortMonitor,
+        TurnInterrupt,
+    };
+    use runtime::{HookAbortSignal, RuntimeError};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -7991,5 +8096,22 @@ mod sandbox_report_tests {
         monitor.stop();
 
         assert!(abort_signal.is_aborted());
+    }
+
+    #[test]
+    fn first_ctrl_c_cancels_the_turn_and_a_second_one_quits() {
+        let abort_signal = HookAbortSignal::new();
+
+        assert_eq!(
+            turn_interrupt_action(1, &abort_signal),
+            TurnInterrupt::Cancel
+        );
+        assert!(abort_signal.is_aborted());
+        assert_eq!(turn_interrupt_action(2, &abort_signal), TurnInterrupt::Exit);
+
+        let cancelled: Box<dyn std::error::Error> = Box::new(RuntimeError::cancelled());
+        let failed: Box<dyn std::error::Error> = Box::new(RuntimeError::new("boom"));
+        assert!(is_turn_cancelled(cancelled.as_ref()));
+        assert!(!is_turn_cancelled(failed.as_ref()));
     }
 }

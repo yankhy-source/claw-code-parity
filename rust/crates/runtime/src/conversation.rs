@@ -8,7 +8,9 @@ use crate::compact::{
     compact_session, estimate_session_tokens, CompactionConfig, CompactionResult,
 };
 use crate::config::RuntimeFeatureConfig;
-use crate::hooks::{HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner};
+use crate::hooks::{
+    with_tool_abort_signal, HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner,
+};
 use crate::permissions::{
     PermissionContext, PermissionOutcome, PermissionPolicy, PermissionPrompter,
 };
@@ -79,6 +81,7 @@ impl std::error::Error for ToolError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeError {
     message: String,
+    cancelled: bool,
 }
 
 impl RuntimeError {
@@ -86,9 +89,27 @@ impl RuntimeError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            cancelled: false,
         }
     }
+
+    /// The turn was stopped through its abort signal (Ctrl-C), not by a failure.
+    #[must_use]
+    pub fn cancelled() -> Self {
+        Self {
+            message: TURN_CANCELLED_MESSAGE.to_string(),
+            cancelled: true,
+        }
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
 }
+
+const TURN_CANCELLED_MESSAGE: &str = "turn cancelled by user";
+const TOOL_CANCELLED_MESSAGE: &str = "tool call cancelled by user before it ran";
 
 impl Display for RuntimeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -307,6 +328,13 @@ where
 
         loop {
             iterations += 1;
+            // Cancelled between requests (or while the tools of the last response ran): the
+            // session is consistent, every tool use already has its result.
+            if self.hook_abort_signal.is_aborted() {
+                let error = RuntimeError::cancelled();
+                self.record_turn_failed(iterations, &error);
+                return Err(error);
+            }
             if iterations > self.max_iterations {
                 let error = RuntimeError::new(
                     "conversation loop exceeded the maximum number of iterations",
@@ -366,6 +394,21 @@ where
             }
 
             for (tool_use_id, tool_name, input) in pending_tool_uses {
+                if self.hook_abort_signal.is_aborted() {
+                    // Answer the remaining tool uses so the saved session stays valid.
+                    let result_message = ConversationMessage::tool_result(
+                        tool_use_id,
+                        tool_name,
+                        TOOL_CANCELLED_MESSAGE.to_string(),
+                        true,
+                    );
+                    self.session
+                        .push_message(result_message.clone())
+                        .map_err(|error| RuntimeError::new(error.to_string()))?;
+                    self.record_tool_finished(iterations, &result_message);
+                    tool_results.push(result_message);
+                    continue;
+                }
                 let pre_hook_result = self.run_pre_tool_use_hook(&tool_name, &input);
                 let effective_input = pre_hook_result
                     .updated_input()
@@ -415,8 +458,11 @@ where
                 let result_message = match permission_outcome {
                     PermissionOutcome::Allow => {
                         self.record_tool_started(iterations, &tool_name);
+                        let tool_executor = &mut self.tool_executor;
                         let (mut output, mut is_error) =
-                            match self.tool_executor.execute(&tool_name, &effective_input) {
+                            match with_tool_abort_signal(&self.hook_abort_signal, || {
+                                tool_executor.execute(&tool_name, &effective_input)
+                            }) {
                                 Ok(output) => (output, false),
                                 Err(error) => (error.to_string(), true),
                             };
@@ -939,6 +985,75 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn abort_signal_cancels_the_turn_and_answers_the_remaining_tool_uses() {
+        struct TwoToolsOnce {
+            calls: usize,
+        }
+        impl ApiClient for TwoToolsOnce {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                assert_eq!(
+                    self.calls, 1,
+                    "a cancelled turn must not send another request"
+                );
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "add".to_string(),
+                        input: "2,2".to_string(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "tool-2".to_string(),
+                        name: "add".to_string(),
+                        input: "3,3".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executed_in_tool = Arc::clone(&executed);
+        // Ctrl-C arrives while the first tool runs; the tool sees the turn's signal.
+        let tool_executor = StaticToolExecutor::new().register("add", move |_input| {
+            executed_in_tool.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::current_tool_abort_signal()
+                .expect("tools run with the turn's abort signal")
+                .abort();
+            Ok("4".to_string())
+        });
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TwoToolsOnce { calls: 0 },
+            tool_executor,
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+        );
+
+        let error = runtime
+            .run_turn("add twice", Some(&mut PromptAllowOnce))
+            .expect_err("the turn should be cancelled");
+
+        assert!(error.is_cancelled(), "{error}");
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 4, "{messages:#?}");
+        assert!(matches!(
+            &messages[2].blocks[0],
+            ContentBlock::ToolResult { is_error: false, output, .. } if output == "4"
+        ));
+        assert!(matches!(
+            &messages[3].blocks[0],
+            ContentBlock::ToolResult { is_error: true, tool_use_id, output, .. }
+                if tool_use_id == "tool-2" && output.contains("cancelled")
+        ));
+        assert!(!RuntimeError::new("boom").is_cancelled());
     }
 
     #[test]
