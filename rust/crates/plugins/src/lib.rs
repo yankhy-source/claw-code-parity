@@ -321,7 +321,9 @@ impl PluginTool {
             .env("CLAWD_PLUGIN_NAME", &self.plugin_name)
             .env("CLAWD_TOOL_NAME", &self.definition.name);
         // Same contract as the hook runner: a single oversized environment entry makes
-        // spawn fail with E2BIG, so large inputs go to stdin only and are flagged.
+        // spawn fail with E2BIG, so large inputs go to stdin only and are flagged. The
+        // 32 KiB cap (not the ~128 KiB kernel limit) leaves room for the rest of the
+        // environment; tools that read only the env var must read stdin above it.
         if input_json.len() <= hooks::MAX_HOOK_ENV_PAYLOAD_BYTES {
             process.env("CLAWD_TOOL_INPUT", &input_json);
         } else {
