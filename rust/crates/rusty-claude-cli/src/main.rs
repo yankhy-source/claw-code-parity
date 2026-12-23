@@ -2167,6 +2167,7 @@ impl LiveCli {
     fn prepare_turn_runtime(
         &self,
         emit_output: bool,
+        permission_mode: PermissionMode,
     ) -> Result<(BuiltRuntime, HookAbortMonitor), Box<dyn std::error::Error>> {
         let runtime = build_runtime(
             self.runtime.session().clone(),
@@ -2176,7 +2177,7 @@ impl LiveCli {
             true,
             emit_output,
             self.allowed_tools.clone(),
-            self.permission_mode,
+            permission_mode,
             None,
         )?;
         let hook_abort_monitor = HookAbortMonitor::spawn(runtime.abort_signal());
@@ -2191,7 +2192,15 @@ impl LiveCli {
     }
 
     fn run_turn(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(true)?;
+        self.run_turn_in_mode(input, self.permission_mode)
+    }
+
+    fn run_turn_in_mode(
+        &mut self,
+        input: &str,
+        permission_mode: PermissionMode,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(true, permission_mode)?;
         let mut spinner = Spinner::new();
         let mut stdout = io::stdout();
         spinner.tick(
@@ -2199,7 +2208,7 @@ impl LiveCli {
             TerminalRenderer::new().color_theme(),
             &mut stdout,
         )?;
-        let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
+        let mut permission_prompter = CliPermissionPrompter::new(permission_mode);
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
         match result {
@@ -2283,7 +2292,8 @@ impl LiveCli {
     }
 
     fn run_prompt_json(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
+        let (mut runtime, hook_abort_monitor) =
+            self.prepare_turn_runtime(false, self.permission_mode)?;
         let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
@@ -2919,16 +2929,23 @@ impl LiveCli {
 
     // The workflow commands below expand to a prompt template and run as a normal turn: the
     // model does the work with the session's tools, under the usual permission prompts, and the
-    // turn streams, can be cancelled with Ctrl-C and is saved like any other.
+    // turn streams, can be cancelled with Ctrl-C and is saved like any other. /bughunter and
+    // /ultraplan only inspect, so their turn runs read-only.
 
     fn run_bughunter(&mut self, scope: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_bughunter_report(scope));
-        self.run_turn(&bughunter_prompt(scope))
+        self.run_turn_in_mode(
+            &bughunter_prompt(scope),
+            inspection_permission_mode(self.permission_mode),
+        )
     }
 
     fn run_ultraplan(&mut self, task: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_ultraplan_report(task));
-        self.run_turn(&ultraplan_prompt(task))
+        self.run_turn_in_mode(
+            &ultraplan_prompt(task),
+            inspection_permission_mode(self.permission_mode),
+        )
     }
 
     fn run_teleport(target: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
@@ -3869,6 +3886,20 @@ fn validate_no_args(
     Ok(())
 }
 
+/// Mode of the turn of a workflow command that only inspects the workspace (/bughunter,
+/// /ultraplan): read-only whatever the session's mode, so the model cannot change files or run
+/// commands even in danger-full-access. `prompt` stays as it is: it already asks before every
+/// tool call, including reads and web fetches that read-only would allow without asking.
+fn inspection_permission_mode(session_mode: PermissionMode) -> PermissionMode {
+    match session_mode {
+        PermissionMode::Prompt => PermissionMode::Prompt,
+        PermissionMode::ReadOnly
+        | PermissionMode::WorkspaceWrite
+        | PermissionMode::DangerFullAccess
+        | PermissionMode::Allow => PermissionMode::ReadOnly,
+    }
+}
+
 fn bughunter_prompt(scope: Option<&str>) -> String {
     format!(
         "You are running the /bughunter command.\nScope: {}\n\nInspect the scope for likely bugs \
@@ -3907,7 +3938,8 @@ fn pr_prompt(branch: &str, context: Option<&str>) -> String {
 Inspect the branch with `git log` and `git diff` against its base branch, then draft a pull \
 request: a title and a markdown body with a summary, the changes and how they were tested. \
 Only if the user's context asks you to create it and the `gh` CLI is available, create it with \
-`gh pr create`; otherwise print the draft.",
+`gh pr create`; otherwise print the draft. Do not run `git push` unless the user's context asks \
+you to push.",
         context.unwrap_or("none")
     )
 }
@@ -7031,10 +7063,31 @@ mod tests {
         let pr = super::pr_prompt("feature/ux", Some("ready for review"));
         assert!(pr.contains("\nBranch: feature/ux\nContext from the user: ready for review\n"));
         assert!(pr.contains("`gh pr create`") && pr.contains("otherwise print the draft"));
+        assert!(pr.contains("Do not run `git push` unless the user's context asks you to push."));
 
         let issue = super::issue_prompt(None);
         assert!(issue.contains("\nContext from the user: none\n"));
         assert!(issue.contains("`gh issue create`") && issue.contains("otherwise print the draft"));
+    }
+
+    #[test]
+    fn inspection_commands_run_read_only_unless_every_tool_call_is_asked_anyway() {
+        for mode in [
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+            PermissionMode::DangerFullAccess,
+            PermissionMode::Allow,
+        ] {
+            assert_eq!(
+                super::inspection_permission_mode(mode),
+                PermissionMode::ReadOnly,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            super::inspection_permission_mode(PermissionMode::Prompt),
+            PermissionMode::Prompt
+        );
     }
 
     #[test]

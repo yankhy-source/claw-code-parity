@@ -88,6 +88,62 @@ fn workflow_slash_commands_run_their_prompt_through_the_model() {
     );
 }
 
+#[test]
+fn inspection_commands_cannot_change_files_even_in_danger_full_access() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime should build");
+    let server = runtime
+        .block_on(MockAnthropicService::spawn())
+        .expect("mock service should start");
+    // The mock answers this scenario with a write_file tool use for generated/output.txt.
+    let scenario = format!("{SCENARIO_PREFIX}write_file_allowed");
+
+    for command in ["/bughunter", "/ultraplan"] {
+        let root = unique_temp_dir("inspection-read-only");
+        for dir in ["project", "config-home", "home"] {
+            fs::create_dir_all(root.join(dir)).expect("workspace dir should exist");
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_claw"))
+            .current_dir(root.join("project"))
+            .env_clear()
+            .env("ANTHROPIC_API_KEY", "test-workflow-key")
+            .env("ANTHROPIC_BASE_URL", server.base_url())
+            .env("CLAW_CONFIG_HOME", root.join("config-home"))
+            .env("HOME", root.join("home"))
+            .env("NO_COLOR", "1")
+            .env("PATH", "/usr/bin:/bin")
+            .args(["--permission-mode", "danger-full-access"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("claw should launch");
+        child
+            .stdin
+            .take()
+            .expect("stdin should be piped")
+            .write_all(format!("{command} {scenario}\n/exit\n").as_bytes())
+            .expect("stdin should write");
+        let output = child.wait_with_output().expect("claw should finish");
+        let written = root
+            .join("project")
+            .join("generated")
+            .join("output.txt")
+            .exists();
+        let _ = fs::remove_dir_all(&root);
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{command}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !written,
+            "{command} let the model write a file\nstdout:\n{stdout}"
+        );
+    }
+}
+
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
