@@ -2635,7 +2635,7 @@ impl LiveCli {
             return Ok(false);
         };
 
-        let handle = resolve_session_reference(&session_ref)?;
+        let handle = resolve_session_reference_excluding(&session_ref, Some(&self.session.id))?;
         let session = Session::load_from_path(&handle.path)?;
         let message_count = session.messages.len();
         let session_id = session.session_id.clone();
@@ -2735,7 +2735,7 @@ impl LiveCli {
                     println!("Usage: /session switch <session-id>");
                     return Ok(false);
                 };
-                let handle = resolve_session_reference(target)?;
+                let handle = resolve_session_reference_excluding(target, Some(&self.session.id))?;
                 let session = Session::load_from_path(&handle.path)?;
                 let message_count = session.messages.len();
                 let session_id = session.session_id.clone();
@@ -2966,11 +2966,20 @@ fn create_managed_session_handle(
 }
 
 fn resolve_session_reference(reference: &str) -> Result<SessionHandle, Box<dyn std::error::Error>> {
+    resolve_session_reference_excluding(reference, None)
+}
+
+/// Like [`resolve_session_reference`], but the `latest` alias never picks `active_session_id`:
+/// the REPL saves its own (still empty) session at startup, which is always the newest file.
+fn resolve_session_reference_excluding(
+    reference: &str,
+    active_session_id: Option<&str>,
+) -> Result<SessionHandle, Box<dyn std::error::Error>> {
     if SESSION_REFERENCE_ALIASES
         .iter()
         .any(|alias| reference.eq_ignore_ascii_case(alias))
     {
-        let latest = latest_managed_session()?;
+        let latest = latest_managed_session(active_session_id)?;
         return Ok(SessionHandle {
             id: latest.id,
             path: latest.path,
@@ -3075,10 +3084,13 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
     Ok(sessions)
 }
 
-fn latest_managed_session() -> Result<ManagedSessionSummary, Box<dyn std::error::Error>> {
+/// The newest session worth resuming: one with messages that is not the active session.
+fn latest_managed_session(
+    active_session_id: Option<&str>,
+) -> Result<ManagedSessionSummary, Box<dyn std::error::Error>> {
     list_managed_sessions()?
         .into_iter()
-        .next()
+        .find(|session| session.message_count > 0 && Some(session.id.as_str()) != active_session_id)
         .ok_or_else(|| format_no_managed_sessions().into())
 }
 
@@ -3090,7 +3102,7 @@ fn format_missing_session_reference(reference: &str) -> String {
 
 fn format_no_managed_sessions() -> String {
     format!(
-        "no managed sessions found in .claw/sessions/\nStart `claw` to create a session, then rerun with `--resume {LATEST_SESSION_REFERENCE}`."
+        "no resumable sessions found in .claw/sessions/ (sessions without messages and the current one are skipped)\nStart `claw` to create a session, then rerun with `--resume {LATEST_SESSION_REFERENCE}`."
     )
 }
 
@@ -7240,16 +7252,17 @@ UU conflicted.rs",
         let previous = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(&workspace).expect("switch cwd");
 
+        // Sessions need a message to count as resumable (empty ones are skipped).
         let older = create_managed_session_handle("session-older").expect("older handle");
-        Session::new()
-            .with_persistence_path(older.path.clone())
-            .save_to_path(&older.path)
+        let mut older_session = Session::new().with_persistence_path(older.path.clone());
+        older_session
+            .push_user_text("older work")
             .expect("older session should save");
         std::thread::sleep(Duration::from_millis(20));
         let newer = create_managed_session_handle("session-newer").expect("newer handle");
-        Session::new()
-            .with_persistence_path(newer.path.clone())
-            .save_to_path(&newer.path)
+        let mut newer_session = Session::new().with_persistence_path(newer.path.clone());
+        newer_session
+            .push_user_text("newer work")
             .expect("newer session should save");
 
         let resolved = resolve_session_reference("latest").expect("latest session should resolve");
@@ -7263,6 +7276,76 @@ UU conflicted.rs",
 
         std::env::set_current_dir(previous).expect("restore cwd");
         std::fs::remove_dir_all(workspace).expect("workspace should clean up");
+    }
+
+    #[test]
+    fn resume_latest_skips_the_fresh_current_session_and_empty_sessions() {
+        let _guard = env_lock();
+        std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-resume-latest");
+        let root = temp_workspace("resume-latest-skips-current");
+        let workspace = root.join("project");
+        std::fs::create_dir_all(&workspace).expect("workspace should create");
+        let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+
+        let outcome = with_current_dir(&workspace, || {
+            let earlier = create_managed_session_handle("session-earlier").expect("handle");
+            let mut earlier_session = Session::new().with_persistence_path(earlier.path.clone());
+            earlier_session
+                .push_user_text("pick me up again")
+                .expect("earlier session should save");
+            let earlier_id = earlier_session.session_id.clone();
+            std::thread::sleep(Duration::from_millis(20));
+            // A REPL that was opened and closed without a prompt leaves an empty session behind.
+            let abandoned = create_managed_session_handle("session-abandoned").expect("handle");
+            Session::new()
+                .with_persistence_path(abandoned.path.clone())
+                .save_to_path(&abandoned.path)
+                .expect("abandoned session should save");
+            std::thread::sleep(Duration::from_millis(20));
+            let from_cli = resolve_session_reference("latest").map(|handle| handle.path);
+
+            // The REPL saves its own empty session at startup; it is now the newest file.
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let fresh_id = cli.session.id.clone();
+            cli.handle_repl_command(SlashCommand::Resume {
+                session_path: Some("latest".to_string()),
+            })
+            .expect("/resume latest should succeed");
+            (
+                earlier.path,
+                earlier_id,
+                from_cli,
+                fresh_id,
+                cli.session.id.clone(),
+                cli.runtime.session().messages.len(),
+            )
+        });
+
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(root);
+        let (earlier_path, earlier_id, from_cli, fresh_id, resumed_id, messages) = outcome;
+        assert_eq!(
+            from_cli.expect("latest should resolve"),
+            earlier_path,
+            "`--resume latest` should skip the empty session"
+        );
+        assert_ne!(
+            resumed_id, fresh_id,
+            "/resume latest reopened the new session"
+        );
+        assert_eq!(resumed_id, earlier_id);
+        assert_eq!(messages, 1);
     }
 
     #[test]
