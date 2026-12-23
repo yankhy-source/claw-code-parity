@@ -178,7 +178,7 @@ impl SandboxConfig {
 
 impl FilesystemIsolationMode {
     /// `Off` < `AllowList` (workspace plus listed mounts) < `WorkspaceOnly`.
-    fn strictness(self) -> u8 {
+    pub(crate) fn strictness(self) -> u8 {
         match self {
             Self::Off => 0,
             Self::AllowList => 1,

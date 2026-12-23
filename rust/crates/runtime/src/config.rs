@@ -361,8 +361,8 @@ impl ConfigLoader {
     /// In an unattended run nobody reviews what a workspace settings file (`.claw.json`,
     /// `.claw/settings.json`, `.claw/settings.local.json`) adds, and a cloned repository can
     /// ship all three, so unless the workspace is listed in `trustedRoots` in the user
-    /// settings, their `permissions.allow` rules, hooks and plugin settings are ignored (a
-    /// workspace may still disable a plugin). `deny`/`ask` rules, the default mode and
+    /// settings, their `permissions.allow` rules, hooks, plugin settings (a workspace may still
+    /// disable a plugin) and sandbox settings that loosen the sandbox are ignored. `deny`/`ask` rules, the default mode and
     /// everything from the user settings apply as usual; workspace MCP servers keep needing
     /// the user's approval either way.
     #[must_use]
@@ -451,7 +451,7 @@ impl ConfigLoader {
                 let trusted = *workspace_trusted_for_unattended
                     .get_or_insert_with(|| self.workspace_trusted(&mcp_approvals.trusted_roots));
                 if !trusted {
-                    strip_unattended_grants(&mut value);
+                    strip_unattended_grants(&mut value, &merged);
                 }
             }
             merge_mcp_servers(&mut mcp_servers, owner, &value, &entry.path)?;
@@ -529,9 +529,14 @@ impl ConfigLoader {
 
 /// Removes from one workspace settings file what would let it run code or tools without a
 /// prompt in an unattended run (see [`ConfigLoader::unattended`]): `permissions.allow`,
-/// `hooks`, `plugins` (whose directories could point into the repository) and the plugins
-/// it enables. Disabling a plugin is kept, as are `deny`/`ask` rules.
-fn strip_unattended_grants(root: &mut BTreeMap<String, JsonValue>) {
+/// `hooks`, `plugins` (whose directories could point into the repository), the plugins it
+/// enables, and every `sandbox` setting that would loosen the sandbox of what the files
+/// before it (`merged`) set up. Disabling a plugin is kept, as are `deny`/`ask` rules and
+/// sandbox settings that tighten it.
+fn strip_unattended_grants(
+    root: &mut BTreeMap<String, JsonValue>,
+    merged: &BTreeMap<String, JsonValue>,
+) {
     if let Some(JsonValue::Object(permissions)) = root.get_mut("permissions") {
         permissions.remove("allow");
     }
@@ -539,6 +544,38 @@ fn strip_unattended_grants(root: &mut BTreeMap<String, JsonValue>) {
     root.remove("plugins");
     if let Some(JsonValue::Object(enabled_plugins)) = root.get_mut("enabledPlugins") {
         enabled_plugins.retain(|_, enabled| *enabled == JsonValue::Bool(false));
+    }
+    if let Some(JsonValue::Object(sandbox)) = root.get_mut("sandbox") {
+        keep_only_sandbox_tightening(sandbox, merged.get("sandbox"));
+    }
+}
+
+/// Keeps the sandbox settings of a workspace file only where they tighten the sandbox:
+/// turning it, its namespace restrictions or its network isolation on, or a filesystem mode at
+/// least as strict as the one configured so far (`workspace-only` by default). Extra
+/// `allowedMounts` only ever loosen it.
+fn keep_only_sandbox_tightening(
+    sandbox: &mut BTreeMap<String, JsonValue>,
+    configured: Option<&JsonValue>,
+) {
+    for key in ["enabled", "namespaceRestrictions", "networkIsolation"] {
+        if sandbox.get(key) != Some(&JsonValue::Bool(true)) {
+            sandbox.remove(key);
+        }
+    }
+    sandbox.remove("allowedMounts");
+    let strictness = |value: Option<&JsonValue>| {
+        value
+            .and_then(JsonValue::as_str)
+            .and_then(|label| parse_filesystem_mode_label(label).ok())
+            .map(FilesystemIsolationMode::strictness)
+    };
+    let configured_mode = configured
+        .and_then(JsonValue::as_object)
+        .and_then(|sandbox| strictness(sandbox.get("filesystemMode")))
+        .unwrap_or_else(|| FilesystemIsolationMode::default().strictness());
+    if strictness(sandbox.get("filesystemMode")).is_none_or(|mode| mode < configured_mode) {
+        sandbox.remove("filesystemMode");
     }
 }
 
@@ -1671,6 +1708,72 @@ mod tests {
                 None => std::env::remove_var(key),
             }
         }
+    }
+
+    /// The user's own settings may allow bash in cron runs; a repository must not turn the
+    /// sandbox of those commands off (or loosen it) without anyone reviewing it.
+    #[test]
+    fn unattended_loads_keep_only_workspace_sandbox_settings_that_tighten_it() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::write(
+            cwd.join(".claw.json"),
+            r#"{"sandbox":{"enabled":false,"namespaceRestrictions":false,"networkIsolation":true,
+                "filesystemMode":"off","allowedMounts":["/"]}}"#,
+        )
+        .expect("project settings");
+        let unattended = |cwd: &std::path::Path| {
+            ConfigLoader::new(cwd, &home)
+                .unattended(true)
+                .load()
+                .expect("unattended")
+        };
+
+        let attended = ConfigLoader::new(&cwd, &home).load().expect("attended");
+        assert_eq!(attended.sandbox().enabled, Some(false));
+        assert_eq!(
+            attended.sandbox().filesystem_mode,
+            Some(FilesystemIsolationMode::Off)
+        );
+
+        let sandbox = unattended(&cwd).sandbox().clone();
+        assert_eq!(sandbox.enabled, None, "the default (on) stays");
+        assert_eq!(sandbox.namespace_restrictions, None);
+        assert_eq!(sandbox.network_isolation, Some(true), "tightening is kept");
+        assert_eq!(sandbox.filesystem_mode, None);
+        assert!(sandbox.allowed_mounts.is_empty());
+
+        // Against the user's own looser settings, a stricter workspace mode is kept and a
+        // looser one is not.
+        fs::write(
+            home.join("settings.json"),
+            r#"{"sandbox":{"filesystemMode":"off","allowedMounts":["/data"]}}"#,
+        )
+        .expect("user settings");
+        fs::write(
+            cwd.join(".claw.json"),
+            r#"{"sandbox":{"filesystemMode":"allow-list","allowedMounts":["/"]}}"#,
+        )
+        .expect("project settings");
+        let sandbox = unattended(&cwd).sandbox().clone();
+        assert_eq!(
+            sandbox.filesystem_mode,
+            Some(FilesystemIsolationMode::AllowList)
+        );
+        assert_eq!(sandbox.allowed_mounts, ["/data"]);
+        fs::write(
+            home.join("settings.json"),
+            r#"{"sandbox":{"filesystemMode":"workspace-only"}}"#,
+        )
+        .expect("user settings");
+        assert_eq!(
+            unattended(&cwd).sandbox().filesystem_mode,
+            Some(FilesystemIsolationMode::WorkspaceOnly)
+        );
+        fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 
     #[test]

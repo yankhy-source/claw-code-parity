@@ -824,6 +824,10 @@ pub enum CronDueOutcome {
     Busy,
     /// Deleted, disabled, edited or run by another process between listing and claiming it.
     AlreadyHandled,
+    /// Not run: claiming it failed because a store file could not be read or written (for
+    /// example a `crons.json` that a `git pull` left with conflict markers during an earlier
+    /// entry's run). The other entries still run.
+    StoreError(String),
     Ran {
         since: u64,
         permission_mode: PermissionMode,
@@ -1142,12 +1146,21 @@ impl CronStore {
                 CronDue::Unapproved { changed } => CronDueOutcome::Unapproved { changed },
                 CronDue::InvalidSchedule(error) => CronDueOutcome::InvalidSchedule(error),
                 CronDue::NotDue { next, clock_skew } => {
-                    if clock_skew {
-                        self.repair_clock_skew(&entry.job.cron_id, now)?;
+                    let repaired = if clock_skew {
+                        self.repair_clock_skew(&entry.job.cron_id, now)
+                    } else {
+                        Ok(())
+                    };
+                    match repaired {
+                        Ok(()) => CronDueOutcome::NotDue { next, clock_skew },
+                        Err(error) => CronDueOutcome::StoreError(error.to_string()),
                     }
-                    CronDueOutcome::NotDue { next, clock_skew }
                 }
-                CronDue::Due { .. } => self.run_one(&entry.job.cron_id, policy, clock, runner)?,
+                // One entry's store error must not lose the reports of the entries that ran
+                // before it, nor keep the later ones from running.
+                CronDue::Due { .. } => self
+                    .run_one(&entry.job.cron_id, policy, clock, runner)
+                    .unwrap_or_else(|error| CronDueOutcome::StoreError(error.to_string())),
             };
             reports.push(CronDueReport { entry, outcome });
         }
@@ -1200,7 +1213,7 @@ impl CronStore {
         let started = Instant::now();
         let result = runner(&job, permission_mode);
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (status, error, message) = match result {
+        let (mut status, mut error, message) = match result {
             Ok(message) => (CronRunStatus::Ok, None, Some(message)),
             Err(error) => (
                 CronRunStatus::Error,
@@ -1208,7 +1221,9 @@ impl CronStore {
                 None,
             ),
         };
-        self.update(|_, state| {
+        // Only the state is rewritten, so the result is recorded even when `crons.json` changed
+        // into something unreadable while the turn ran.
+        let recorded = self.update_state(|state| {
             if let Some(run_state) = state.entries.get_mut(cron_id) {
                 run_state.last_status = Some(status);
                 run_state.last_error.clone_from(&error);
@@ -1216,7 +1231,16 @@ impl CronStore {
                 run_state.run_count += 1;
             }
             Ok(())
-        })?;
+        });
+        if let Err(record_error) = recorded {
+            // The report still carries the turn's result; the state keeps `running`, which
+            // `claw cron list` shows as interrupted once the run lock is released.
+            status = CronRunStatus::Error;
+            let turn = error.map_or_else(String::new, |error| format!("{error}; "));
+            error = Some(format!(
+                "{turn}the turn finished, but its result could not be recorded: {record_error}"
+            ));
+        }
         drop(run_lock);
         Ok(CronDueOutcome::Ran {
             since,
@@ -1232,7 +1256,7 @@ impl CronStore {
     /// Moves a future `last_run` or approval time back to `now`, so that the entry resumes its
     /// schedule from now instead of waiting for the clock to catch up.
     fn repair_clock_skew(&self, cron_id: &str, now: u64) -> Result<(), CronStoreError> {
-        self.update(|_, state| {
+        self.update_state(|state| {
             if let Some(run_state) = state.entries.get_mut(cron_id) {
                 if let Some(last_run) = run_state.last_run.as_mut() {
                     *last_run = (*last_run).min(now);
@@ -1260,6 +1284,22 @@ impl CronStore {
         if file != original_file {
             self.save_definitions(&file)?;
         }
+        if state != original_state {
+            self.save_state(&mut state)?;
+        }
+        Ok(result)
+    }
+
+    /// Read-modify-write of the state alone under the store lock, for changes that do not
+    /// depend on the definitions (recording a run's result).
+    fn update_state<T>(
+        &self,
+        apply: impl FnOnce(&mut CronStateFile) -> Result<T, CronStoreError>,
+    ) -> Result<T, CronStoreError> {
+        let _guard = self.lock_store()?;
+        let original_state = self.load_state()?;
+        let mut state = original_state.clone();
+        let result = apply(&mut state)?;
         if state != original_state {
             self.save_state(&mut state)?;
         }
@@ -2548,6 +2588,52 @@ mod tests {
         assert_eq!(reports[1].outcome, CronDueOutcome::AlreadyHandled);
         assert_eq!(reports[2].entry.job.cron_id, third.job.cron_id);
         assert_eq!(reports[2].outcome, CronDueOutcome::AlreadyHandled);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A `git pull` with conflicts during the first entry's turn leaves `crons.json`
+    /// unparsable. The finished run is still recorded and reported, and the next entry is
+    /// reported as not run instead of failing the whole pass.
+    #[test]
+    fn a_store_that_breaks_during_a_run_keeps_the_result_and_the_other_reports() {
+        let root = temp_dir("broken-meanwhile");
+        let store = store_in(&root);
+        let first = store
+            .create_at(new_job("* * * * *", "first"), 0)
+            .expect("first");
+        let second = store
+            .create_at(new_job("* * * * *", "second"), 1)
+            .expect("second");
+        let now = ts("2026-05-04T08:30:00Z");
+        let path = store.path();
+        let mut runner = |_: &CronJob, _: PermissionMode| {
+            fs::write(&path, "<<<<<<< HEAD\n{\"version\": 1").expect("conflicted file");
+            Ok("first answer".to_string())
+        };
+        let reports = store
+            .run_due_with_clock(POLICY, &mut || now, &mut runner)
+            .expect("the pass still reports");
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].entry.job.cron_id, first.job.cron_id);
+        let CronDueOutcome::Ran {
+            status, message, ..
+        } = &reports[0].outcome
+        else {
+            panic!("{:?}", reports[0].outcome);
+        };
+        assert_eq!(*status, CronRunStatus::Ok);
+        assert_eq!(message.as_deref(), Some("first answer"));
+        assert_eq!(reports[1].entry.job.cron_id, second.job.cron_id);
+        assert!(
+            matches!(&reports[1].outcome, CronDueOutcome::StoreError(error) if error.contains("is corrupt")),
+            "{:?}",
+            reports[1].outcome
+        );
+        let state = store.load_state().expect("state");
+        let recorded = &state.entries[&first.job.cron_id];
+        assert_eq!(recorded.last_status, Some(CronRunStatus::Ok));
+        assert_eq!(recorded.run_count, 1);
+        assert_eq!(state.entries[&second.job.cron_id].run_count, 0);
         let _ = fs::remove_dir_all(root);
     }
 

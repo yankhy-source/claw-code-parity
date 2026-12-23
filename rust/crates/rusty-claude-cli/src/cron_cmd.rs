@@ -558,7 +558,7 @@ impl RunDueSummary {
                     status: CronRunStatus::Ok,
                     ..
                 } => summary.ran += 1,
-                CronDueOutcome::Ran { .. } => summary.failed += 1,
+                CronDueOutcome::Ran { .. } | CronDueOutcome::StoreError(_) => summary.failed += 1,
                 CronDueOutcome::WouldRun { .. } => summary.would_run += 1,
                 CronDueOutcome::NotDue { .. } => summary.not_due += 1,
                 CronDueOutcome::Busy | CronDueOutcome::AlreadyHandled => summary.skipped += 1,
@@ -764,6 +764,9 @@ fn render_run_due_text(
             CronDueOutcome::AlreadyHandled => {
                 format!("  {id}  skipped: already handled by another `claw cron run-due`")
             }
+            CronDueOutcome::StoreError(error) => {
+                format!("  {id}  not run: {}", single_line(error))
+            }
             CronDueOutcome::Ran {
                 permission_mode,
                 duration_ms,
@@ -851,6 +854,9 @@ fn run_due_json(
                 }
                 CronDueOutcome::AlreadyHandled => {
                     json!({ "action": "skipped", "reason": "already handled" })
+                }
+                CronDueOutcome::StoreError(error) => {
+                    json!({ "action": "error", "error": error })
                 }
                 CronDueOutcome::Ran {
                     since,
