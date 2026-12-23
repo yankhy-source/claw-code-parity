@@ -2230,12 +2230,12 @@ impl LiveCli {
                 Err(Box::new(error))
             }
             Err(error) => {
-                runtime.shutdown_plugins()?;
                 spinner.fail(
                     "❌ Request failed",
                     TerminalRenderer::new().color_theme(),
                     &mut stdout,
                 )?;
+                self.keep_failed_turn(runtime)?;
                 Err(Box::new(error))
             }
         }
@@ -2249,6 +2249,26 @@ impl LiveCli {
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.replace_runtime(runtime)?;
         self.persist_session()
+    }
+
+    /// A failed turn keeps what it did once the model answered: its tool calls really ran (the
+    /// runtime answered every tool use), so the next save must not erase them. A turn that failed
+    /// before the model answered is dropped instead: retrying the prompt must not send it twice,
+    /// and a prompt the API rejected must not stay in the session and fail every later turn.
+    fn keep_failed_turn(
+        &mut self,
+        mut runtime: BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reached_the_model = runtime
+            .session()
+            .messages
+            .last()
+            .is_some_and(|message| message.role != MessageRole::User);
+        if reached_the_model {
+            self.keep_cancelled_turn(runtime)
+        } else {
+            runtime.shutdown_plugins()
+        }
     }
 
     fn run_turn_with_output(
@@ -2273,7 +2293,10 @@ impl LiveCli {
                 self.keep_cancelled_turn(runtime)?;
                 return Err(Box::new(error));
             }
-            Err(error) => return Err(Box::new(error)),
+            Err(error) => {
+                self.keep_failed_turn(runtime)?;
+                return Err(Box::new(error));
+            }
         };
         self.replace_runtime(runtime)?;
         self.persist_session()?;

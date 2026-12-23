@@ -11,6 +11,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde_json::json;
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[test]
@@ -60,6 +62,39 @@ fn repl_keeps_running_after_a_failed_turn() {
     assert!(
         stdout.contains("Claw Code\n  Version"),
         "the REPL should still run /version after the failed turn\nstdout:\n{stdout}"
+    );
+    // The model never answered, so the turn is dropped: a retried prompt is not sent twice.
+    let saved = saved_sessions(&workspace);
+    assert!(!saved.contains("hello there"), "{saved}");
+}
+
+#[test]
+fn a_failed_turn_keeps_the_tool_calls_that_already_ran() {
+    let workspace = Workspace::new("turn-error-after-tool");
+    fs::write(
+        workspace.path("project").join("notes.txt"),
+        "kept-tool-output-marker\n",
+    )
+    .expect("notes should write");
+    let base_url = spawn_tool_then_rejecting_api();
+
+    let output = workspace.run_repl(&base_url, "read my notes\n/exit\n");
+
+    let (stdout, stderr) = output_text(&output);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("rejected by the test server"),
+        "the second request should fail\nstderr:\n{stderr}"
+    );
+    let saved = saved_sessions(&workspace);
+    assert!(
+        saved.contains("read my notes")
+            && saved.matches("toolu_kept_read").count() >= 2
+            && saved.contains("kept-tool-output-marker"),
+        "the prompt, the tool use and its result should stay in the saved session\n{saved}"
     );
 }
 
@@ -149,6 +184,122 @@ fn spawn_hanging_api() -> (String, mpsc::Receiver<()>) {
     (format!("http://{address}"), requests_rx)
 }
 
+/// Answers the first request with a `read_file` tool use and every later one with a
+/// non-retryable 400, so the turn fails after its tool already ran.
+fn spawn_tool_then_rejecting_api() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+    let address = listener.local_addr().expect("listener address");
+    thread::spawn(move || {
+        for (index, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            read_http_request(&mut stream);
+            let response = if index == 0 {
+                let body = read_file_tool_use_sse("toolu_kept_read", &json!({"path": "notes.txt"}));
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                rejected_response()
+            };
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{address}")
+}
+
+fn read_file_tool_use_sse(tool_id: &str, input: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+
+    let events = [
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {
+                "id": "msg_kept", "type": "message", "role": "assistant", "content": [],
+                "model": "claude-sonnet-4-6", "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": 12, "output_tokens": 0}
+            }}),
+        ),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {
+                "type": "tool_use", "id": tool_id, "name": "read_file", "input": {}
+            }}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {
+                "type": "input_json_delta", "partial_json": input.to_string()
+            }}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        (
+            "message_delta",
+            json!({"type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"input_tokens": 12, "output_tokens": 4}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ];
+    let mut body = String::new();
+    for (event, data) in events {
+        write!(body, "event: {event}\ndata: {data}\n\n").expect("write to string");
+    }
+    body
+}
+
+/// Reads one request (headers and `content-length` body) so closing the socket does not reset
+/// the connection under the client.
+fn read_http_request(stream: &mut std::net::TcpStream) {
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+    let body_len = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while request.len() < header_end + body_len {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+}
+
+fn rejected_response() -> String {
+    let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"rejected by the test server"}}"#;
+    format!(
+        "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Every saved session file of the workspace, concatenated.
+fn saved_sessions(workspace: &Workspace) -> String {
+    let sessions = workspace.path("project").join(".claw").join("sessions");
+    fs::read_dir(&sessions)
+        .expect("sessions dir")
+        .filter_map(Result::ok)
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Answers every request with a non-retryable 400 so a turn fails at once.
 fn spawn_rejecting_api() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
@@ -158,20 +309,8 @@ fn spawn_rejecting_api() -> String {
             let Ok(mut stream) = stream else {
                 break;
             };
-            let mut request = Vec::new();
-            let mut chunk = [0_u8; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => request.extend_from_slice(&chunk[..read]),
-                }
-            }
-            let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"rejected by the test server"}}"#;
-            let response = format!(
-                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
+            read_http_request(&mut stream);
+            let _ = stream.write_all(rejected_response().as_bytes());
         }
     });
     format!("http://{address}")

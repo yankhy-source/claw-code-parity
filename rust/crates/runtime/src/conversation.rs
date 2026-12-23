@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 
 use serde_json::{Map, Value};
@@ -14,7 +14,7 @@ use crate::hooks::{
 use crate::permissions::{
     PermissionContext, PermissionOutcome, PermissionPolicy, PermissionPrompter,
 };
-use crate::session::{ContentBlock, ConversationMessage, Session};
+use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session, SessionError};
 use crate::usage::{TokenUsage, UsageTracker};
 
 const DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD: u32 = 100_000;
@@ -110,6 +110,7 @@ impl RuntimeError {
 
 const TURN_CANCELLED_MESSAGE: &str = "turn cancelled by user";
 const TOOL_CANCELLED_MESSAGE: &str = "tool call cancelled by user before it ran";
+const TOOL_NOT_RUN_MESSAGE: &str = "tool call not run: the turn failed before it";
 
 impl Display for RuntimeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -402,9 +403,9 @@ where
                         TOOL_CANCELLED_MESSAGE.to_string(),
                         true,
                     );
-                    self.session
-                        .push_message(result_message.clone())
-                        .map_err(|error| RuntimeError::new(error.to_string()))?;
+                    if let Err(error) = self.session.push_message(result_message.clone()) {
+                        return Err(self.fail_tool_loop(iterations, result_message, &error));
+                    }
                     self.record_tool_finished(iterations, &result_message);
                     tool_results.push(result_message);
                     continue;
@@ -505,9 +506,9 @@ where
                         true,
                     ),
                 };
-                self.session
-                    .push_message(result_message.clone())
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                if let Err(error) = self.session.push_message(result_message.clone()) {
+                    return Err(self.fail_tool_loop(iterations, result_message, &error));
+                }
                 self.record_tool_finished(iterations, &result_message);
                 tool_results.push(result_message);
             }
@@ -526,6 +527,23 @@ where
         self.record_turn_completed(&summary);
 
         Ok(summary)
+    }
+
+    /// The session file could not take a tool result. The tool already ran (or was cancelled),
+    /// so its result stays in memory, together with an error result for every tool use still
+    /// waiting: a caller that keeps this session, and saves it later, can continue from it
+    /// instead of sending tool uses without results.
+    fn fail_tool_loop(
+        &mut self,
+        iterations: usize,
+        result_message: ConversationMessage,
+        error: &SessionError,
+    ) -> RuntimeError {
+        self.session.messages.push(result_message);
+        answer_unanswered_tool_uses(&mut self.session.messages, TOOL_NOT_RUN_MESSAGE);
+        let error = RuntimeError::new(error.to_string());
+        self.record_turn_failed(iterations, &error);
+        error
     }
 
     #[must_use]
@@ -782,6 +800,35 @@ fn flush_text_block(text: &mut String, blocks: &mut Vec<ContentBlock>) {
             text: std::mem::take(text),
         });
     }
+}
+
+/// Appends an error result for each tool use of the last assistant message that has none yet.
+fn answer_unanswered_tool_uses(messages: &mut Vec<ConversationMessage>, output: &str) {
+    let Some(assistant_index) = messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::Assistant)
+    else {
+        return;
+    };
+    let answered = messages[assistant_index + 1..]
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let unanswered = messages[assistant_index]
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, .. } if !answered.contains(id.as_str()) => Some(
+                ConversationMessage::tool_result(id.clone(), name.clone(), output, true),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    messages.extend(unanswered);
 }
 
 fn format_hook_message(result: &HookRunResult, fallback: &str) -> String {
@@ -1054,6 +1101,71 @@ mod tests {
                 if tool_use_id == "tool-2" && output.contains("cancelled")
         ));
         assert!(!RuntimeError::new("boom").is_cancelled());
+    }
+
+    #[test]
+    fn a_session_write_failure_in_the_tool_loop_keeps_the_session_valid() {
+        struct TwoToolsOnce;
+        impl ApiClient for TwoToolsOnce {
+            fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                assert_eq!(request.messages.len(), 1, "the turn must not continue");
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "add".to_string(),
+                        input: "2,2".to_string(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "tool-2".to_string(),
+                        name: "add".to_string(),
+                        input: "3,3".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let root = temp_session_path("tool-loop-write-failure");
+        fs::create_dir_all(&root).expect("temp dir");
+        let session_path = root.join("session.jsonl");
+        let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executed_in_tool = Arc::clone(&executed);
+        let broken_path = session_path.clone();
+        // The first tool breaks the session file (a directory now sits at its path), so its
+        // result cannot be appended.
+        let tool_executor = StaticToolExecutor::new().register("add", move |_input| {
+            executed_in_tool.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            fs::remove_file(&broken_path).expect("session file exists");
+            fs::create_dir_all(broken_path.join("blocker")).expect("blocking dir");
+            Ok("4".to_string())
+        });
+        let mut runtime = ConversationRuntime::new(
+            Session::new().with_persistence_path(session_path),
+            TwoToolsOnce,
+            tool_executor,
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+        );
+
+        let error = runtime
+            .run_turn("add twice", Some(&mut PromptAllowOnce))
+            .expect_err("the session write should fail the turn");
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(!error.is_cancelled(), "{error}");
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 4, "{messages:#?}");
+        assert!(matches!(
+            &messages[2].blocks[0],
+            ContentBlock::ToolResult { is_error: false, tool_use_id, output, .. }
+                if tool_use_id == "tool-1" && output == "4"
+        ));
+        assert!(matches!(
+            &messages[3].blocks[0],
+            ContentBlock::ToolResult { is_error: true, tool_use_id, output, .. }
+                if tool_use_id == "tool-2" && output.contains("not run")
+        ));
     }
 
     #[test]
