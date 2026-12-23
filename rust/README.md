@@ -35,7 +35,7 @@ Or authenticate via OAuth:
 claw login
 ```
 
-The provider follows the model name. `claude-*` and the `opus`/`sonnet`/`haiku` aliases use Anthropic; `grok*` uses xAI; `gpt-*`, `chatgpt-*` and `o1`/`o3`/`o4*` use OpenAI when `OPENAI_API_KEY` is set:
+The provider follows the model name. `claude-*` and the `opus`/`sonnet`/`haiku` aliases use Anthropic; `grok*` uses xAI; `gpt-*`, `chatgpt-*` and `o1`/`o3`/`o4*` use OpenAI when `OPENAI_API_KEY` is set (without it they fall back to Anthropic credentials, never to xAI). Requests to OpenAI cap `max_tokens` at the model's output limit (for example 16 384 for `gpt-4o`):
 
 ```bash
 export XAI_API_KEY="xai-..."      # claw --model grok ...   (XAI_BASE_URL overrides the endpoint)
