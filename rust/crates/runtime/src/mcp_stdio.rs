@@ -444,6 +444,16 @@ impl McpServerManager {
         self.servers.keys().cloned().collect()
     }
 
+    /// The qualified name under which `raw_tool_name` of `server_name` was registered by the last
+    /// discovery, if any. Unlike recomputing `mcp_tool_name`, this follows the actual route.
+    #[must_use]
+    pub fn qualified_tool_name(&self, server_name: &str, raw_tool_name: &str) -> Option<String> {
+        self.tool_index
+            .iter()
+            .find(|(_, route)| route.server_name == server_name && route.raw_name == raw_tool_name)
+            .map(|(qualified_name, _)| qualified_name.clone())
+    }
+
     pub async fn discover_tools(&mut self) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
         let server_names = self.servers.keys().cloned().collect::<Vec<_>>();
         let mut discovered_tools = Vec::new();

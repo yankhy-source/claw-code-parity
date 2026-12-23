@@ -1712,6 +1712,23 @@ struct ReadMcpResourceRequest {
     uri: String,
 }
 
+/// Input of the built-in `MCP` tool (see `tools::mvp_tool_specs`).
+#[derive(Debug, Deserialize)]
+struct BuiltinMcpToolRequest {
+    server: String,
+    tool: String,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+}
+
+/// Input of the built-in `ReadMcpResource` tool, whose `server` is optional.
+#[derive(Debug, Deserialize)]
+struct BuiltinReadMcpResourceRequest {
+    #[serde(default)]
+    server: Option<String>,
+    uri: String,
+}
+
 impl RuntimeMcpState {
     fn new(
         runtime_config: &runtime::RuntimeConfig,
@@ -1768,6 +1785,25 @@ impl RuntimeMcpState {
 
     fn server_names(&self) -> Vec<String> {
         self.manager.server_names()
+    }
+
+    fn call_server_tool(
+        &mut self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> Result<String, ToolError> {
+        let qualified_name = self
+            .manager
+            .qualified_tool_name(server_name, tool_name)
+            .ok_or_else(|| {
+                ToolError::new(format!(
+                    "MCP server `{server_name}` has no discovered tool `{tool_name}` (connected \
+                     servers: {})",
+                    self.server_names().join(", ")
+                ))
+            })?;
+        self.call_tool(&qualified_name, arguments)
     }
 
     fn call_tool(
@@ -5464,6 +5500,59 @@ impl CliToolExecutor {
         .map_err(|error| ToolError::new(error.to_string()))
     }
 
+    /// Serves the built-in `MCP`, `ListMcpResources` and `ReadMcpResource` tools from this
+    /// session's MCP servers. Returns `None` when no MCP server is running, so the tools crate
+    /// answers instead (with an error explaining how MCP servers are reached).
+    fn execute_builtin_mcp_tool(
+        &self,
+        tool_name: &str,
+        value: &serde_json::Value,
+    ) -> Option<Result<String, ToolError>> {
+        if !matches!(tool_name, "MCP" | "ListMcpResources" | "ReadMcpResource") {
+            return None;
+        }
+        let mut mcp_state = self
+            .mcp_state
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server_names = mcp_state.server_names();
+        if server_names.is_empty() {
+            return None;
+        }
+        let invalid_input =
+            |error: serde_json::Error| ToolError::new(format!("invalid tool input JSON: {error}"));
+
+        Some(match tool_name {
+            "MCP" => serde_json::from_value::<BuiltinMcpToolRequest>(value.clone())
+                .map_err(invalid_input)
+                .and_then(|input| {
+                    mcp_state.call_server_tool(&input.server, &input.tool, input.arguments)
+                }),
+            "ListMcpResources" => serde_json::from_value::<ListMcpResourcesRequest>(value.clone())
+                .map_err(invalid_input)
+                .and_then(|input| match input.server {
+                    Some(server_name) => mcp_state.list_resources_for_server(&server_name),
+                    None => mcp_state.list_resources_for_all_servers(),
+                }),
+            _ => serde_json::from_value::<BuiltinReadMcpResourceRequest>(value.clone())
+                .map_err(invalid_input)
+                .and_then(|input| {
+                    let server_name = match (input.server, server_names.as_slice()) {
+                        (Some(server_name), _) => server_name,
+                        (None, [only]) => only.clone(),
+                        (None, _) => {
+                            return Err(ToolError::new(format!(
+                                "`server` is required when several MCP servers are connected: {}",
+                                server_names.join(", ")
+                            )))
+                        }
+                    };
+                    mcp_state.read_resource(&server_name, &input.uri)
+                }),
+        })
+    }
+
     fn execute_runtime_tool(
         &self,
         tool_name: &str,
@@ -5523,6 +5612,8 @@ impl ToolExecutor for CliToolExecutor {
             self.execute_search_tool(value)
         } else if self.tool_registry.has_runtime_tool(tool_name) {
             self.execute_runtime_tool(tool_name, value)
+        } else if let Some(result) = self.execute_builtin_mcp_tool(tool_name, &value) {
+            result
         } else {
             self.tool_registry
                 .execute(tool_name, &value)
@@ -7707,6 +7798,85 @@ UU conflicted.rs",
                 .expect("mcp shutdown should succeed");
         }
 
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn builtin_mcp_tools_are_served_by_the_live_mcp_servers() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        fs::write(
+            config_home.join("settings.json"),
+            format!(
+                r#"{{"mcpServers": {{
+                  "alpha": {{"command": "python3", "args": ["{}"]}},
+                  "broken": {{"command": "python3", "args": ["-c", "import sys; sys.exit(0)"]}}
+                }}}}"#,
+                script_path.to_string_lossy()
+            ),
+        )
+        .expect("write mcp settings");
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        let mut executor = CliToolExecutor::new(
+            None,
+            false,
+            state.tool_registry.clone(),
+            state.mcp_state.clone(),
+        );
+
+        // The built-in MCP tools reach the same live servers instead of the empty
+        // process-global registry bridge of the tools crate.
+        let builtin_call = executor
+            .execute(
+                "MCP",
+                r#"{"server":"alpha","tool":"echo","arguments":{"text":"builtin"}}"#,
+            )
+            .expect("built-in MCP tool should reach the live server");
+        let builtin_json: serde_json::Value =
+            serde_json::from_str(&builtin_call).expect("built-in output should be json");
+        assert_eq!(builtin_json["structuredContent"]["echoed"], "builtin");
+        let unknown = executor
+            .execute("MCP", r#"{"server":"alpha","tool":"missing"}"#)
+            .expect_err("unknown tool should fail");
+        assert!(unknown.to_string().contains("no discovered tool `missing`"));
+        let builtin_list = executor
+            .execute("ListMcpResources", r#"{"server":"alpha"}"#)
+            .expect("built-in resource listing should work");
+        let builtin_list_json: serde_json::Value =
+            serde_json::from_str(&builtin_list).expect("listing should be json");
+        assert_eq!(builtin_list_json["resources"][0]["uri"], "file://guide.txt");
+        let builtin_read = executor
+            .execute("ReadMcpResource", r#"{"uri":"file://guide.txt"}"#)
+            .expect_err("several servers are configured, so `server` is required");
+        assert!(builtin_read.to_string().contains("`server` is required"));
+        let builtin_read = executor
+            .execute(
+                "ReadMcpResource",
+                r#"{"server":"alpha","uri":"file://guide.txt"}"#,
+            )
+            .expect("built-in resource read should work");
+        let builtin_read_json: serde_json::Value =
+            serde_json::from_str(&builtin_read).expect("read should be json");
+        assert_eq!(
+            builtin_read_json["contents"][0]["text"],
+            "contents for file://guide.txt"
+        );
+
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
     }
