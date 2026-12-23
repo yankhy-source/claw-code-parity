@@ -24,9 +24,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use api::{
-    resolve_startup_auth_source, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock,
-    InputMessage, MessageRequest, MessageResponse, OutputContentBlock, PromptCache,
-    StreamEvent as ApiStreamEvent, ToolChoice, ToolDefinition, ToolResultContentBlock,
+    detect_provider_kind, resolve_startup_auth_source, AnthropicClient, AuthSource,
+    ContentBlockDelta, InputContentBlock, InputMessage, MessageRequest, MessageResponse,
+    OutputContentBlock, PromptCache, ProviderClient, ProviderKind, StreamEvent as ApiStreamEvent,
+    ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
 
 use commands::{
@@ -4551,9 +4552,11 @@ impl runtime::PermissionPrompter for CliPermissionPrompter {
     }
 }
 
+/// The CLI's model client. Despite the name it talks to whichever provider the model belongs
+/// to (Anthropic, xAI or `OpenAI`) through [`ProviderClient`].
 struct AnthropicRuntimeClient {
     runtime: tokio::runtime::Runtime,
-    client: AnthropicClient,
+    client: ProviderClient,
     model: String,
     enable_tools: bool,
     emit_output: bool,
@@ -4563,6 +4566,7 @@ struct AnthropicRuntimeClient {
 }
 
 impl AnthropicRuntimeClient {
+    #[allow(clippy::needless_pass_by_value)]
     fn new(
         session_id: &str,
         model: String,
@@ -4572,11 +4576,12 @@ impl AnthropicRuntimeClient {
         tool_registry: GlobalToolRegistry,
         progress_reporter: Option<InternalPromptProgressReporter>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // The CLI's own alias table only knows the Anthropic aliases; the api crate's also maps
+        // provider aliases such as `grok` to the model id that provider expects.
+        let model = api::resolve_model_alias(&model);
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
-            client: AnthropicClient::from_auth(resolve_cli_auth_source()?)
-                .with_base_url(api::read_base_url())
-                .with_prompt_cache(PromptCache::new(session_id)),
+            client: build_provider_client(session_id, &model)?,
             model,
             enable_tools,
             emit_output,
@@ -4584,6 +4589,22 @@ impl AnthropicRuntimeClient {
             tool_registry,
             progress_reporter,
         })
+    }
+}
+
+/// Anthropic models keep the CLI's OAuth-aware credential resolution and the prompt cache;
+/// xAI and `OpenAI` models read their API key (and base URL override) from the environment.
+fn build_provider_client(
+    session_id: &str,
+    model: &str,
+) -> Result<ProviderClient, Box<dyn std::error::Error>> {
+    match detect_provider_kind(model) {
+        ProviderKind::Anthropic => Ok(ProviderClient::Anthropic(
+            AnthropicClient::from_auth(resolve_cli_auth_source()?)
+                .with_base_url(api::read_base_url())
+                .with_prompt_cache(PromptCache::new(session_id)),
+        )),
+        ProviderKind::Xai | ProviderKind::OpenAi => Ok(ProviderClient::from_model(model)?),
     }
 }
 
@@ -4704,6 +4725,9 @@ impl ApiClient for AnthropicRuntimeClient {
                                 .map_err(|error| RuntimeError::new(error.to_string()))?;
                         }
                         events.push(AssistantEvent::MessageStop);
+                    }
+                    ApiStreamEvent::Error(error) => {
+                        return Err(RuntimeError::new(api::ApiError::from(error).to_string()));
                     }
                 }
             }
@@ -5379,7 +5403,7 @@ fn response_to_events(
     Ok(events)
 }
 
-fn push_prompt_cache_record(client: &AnthropicClient, events: &mut Vec<AssistantEvent>) {
+fn push_prompt_cache_record(client: &ProviderClient, events: &mut Vec<AssistantEvent>) {
     if let Some(record) = client.take_last_prompt_cache_record() {
         if let Some(event) = prompt_cache_record_to_runtime_event(record) {
             events.push(AssistantEvent::PromptCache(event));
@@ -5731,9 +5755,9 @@ mod tests {
         resolve_model_alias, resolve_session_reference, response_to_events,
         resume_supported_slash_commands, run_memory_action, run_resume_command,
         slash_command_completion_candidates_with_sessions, status_context, validate_no_args,
-        write_mcp_server_fixture, CliAction, CliOutputFormat, CliToolExecutor, GitWorkspaceSummary,
-        InternalPromptProgressEvent, InternalPromptProgressState, LiveCli, SlashCommand,
-        StatusUsage, DEFAULT_MODEL,
+        write_mcp_server_fixture, AnthropicRuntimeClient, CliAction, CliOutputFormat,
+        CliToolExecutor, GitWorkspaceSummary, InternalPromptProgressEvent,
+        InternalPromptProgressState, LiveCli, SlashCommand, StatusUsage, DEFAULT_MODEL,
     };
     use api::{MessageResponse, OutputContentBlock, Usage};
     use plugins::{
@@ -6008,6 +6032,69 @@ mod tests {
         assert_eq!(resolve_model_alias("sonnet"), "claude-sonnet-4-6");
         assert_eq!(resolve_model_alias("haiku"), "claude-haiku-4-5-20251213");
         assert_eq!(resolve_model_alias("claude-opus"), "claude-opus");
+    }
+
+    #[test]
+    fn runtime_client_routes_models_to_their_provider() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let keys = [
+            "CLAW_CONFIG_HOME",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "OPENAI_API_KEY",
+            "XAI_API_KEY",
+        ];
+        let saved = keys.map(|key| (key, std::env::var_os(key)));
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        for key in &keys[1..] {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("XAI_API_KEY", "xai-test-key");
+        let new_client = |model: &str| {
+            AnthropicRuntimeClient::new(
+                "provider-routing-session",
+                model.to_string(),
+                false,
+                false,
+                None,
+                GlobalToolRegistry::builtin(),
+                None,
+            )
+        };
+
+        // Without any Anthropic credentials a grok model must still get a client.
+        let grok = new_client("grok").map(|client| (client.client.provider_kind(), client.model));
+        std::env::set_var("OPENAI_API_KEY", "openai-test-key");
+        let gpt = new_client("gpt-4o").map(|client| client.client.provider_kind());
+        std::env::set_var("ANTHROPIC_API_KEY", "anthropic-test-key");
+        let claude = new_client("sonnet").map(|client| {
+            (
+                client.client.provider_kind(),
+                client.client.prompt_cache_stats().is_some(),
+            )
+        });
+
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let _ = fs::remove_dir_all(&config_home);
+
+        assert_eq!(
+            grok.expect("grok should not need Anthropic credentials"),
+            (api::ProviderKind::Xai, "grok-3".to_string())
+        );
+        assert_eq!(
+            gpt.expect("gpt-4o should use OPENAI_API_KEY"),
+            api::ProviderKind::OpenAi
+        );
+        assert_eq!(
+            claude.expect("claude should use Anthropic"),
+            (api::ProviderKind::Anthropic, true)
+        );
     }
 
     #[test]
@@ -7690,6 +7777,8 @@ UU conflicted.rs",
 
     #[test]
     fn build_runtime_runs_plugin_lifecycle_init_and_shutdown() {
+        // Sets and removes ANTHROPIC_API_KEY, so it must not overlap other env-mutating tests.
+        let _guard = env_lock();
         let config_home = temp_dir();
         // Inject a dummy API key so runtime construction succeeds without real credentials.
         // This test only exercises plugin lifecycle (init/shutdown), never calls the API.

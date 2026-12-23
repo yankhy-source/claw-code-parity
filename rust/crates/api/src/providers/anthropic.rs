@@ -14,16 +14,16 @@ use telemetry::{AnalyticsEvent, AnthropicRequestProfile, ClientIdentity, Session
 use crate::error::ApiError;
 use crate::prompt_cache::{PromptCache, PromptCacheRecord, PromptCacheStats};
 
-use super::{Provider, ProviderFuture};
+use super::{
+    retry_after_from_headers, retry_delay, Provider, ProviderFuture, DEFAULT_INITIAL_BACKOFF,
+    DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RETRIES,
+};
 use crate::sse::SseParser;
 use crate::types::{MessageDeltaEvent, MessageRequest, MessageResponse, StreamEvent, Usage};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const REQUEST_ID_HEADER: &str = "request-id";
 const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
-const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
-const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(2);
-const DEFAULT_MAX_RETRIES: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthSource {
@@ -348,6 +348,7 @@ impl AnthropicClient {
             done: false,
             request: request.clone(),
             prompt_cache: self.prompt_cache.clone(),
+            message_start_usage: None,
             latest_usage: None,
             usage_recorded: false,
             last_prompt_cache_record: Arc::clone(&self.last_prompt_cache_record),
@@ -399,6 +400,7 @@ impl AnthropicClient {
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
         let mut attempts = 0;
+        let mut waited = Duration::ZERO;
         let mut last_error: Option<ApiError>;
 
         loop {
@@ -449,7 +451,15 @@ impl AnthropicClient {
                 break;
             }
 
-            tokio::time::sleep(self.backoff_for_attempt(attempts)?).await;
+            let backoff = self.backoff_for_attempt(attempts)?;
+            let Some(delay) = last_error
+                .as_ref()
+                .map_or(Some(backoff), |error| retry_delay(error, backoff, waited))
+            else {
+                break;
+            };
+            waited += delay;
+            tokio::time::sleep(delay).await;
         }
 
         Err(ApiError::RetriesExhausted {
@@ -737,6 +747,7 @@ pub struct MessageStream {
     done: bool,
     request: MessageRequest,
     prompt_cache: Option<PromptCache>,
+    message_start_usage: Option<Usage>,
     latest_usage: Option<Usage>,
     usage_recorded: bool,
     last_prompt_cache_record: Arc<Mutex<Option<PromptCacheRecord>>>,
@@ -750,18 +761,27 @@ impl MessageStream {
 
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
         loop {
-            if let Some(event) = self.pending.pop_front() {
+            if let Some(mut event) = self.pending.pop_front() {
+                if let StreamEvent::Error(error) = event {
+                    // The stream is dead after an error event; drop anything buffered behind it.
+                    self.pending.clear();
+                    self.parser = SseParser::new();
+                    self.done = true;
+                    return Err(ApiError::from(error));
+                }
+                self.fill_delta_usage_from_message_start(&mut event);
                 self.observe_event(&event);
                 return Ok(Some(event));
             }
 
             if self.done {
+                // Trailing events still go through the branch above so they are observed too.
                 let remaining = self.parser.finish()?;
-                self.pending.extend(remaining);
-                if let Some(event) = self.pending.pop_front() {
-                    return Ok(Some(event));
+                if remaining.is_empty() {
+                    return Ok(None);
                 }
-                return Ok(None);
+                self.pending.extend(remaining);
+                continue;
             }
 
             match self.response.chunk().await? {
@@ -775,8 +795,29 @@ impl MessageStream {
         }
     }
 
+    /// `message_delta` usage may carry only the cumulative `output_tokens`; the input and cache
+    /// counts are then only in `message_start`. Token counts never shrink during a message, so
+    /// the larger of the two values is the current one for each input-side field.
+    fn fill_delta_usage_from_message_start(&self, event: &mut StreamEvent) {
+        let (StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }), Some(start)) =
+            (event, self.message_start_usage.as_ref())
+        else {
+            return;
+        };
+        usage.input_tokens = usage.input_tokens.max(start.input_tokens);
+        usage.cache_creation_input_tokens = usage
+            .cache_creation_input_tokens
+            .max(start.cache_creation_input_tokens);
+        usage.cache_read_input_tokens = usage
+            .cache_read_input_tokens
+            .max(start.cache_read_input_tokens);
+    }
+
     fn observe_event(&mut self, event: &StreamEvent) {
         match event {
+            StreamEvent::MessageStart(start) => {
+                self.message_start_usage = Some(start.message.usage.clone());
+            }
             StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }) => {
                 self.latest_usage = Some(usage.clone());
             }
@@ -803,6 +844,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         return Ok(response);
     }
 
+    let retry_after = retry_after_from_headers(response.headers());
     let body = response.text().await.unwrap_or_else(|_| String::new());
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
     let retryable = is_retryable_status(status);
@@ -817,11 +859,16 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
             .map(|error| error.error.message.clone()),
         body,
         retryable,
+        retry_after,
     })
 }
 
+/// 529 is Anthropic's `overloaded_error`; like 429 and the 5xx gateway errors it is transient.
 const fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504)
+    matches!(
+        status.as_u16(),
+        408 | 409 | 429 | 500 | 502 | 503 | 504 | 529
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -839,9 +886,10 @@ struct AnthropicErrorBody {
 #[cfg(test)]
 mod tests {
     use super::{ALT_REQUEST_ID_HEADER, REQUEST_ID_HEADER};
+    use std::ffi::OsString;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::{Mutex, OnceLock};
+    use std::path::PathBuf;
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -854,10 +902,34 @@ mod tests {
     use crate::types::{ContentBlockDelta, MessageRequest};
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::test_env_lock()
+    }
+
+    /// Points `CLAW_CONFIG_HOME` at a fresh, empty directory so credential lookups that fall
+    /// through to saved OAuth tokens never read the developer's real `~/.claw/credentials.json`.
+    /// Restores the previous value and removes the directory on drop. Hold `env_lock()` first.
+    struct IsolatedConfigHome {
+        path: PathBuf,
+        previous: Option<OsString>,
+    }
+
+    impl IsolatedConfigHome {
+        fn new() -> Self {
+            let path = temp_config_home();
+            let previous = std::env::var_os("CLAW_CONFIG_HOME");
+            std::env::set_var("CLAW_CONFIG_HOME", &path);
+            Self { path, previous }
+        }
+    }
+
+    impl Drop for IsolatedConfigHome {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+                None => std::env::remove_var("CLAW_CONFIG_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 
     fn temp_config_home() -> std::path::PathBuf {
@@ -912,9 +984,9 @@ mod tests {
     #[test]
     fn read_api_key_requires_presence() {
         let _guard = env_lock();
+        let _config_home = IsolatedConfigHome::new();
         std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
         std::env::remove_var("ANTHROPIC_API_KEY");
-        std::env::remove_var("CLAW_CONFIG_HOME");
         let error = super::read_api_key().expect_err("missing key should error");
         assert!(matches!(
             error,
@@ -925,6 +997,7 @@ mod tests {
     #[test]
     fn read_api_key_requires_non_empty_value() {
         let _guard = env_lock();
+        let _config_home = IsolatedConfigHome::new();
         std::env::set_var("ANTHROPIC_AUTH_TOKEN", "");
         std::env::remove_var("ANTHROPIC_API_KEY");
         let error = super::read_api_key().expect_err("empty key should error");
@@ -1177,12 +1250,27 @@ mod tests {
     }
 
     #[test]
+    fn default_retry_policy_waits_a_few_seconds_in_total() {
+        let client = AnthropicClient::new("test-key");
+        let total = (1..=super::DEFAULT_MAX_RETRIES)
+            .map(|attempt| client.backoff_for_attempt(attempt).expect("backoff"))
+            .sum::<Duration>();
+        assert!(
+            total >= Duration::from_secs(3) && total <= Duration::from_secs(10),
+            "default retry budget should span a few seconds, got {total:?}"
+        );
+    }
+
+    #[test]
     fn retryable_statuses_are_detected() {
         assert!(super::is_retryable_status(
             reqwest::StatusCode::TOO_MANY_REQUESTS
         ));
         assert!(super::is_retryable_status(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(super::is_retryable_status(
+            reqwest::StatusCode::from_u16(529).expect("529 is a valid status")
         ));
         assert!(!super::is_retryable_status(
             reqwest::StatusCode::UNAUTHORIZED

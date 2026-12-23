@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::sync::{Mutex as StdMutex, OnceLock};
 
 use api::{
-    ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
-    InputContentBlock, InputMessage, MessageDeltaEvent, MessageRequest, OpenAiCompatClient,
-    OpenAiCompatConfig, OutputContentBlock, ProviderClient, StreamEvent, ToolChoice,
-    ToolDefinition,
+    ApiError, ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent,
+    ContentBlockStopEvent, InputContentBlock, InputMessage, MessageDeltaEvent, MessageRequest,
+    OpenAiCompatClient, OpenAiCompatConfig, OutputContentBlock, ProviderClient, StreamEvent,
+    ToolChoice, ToolDefinition,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -61,6 +61,40 @@ async fn send_message_uses_openai_compatible_endpoint_and_auth() {
     assert_eq!(body["model"], json!("grok-3"));
     assert_eq!(body["messages"][0]["role"], json!("system"));
     assert_eq!(body["tools"][0]["type"], json!("function"));
+}
+
+#[tokio::test]
+async fn openai_requests_clamp_default_max_tokens_to_the_model_output_limit() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response(
+            "200 OK",
+            "application/json",
+            "{\"id\":\"chatcmpl_limit\",\"model\":\"gpt-4o\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}",
+        )],
+    )
+    .await;
+
+    // The CLI and sub-agents ask for `max_tokens_for_model`, which is above gpt-4o's ceiling.
+    let request = MessageRequest {
+        model: "gpt-4o".to_string(),
+        max_tokens: api::max_tokens_for_model("gpt-4o"),
+        ..sample_request(false)
+    };
+    assert!(request.max_tokens > 16_384);
+    let client = OpenAiCompatClient::new("openai-test-key", OpenAiCompatConfig::openai())
+        .with_base_url(server.base_url());
+    client
+        .send_message(&request)
+        .await
+        .expect("request should succeed");
+
+    let captured = state.lock().await;
+    let body: serde_json::Value =
+        serde_json::from_str(&captured.first().expect("captured request").body).expect("json");
+    assert_eq!(body["model"], json!("gpt-4o"));
+    assert_eq!(body["max_tokens"], json!(16_384));
 }
 
 #[tokio::test]
@@ -270,6 +304,137 @@ async fn openai_streaming_requests_opt_into_usage_chunks() {
     let body: serde_json::Value = serde_json::from_str(&request.body).expect("json body");
     assert_eq!(body["stream"], json!(true));
     assert_eq!(body["stream_options"], json!({"include_usage": true}));
+}
+
+#[tokio::test]
+async fn stream_message_surfaces_mid_stream_error_payload_as_typed_error() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let sse = concat!(
+        "data: {\"id\":\"chatcmpl_err\",\"model\":\"grok-3\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"error\":{\"type\":\"server_error\",\"message\":\"upstream reset\"}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let server = spawn_server(
+        state,
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("xai-test-key", OpenAiCompatConfig::xai())
+        .with_base_url(server.base_url());
+    let mut stream = client
+        .stream_message(&sample_request(false))
+        .await
+        .expect("stream should start");
+
+    let error = loop {
+        match stream.next_event().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("stream ended without surfacing the error payload"),
+            Err(error) => break error,
+        }
+    };
+    match error {
+        ApiError::StreamError {
+            error_type,
+            message,
+        } => {
+            assert_eq!(error_type, "server_error");
+            assert_eq!(message, "upstream reset");
+        }
+        other => panic!("expected typed stream error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn retries_honour_retry_after_seconds_header() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response_with_headers(
+                "429 Too Many Requests",
+                "application/json",
+                "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
+                &[("retry-after", "0.3")],
+            ),
+            http_response(
+                "200 OK",
+                "application/json",
+                "{\"id\":\"chatcmpl_retry\",\"model\":\"grok-3\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Waited\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}",
+            ),
+        ],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("xai-test-key", OpenAiCompatConfig::xai())
+        .with_base_url(server.base_url())
+        .with_retry_policy(
+            2,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+        );
+
+    let started = std::time::Instant::now();
+    let response = client
+        .send_message(&sample_request(false))
+        .await
+        .expect("retry should succeed after the requested wait");
+
+    assert_eq!(response.total_tokens(), 3);
+    assert_eq!(state.lock().await.len(), 2);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(300),
+        "retry-after was not honoured: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn retries_give_up_at_once_when_retry_after_exceeds_the_wait_budget() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response_with_headers(
+                "429 Too Many Requests",
+                "application/json",
+                "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"quota exhausted\"}}",
+                &[("retry-after-ms", "3600000")],
+            ),
+            http_response(
+                "200 OK",
+                "application/json",
+                "{\"id\":\"chatcmpl_too_early\",\"model\":\"grok-3\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Too early\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}",
+            ),
+        ],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("xai-test-key", OpenAiCompatConfig::xai())
+        .with_base_url(server.base_url())
+        .with_retry_policy(
+            4,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+        );
+
+    let started = std::time::Instant::now();
+    let error = client
+        .send_message(&sample_request(false))
+        .await
+        .expect_err("an hour-long retry-after must not be waited for");
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "client stalled for {:?}",
+        started.elapsed()
+    );
+    assert_eq!(state.lock().await.len(), 1);
+    match error {
+        ApiError::RetriesExhausted { attempts, .. } => assert_eq!(attempts, 1),
+        other => panic!("expected the rate-limit error after one attempt, got {other:?}"),
+    }
 }
 
 #[allow(clippy::await_holding_lock)]
