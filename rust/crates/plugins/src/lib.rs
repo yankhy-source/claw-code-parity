@@ -2317,9 +2317,21 @@ fn run_lifecycle_commands(
 fn resolve_local_source(source: &str) -> Result<PathBuf, PluginError> {
     let path = PathBuf::from(source);
     if path.exists() {
-        // Store a canonical absolute path: the source is re-read by `update`, which
-        // may run from a different working directory than the original install.
-        Ok(fs::canonicalize(&path)?)
+        // Store an absolute path: the source is re-read by `update`, which may run
+        // from a different working directory than the original install. Only the
+        // parent is canonicalized, so a symlinked source (e.g. `plugin-current`) is
+        // kept as named and `update` follows where the link points at that time.
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                Ok(fs::canonicalize(parent)?.join(name))
+            }
+            _ => Ok(fs::canonicalize(&path)?),
+        }
     } else {
         Err(PluginError::NotFound(format!(
             "plugin source `{source}` was not found"
@@ -3515,6 +3527,44 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_from_a_symlinked_source_keeps_the_link_so_update_follows_it() {
+        // given: a "current" symlink pointing at the v1 checkout
+        let config_home = temp_dir("symlinked-source-home");
+        let sources = temp_dir("symlinked-source");
+        write_external_plugin(&sources.join("v1"), "linked-demo", "1.0.0");
+        write_external_plugin(&sources.join("v2"), "linked-demo", "2.0.0");
+        let current = sources.join("current");
+        std::os::unix::fs::symlink(sources.join("v1"), &current).expect("symlink");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(current.to_str().expect("utf8 path"))
+            .expect("install from symlink should succeed");
+
+        // when: the link moves on to v2
+        fs::remove_file(&current).expect("remove link");
+        std::os::unix::fs::symlink(sources.join("v2"), &current).expect("retarget symlink");
+        let update = manager
+            .update("linked-demo@external")
+            .expect("update should succeed");
+
+        // then
+        assert_eq!(update.new_version, "2.0.0");
+        let registry = manager.load_registry().expect("registry should load");
+        assert_eq!(
+            registry.plugins["linked-demo@external"].source,
+            PluginInstallSource::LocalPath {
+                path: fs::canonicalize(&sources)
+                    .expect("canonical sources")
+                    .join("current"),
+            }
+        );
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(sources);
     }
 
     #[test]
