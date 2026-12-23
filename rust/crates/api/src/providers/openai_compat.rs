@@ -1131,7 +1131,14 @@ mod tests {
 
     #[test]
     fn openai_reasoning_models_use_max_completion_tokens() {
-        for model in ["o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "openai/o3"] {
+        for model in [
+            "o1",
+            "o3-mini",
+            "o4-mini",
+            "gpt-5",
+            "gpt-5-mini",
+            "openai/o3",
+        ] {
             let payload = build_chat_completion_request(
                 &request_with_messages(model, vec![InputMessage::user_text("hi")]),
                 OpenAiCompatConfig::openai(),
@@ -1253,7 +1260,9 @@ mod tests {
         assert!(super::is_retryable_status(
             reqwest::StatusCode::from_u16(529).expect("529 is a valid status")
         ));
-        assert!(!super::is_retryable_status(reqwest::StatusCode::BAD_REQUEST));
+        assert!(!super::is_retryable_status(
+            reqwest::StatusCode::BAD_REQUEST
+        ));
     }
 
     #[test]

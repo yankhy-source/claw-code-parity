@@ -366,7 +366,6 @@ mod tests {
         assert_eq!(jittered_backoff(Duration::ZERO), Duration::ZERO);
     }
 
-
     #[test]
     fn resolves_grok_aliases() {
         assert_eq!(resolve_model_alias("grok"), "grok-3");
@@ -468,7 +467,10 @@ mod tests {
         );
         assert_eq!(detect_provider_kind("sonnet"), ProviderKind::Anthropic);
         assert_eq!(detect_provider_kind("grok-3"), ProviderKind::Xai);
-        assert_eq!(detect_provider_kind("llama-3.3-70b"), ProviderKind::Anthropic);
+        assert_eq!(
+            detect_provider_kind("llama-3.3-70b"),
+            ProviderKind::Anthropic
+        );
         assert_eq!(detect_provider_kind("omni-model"), ProviderKind::Anthropic);
     }
 
