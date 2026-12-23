@@ -346,6 +346,90 @@ async fn stream_message_parses_sse_events_with_tool_use() {
 }
 
 #[tokio::test]
+async fn stream_message_accepts_output_only_delta_usage_and_keeps_input_counts() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_output_only\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":8,\"cache_creation_input_tokens\":13,\"cache_read_input_tokens\":21,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let server = spawn_server(
+        state,
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+
+    let client = ApiClient::new("test-key").with_base_url(server.base_url());
+    let mut stream = client
+        .stream_message(&sample_request(false))
+        .await
+        .expect("stream should start");
+
+    let mut delta_usage = None;
+    while let Some(event) = stream
+        .next_event()
+        .await
+        .expect("output-only message_delta usage should decode")
+    {
+        if let StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }) = event {
+            delta_usage = Some(usage);
+        }
+    }
+
+    let usage = delta_usage.expect("stream should include message_delta");
+    assert_eq!(usage.output_tokens, 5);
+    assert_eq!(usage.input_tokens, 8);
+    assert_eq!(usage.cache_creation_input_tokens, 13);
+    assert_eq!(usage.cache_read_input_tokens, 21);
+}
+
+#[tokio::test]
+async fn stream_message_fills_usage_on_unterminated_trailing_delta() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    // The body ends without the blank line that terminates the last SSE frame.
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_trailing\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}"
+    );
+    let server = spawn_server(
+        state,
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+
+    let client = ApiClient::new("test-key").with_base_url(server.base_url());
+    let mut stream = client
+        .stream_message(&sample_request(false))
+        .await
+        .expect("stream should start");
+
+    let mut events = Vec::new();
+    while let Some(event) = stream.next_event().await.expect("event should decode") {
+        events.push(event);
+    }
+
+    assert_eq!(events.len(), 2);
+    match &events[1] {
+        StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }) => {
+            assert_eq!(usage.input_tokens, 8);
+            assert_eq!(usage.output_tokens, 5);
+        }
+        other => panic!("expected trailing message_delta, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn retries_retryable_failures_before_succeeding() {
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let server = spawn_server(

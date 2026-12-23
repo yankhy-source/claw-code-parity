@@ -348,6 +348,7 @@ impl AnthropicClient {
             done: false,
             request: request.clone(),
             prompt_cache: self.prompt_cache.clone(),
+            message_start_usage: None,
             latest_usage: None,
             usage_recorded: false,
             last_prompt_cache_record: Arc::clone(&self.last_prompt_cache_record),
@@ -741,6 +742,7 @@ pub struct MessageStream {
     done: bool,
     request: MessageRequest,
     prompt_cache: Option<PromptCache>,
+    message_start_usage: Option<Usage>,
     latest_usage: Option<Usage>,
     usage_recorded: bool,
     last_prompt_cache_record: Arc<Mutex<Option<PromptCacheRecord>>>,
@@ -754,18 +756,20 @@ impl MessageStream {
 
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
         loop {
-            if let Some(event) = self.pending.pop_front() {
+            if let Some(mut event) = self.pending.pop_front() {
+                self.fill_delta_usage_from_message_start(&mut event);
                 self.observe_event(&event);
                 return Ok(Some(event));
             }
 
             if self.done {
+                // Trailing events still go through the branch above so they are observed too.
                 let remaining = self.parser.finish()?;
-                self.pending.extend(remaining);
-                if let Some(event) = self.pending.pop_front() {
-                    return Ok(Some(event));
+                if remaining.is_empty() {
+                    return Ok(None);
                 }
-                return Ok(None);
+                self.pending.extend(remaining);
+                continue;
             }
 
             match self.response.chunk().await? {
@@ -779,8 +783,29 @@ impl MessageStream {
         }
     }
 
+    /// `message_delta` usage may carry only the cumulative `output_tokens`; the input and cache
+    /// counts are then only in `message_start`. Token counts never shrink during a message, so
+    /// the larger of the two values is the current one for each input-side field.
+    fn fill_delta_usage_from_message_start(&self, event: &mut StreamEvent) {
+        let (StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }), Some(start)) =
+            (event, self.message_start_usage.as_ref())
+        else {
+            return;
+        };
+        usage.input_tokens = usage.input_tokens.max(start.input_tokens);
+        usage.cache_creation_input_tokens = usage
+            .cache_creation_input_tokens
+            .max(start.cache_creation_input_tokens);
+        usage.cache_read_input_tokens = usage
+            .cache_read_input_tokens
+            .max(start.cache_read_input_tokens);
+    }
+
     fn observe_event(&mut self, event: &StreamEvent) {
         match event {
+            StreamEvent::MessageStart(start) => {
+                self.message_start_usage = Some(start.message.usage.clone());
+            }
             StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }) => {
                 self.latest_usage = Some(usage.clone());
             }

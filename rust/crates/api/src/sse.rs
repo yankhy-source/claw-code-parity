@@ -189,6 +189,31 @@ mod tests {
     }
 
     #[test]
+    fn parses_message_delta_with_only_output_tokens() {
+        let frame = concat!(
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":15}}\n\n"
+        );
+
+        let event = parse_frame(frame).expect("output-only usage should parse");
+        assert_eq!(
+            event,
+            Some(StreamEvent::MessageDelta(crate::types::MessageDeltaEvent {
+                delta: MessageDelta {
+                    stop_reason: Some("end_turn".to_string()),
+                    stop_sequence: None,
+                },
+                usage: Usage {
+                    input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    output_tokens: 15,
+                },
+            }))
+        );
+    }
+
+    #[test]
     fn ignores_data_less_event_frames() {
         let frame = "event: ping\n\n";
         let event = parse_frame(frame).expect("frame without data should be ignored");
