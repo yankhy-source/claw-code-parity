@@ -4626,13 +4626,28 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
         return Err(String::from("code must not be empty"));
     }
     let runtime = resolve_repl_runtime(&input.language)?;
+    let abort_signal = runtime::current_tool_abort_signal();
+    // The turn was cancelled before the code started: do not start it at all.
+    if abort_signal
+        .as_ref()
+        .is_some_and(runtime::HookAbortSignal::is_aborted)
+    {
+        return Err(String::from(REPL_CANCELLED_MESSAGE));
+    }
     let started = Instant::now();
     let mut process = Command::new(runtime.program);
     process.args(runtime.args).arg(&input.code);
 
     let timeout_ms = effective_subprocess_timeout_ms(input.timeout_ms);
-    let run = run_captured_with_timeout(&mut process, Duration::from_millis(timeout_ms))
-        .map_err(|error| error.to_string())?;
+    let run = run_captured_with_timeout(
+        &mut process,
+        Duration::from_millis(timeout_ms),
+        abort_signal.as_ref(),
+    )
+    .map_err(|error| error.to_string())?;
+    if run.cancelled {
+        return Err(String::from(REPL_CANCELLED_MESSAGE));
+    }
     if run.timed_out {
         return Err(format!(
             "REPL execution exceeded timeout of {timeout_ms} ms"
@@ -4647,6 +4662,13 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
         duration_ms: started.elapsed().as_millis(),
     })
 }
+
+/// Tool result of a REPL run that the turn's abort signal (Ctrl-C) stopped or never started.
+const REPL_CANCELLED_MESSAGE: &str = "REPL execution cancelled by user";
+/// `stderr` of a PowerShell command that the turn's abort signal killed (see bash).
+const SHELL_CANCELLED_MESSAGE: &str = "Command interrupted: cancelled by user";
+/// `stderr` of a PowerShell command of an already cancelled turn, which never started.
+const SHELL_NOT_RUN_MESSAGE: &str = "Command not run: cancelled by user";
 
 /// Timeout for REPL and PowerShell runs that do not ask for one (matches bash).
 const DEFAULT_SUBPROCESS_TIMEOUT_MS: u64 = 120_000;
@@ -4668,14 +4690,20 @@ struct CapturedRun {
     stdout: String,
     stderr: String,
     timed_out: bool,
+    /// The turn's abort signal fired while the run was going and it was killed.
+    cancelled: bool,
 }
 
 /// Run `command` with stdin closed, draining stdout and stderr on reader
 /// threads so a full pipe cannot stall the child. The run must exit and close
-/// its pipes before `timeout`; otherwise its whole process group is killed.
+/// its pipes before `timeout`, and before `abort_signal` (Ctrl-C) fires;
+/// otherwise its whole process group is killed. The child leads its own
+/// process group, so the terminal's Ctrl-C never reaches it: the abort signal
+/// is what stops it.
 fn run_captured_with_timeout(
     command: &mut Command,
     timeout: Duration,
+    abort_signal: Option<&runtime::HookAbortSignal>,
 ) -> std::io::Result<CapturedRun> {
     command
         .stdin(std::process::Stdio::null())
@@ -4695,6 +4723,7 @@ fn run_captured_with_timeout(
     let deadline = Instant::now() + timeout;
     let mut status = None;
     let mut drained = 0;
+    let mut cancelled = false;
     let timed_out = loop {
         if status.is_none() {
             status = match child.try_wait() {
@@ -4711,13 +4740,17 @@ fn run_captured_with_timeout(
         if status.is_some() && drained == 2 {
             break false;
         }
+        if abort_signal.is_some_and(runtime::HookAbortSignal::is_aborted) {
+            cancelled = true;
+            break false;
+        }
         if Instant::now() >= deadline {
             break true;
         }
         std::thread::sleep(Duration::from_millis(10));
     };
 
-    if timed_out {
+    if timed_out || cancelled {
         kill_process_tree(&mut child);
         if status.is_none() {
             status = child.wait().ok();
@@ -4738,6 +4771,7 @@ fn run_captured_with_timeout(
         stdout: take_captured(&stdout),
         stderr: take_captured(&stderr),
         timed_out,
+        cancelled,
     })
 }
 
@@ -5236,6 +5270,18 @@ fn execute_shell_command(
     timeout: Option<u64>,
     run_in_background: Option<bool>,
 ) -> std::io::Result<runtime::BashCommandOutput> {
+    let abort_signal = runtime::current_tool_abort_signal();
+    // The turn was cancelled before the command started: do not start it at all.
+    if abort_signal
+        .as_ref()
+        .is_some_and(runtime::HookAbortSignal::is_aborted)
+    {
+        return Ok(interrupted_shell_output(
+            String::new(),
+            SHELL_NOT_RUN_MESSAGE.to_string(),
+            "interrupted",
+        ));
+    }
     if run_in_background.unwrap_or(false) {
         let child = std::process::Command::new(shell)
             .arg("-NoProfile")
@@ -5273,36 +5319,30 @@ fn execute_shell_command(
         .arg(command);
 
     let timeout_ms = effective_subprocess_timeout_ms(timeout);
-    let run = run_captured_with_timeout(&mut process, Duration::from_millis(timeout_ms))?;
+    let run = run_captured_with_timeout(
+        &mut process,
+        Duration::from_millis(timeout_ms),
+        abort_signal.as_ref(),
+    )?;
     let stdout = run.stdout;
     let stderr = run.stderr;
-    if run.timed_out {
+    let stopped = if run.cancelled {
+        Some((SHELL_CANCELLED_MESSAGE.to_string(), "interrupted"))
+    } else if run.timed_out {
+        Some((
+            format!("Command exceeded timeout of {timeout_ms} ms"),
+            "timeout",
+        ))
+    } else {
+        None
+    };
+    if let Some((reason, interpretation)) = stopped {
         let stderr = if stderr.trim().is_empty() {
-            format!("Command exceeded timeout of {timeout_ms} ms")
+            reason
         } else {
-            format!(
-                "{}
-Command exceeded timeout of {timeout_ms} ms",
-                stderr.trim_end()
-            )
+            format!("{}\n{reason}", stderr.trim_end())
         };
-        return Ok(runtime::BashCommandOutput {
-            stdout,
-            stderr,
-            raw_output_path: None,
-            interrupted: true,
-            is_image: None,
-            background_task_id: None,
-            backgrounded_by_user: None,
-            assistant_auto_backgrounded: None,
-            dangerously_disable_sandbox: None,
-            return_code_interpretation: Some(String::from("timeout")),
-            no_output_expected: Some(false),
-            structured_content: None,
-            persisted_output_path: None,
-            persisted_output_size: None,
-            sandbox_status: None,
-        });
+        return Ok(interrupted_shell_output(stdout, stderr, interpretation));
     }
 
     Ok(runtime::BashCommandOutput {
@@ -5326,6 +5366,32 @@ Command exceeded timeout of {timeout_ms} ms",
         persisted_output_size: None,
         sandbox_status: None,
     })
+}
+
+/// Output of a PowerShell command that was killed before it finished (timeout or cancelled
+/// turn), or that a cancelled turn never started.
+fn interrupted_shell_output(
+    stdout: String,
+    stderr: String,
+    interpretation: &str,
+) -> runtime::BashCommandOutput {
+    runtime::BashCommandOutput {
+        no_output_expected: Some(false),
+        stdout,
+        stderr,
+        raw_output_path: None,
+        interrupted: true,
+        is_image: None,
+        background_task_id: None,
+        backgrounded_by_user: None,
+        assistant_auto_backgrounded: None,
+        dangerously_disable_sandbox: None,
+        return_code_interpretation: Some(interpretation.to_string()),
+        structured_content: None,
+        persisted_output_path: None,
+        persisted_output_size: None,
+        sandbox_status: None,
+    }
 }
 
 fn resolve_cell_index(
@@ -8451,6 +8517,211 @@ printf 'pwsh:%s' "$1"
                 .recv_timeout(Duration::from_millis(300))
                 .is_err(),
             "no connection may be opened for a cancelled turn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_cancelled_mid_run_kills_the_child_and_its_background_jobs() {
+        let marker = temp_path("repl-cancel-marker");
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let result = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool(
+                "REPL",
+                &json!({
+                    "language": "sh",
+                    "code": format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+                    "timeout_ms": 60_000
+                }),
+            )
+        });
+        aborter.join().expect("aborter thread");
+
+        let error = result.expect_err("a cancelled REPL run must fail");
+        assert_eq!(error, "REPL execution cancelled by user");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "REPL took {:?} to stop",
+            started.elapsed()
+        );
+        assert!(runtime::current_tool_abort_signal().is_none());
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the cancelled REPL code kept running"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_code_of_an_already_cancelled_turn_never_starts() {
+        let marker = temp_path("repl-cancelled-marker");
+        let signal = runtime::HookAbortSignal::new();
+        signal.abort();
+
+        let error = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool(
+                "REPL",
+                &json!({
+                    "language": "sh",
+                    "code": format!("touch '{}'", marker.display()),
+                    "timeout_ms": 5_000
+                }),
+            )
+        })
+        .expect_err("REPL code of a cancelled turn must not run");
+
+        assert_eq!(error, "REPL execution cancelled by user");
+        thread::sleep(Duration::from_millis(300));
+        assert!(!marker.exists(), "the cancelled turn's REPL code ran");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn powershell_cancelled_mid_run_kills_the_child_and_its_background_jobs() {
+        let shell = stub_powershell("pwsh-cancel");
+        let shell_path = shell.display().to_string();
+        let marker = temp_path("pwsh-cancel-marker");
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let output = runtime::with_tool_abort_signal(&signal, || {
+            super::execute_shell_command(
+                &shell_path,
+                &format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+                Some(60_000),
+                None,
+            )
+        })
+        .expect("a cancelled command still returns output");
+        aborter.join().expect("aborter thread");
+
+        assert!(output.interrupted);
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("interrupted")
+        );
+        assert!(
+            output.stderr.contains("cancelled by user"),
+            "{}",
+            output.stderr
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "PowerShell took {:?} to stop",
+            started.elapsed()
+        );
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the cancelled command kept running"
+        );
+
+        // A command of an already cancelled turn, foreground or background, never starts.
+        let never = temp_path("pwsh-never-marker");
+        for run_in_background in [false, true] {
+            let output = runtime::with_tool_abort_signal(&signal, || {
+                super::execute_shell_command(
+                    &shell_path,
+                    &format!("touch '{}'", never.display()),
+                    Some(5_000),
+                    Some(run_in_background),
+                )
+            })
+            .expect("PowerShell should answer");
+            assert!(output.interrupted, "background: {run_in_background}");
+            assert_eq!(output.background_task_id, None);
+            assert!(output.stderr.contains("not run"), "{}", output.stderr);
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert!(!never.exists(), "the cancelled turn's command ran");
+        let _ = fs::remove_dir_all(shell.parent().expect("stub dir"));
+    }
+
+    /// Ctrl-C while a REPL tool runs: the tool stops at once, and the session keeps a result
+    /// for every tool use of the cancelled turn.
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_running_repl_tool_ends_the_turn_with_paired_tool_results() {
+        struct ReplThenEcho;
+        impl runtime::ApiClient for ReplThenEcho {
+            fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                assert_eq!(request.messages.len(), 1, "a cancelled turn must stop");
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "repl-1".to_string(),
+                        name: "REPL".to_string(),
+                        input: json!({"language": "sh", "code": "sleep 5", "timeout_ms": 60_000})
+                            .to_string(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "repl-2".to_string(),
+                        name: "REPL".to_string(),
+                        input: json!({"language": "sh", "code": "echo never"}).to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+        struct BuiltinTools;
+        impl ToolExecutor for BuiltinTools {
+            fn execute(
+                &mut self,
+                tool_name: &str,
+                input: &str,
+            ) -> Result<String, runtime::ToolError> {
+                let value = serde_json::from_str(input).expect("tool input json");
+                execute_tool(tool_name, &value).map_err(runtime::ToolError::new)
+            }
+        }
+
+        let signal = runtime::HookAbortSignal::new();
+        let mut conversation = ConversationRuntime::new(
+            Session::new(),
+            ReplThenEcho,
+            BuiltinTools,
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(signal.clone());
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let error = conversation
+            .run_turn("run something slow", None)
+            .expect_err("the turn should be cancelled");
+        aborter.join().expect("aborter thread");
+
+        assert!(error.is_cancelled(), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the turn took {:?} to stop",
+            started.elapsed()
+        );
+        let messages = &conversation.session().messages;
+        assert_eq!(messages.len(), 4, "{messages:#?}");
+        let results = messages[2..]
+            .iter()
+            .map(|message| match &message.blocks[0] {
+                runtime::ContentBlock::ToolResult {
+                    tool_use_id,
+                    output,
+                    is_error,
+                    ..
+                } => (tool_use_id.as_str(), output.as_str(), *is_error),
+                other => panic!("expected a tool result, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results,
+            vec![
+                ("repl-1", "REPL execution cancelled by user", true),
+                ("repl-2", "tool call cancelled by user before it ran", true),
+            ]
         );
     }
 
