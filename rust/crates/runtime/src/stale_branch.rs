@@ -520,8 +520,11 @@ mod tests {
             }
         }
 
-        // A file named like the branch must not turn the ref into a path.
-        fs::write(root.join("topic"), "not a ref\n").expect("write decoy file");
+        // Files named like the ranges must not turn them into paths: without
+        // the `--` fence git fails with "ambiguous argument 'main..topic'".
+        for decoy in ["main..topic", "topic..main"] {
+            fs::write(root.join(decoy), "not a ref\n").expect("write decoy file");
+        }
         assert_eq!(
             check_freshness_in("topic", "main", &root),
             BranchFreshness::Fresh
