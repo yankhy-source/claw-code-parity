@@ -37,7 +37,10 @@ pub mod trust_resolver;
 mod usage;
 pub mod worker_boot;
 
-pub use bash::{execute_bash, BashCommandInput, BashCommandOutput};
+pub use bash::{
+    execute_bash, BashCommandInput, BashCommandOutput, COMMAND_INTERRUPTED_BY_CANCEL,
+    COMMAND_NOT_RUN_AFTER_CANCEL,
+};
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};
 pub use compact::{
     compact_session, estimate_session_tokens, format_compact_summary,

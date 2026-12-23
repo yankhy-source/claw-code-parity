@@ -4704,10 +4704,6 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
 
 /// Tool result of a REPL run that the turn's abort signal (Ctrl-C) stopped or never started.
 const REPL_CANCELLED_MESSAGE: &str = "REPL execution cancelled by user";
-/// `stderr` of a PowerShell command that the turn's abort signal killed (see bash).
-const SHELL_CANCELLED_MESSAGE: &str = "Command interrupted: cancelled by user";
-/// `stderr` of a PowerShell command of an already cancelled turn, which never started.
-const SHELL_NOT_RUN_MESSAGE: &str = "Command not run: cancelled by user";
 
 /// Timeout for REPL and PowerShell runs that do not ask for one (matches bash).
 const DEFAULT_SUBPROCESS_TIMEOUT_MS: u64 = 120_000;
@@ -5317,7 +5313,7 @@ fn execute_shell_command(
     {
         return Ok(interrupted_shell_output(
             String::new(),
-            SHELL_NOT_RUN_MESSAGE.to_string(),
+            runtime::COMMAND_NOT_RUN_AFTER_CANCEL.to_string(),
             "interrupted",
         ));
     }
@@ -5366,7 +5362,10 @@ fn execute_shell_command(
     let stdout = run.stdout;
     let stderr = run.stderr;
     let stopped = if run.cancelled {
-        Some((SHELL_CANCELLED_MESSAGE.to_string(), "interrupted"))
+        Some((
+            runtime::COMMAND_INTERRUPTED_BY_CANCEL.to_string(),
+            "interrupted",
+        ))
     } else if run.timed_out {
         Some((
             format!("Command exceeded timeout of {timeout_ms} ms"),
@@ -8740,8 +8739,11 @@ printf 'pwsh:%s' "$1"
             output.return_code_interpretation.as_deref(),
             Some("interrupted")
         );
+        // The same text as a cancelled bash command.
         assert!(
-            output.stderr.contains("cancelled by user"),
+            output
+                .stderr
+                .ends_with("Command interrupted: the turn was cancelled"),
             "{}",
             output.stderr
         );
@@ -8770,7 +8772,7 @@ printf 'pwsh:%s' "$1"
             .expect("PowerShell should answer");
             assert!(output.interrupted, "background: {run_in_background}");
             assert_eq!(output.background_task_id, None);
-            assert!(output.stderr.contains("not run"), "{}", output.stderr);
+            assert_eq!(output.stderr, "Command not run: the turn was cancelled");
         }
         thread::sleep(Duration::from_millis(300));
         assert!(!never.exists(), "the cancelled turn's command ran");
