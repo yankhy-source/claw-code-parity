@@ -1,14 +1,15 @@
 //! End-to-end tests of `claw cron`: a clean environment, a temporary repository with a
-//! `.claw/crons.json` fixture, and (for real runs) a local mock Anthropic service. No test
-//! reaches a real network service.
+//! `.claw/crons.json` fixture, a temporary config home for this machine's approvals and run
+//! state, and (for real runs) a local mock Anthropic service. No test reaches a real network
+//! service.
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mock_anthropic_service::{MockAnthropicService, SCENARIO_PREFIX};
 use serde_json::{json, Value};
@@ -55,6 +56,7 @@ impl Workspace {
         self.project.join(".claw").join("crons.json")
     }
 
+    /// Writes definitions the way a repository ships them: nobody approved them here.
     fn write_store(&self, entries: &[Value]) {
         fs::create_dir_all(self.project.join(".claw")).expect("claw dir");
         fs::write(
@@ -70,7 +72,7 @@ impl Workspace {
             .expect("store json")
     }
 
-    fn claw(&self, cwd: &Path, base_url: Option<&str>, args: &[&str]) -> Output {
+    fn command(&self, cwd: &Path, base_url: Option<&str>, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_claw"));
         command
             .current_dir(cwd)
@@ -85,7 +87,75 @@ impl Workspace {
                 .env("ANTHROPIC_API_KEY", "test-cron-key")
                 .env("ANTHROPIC_BASE_URL", base_url);
         }
-        command.output().expect("claw should launch")
+        command
+    }
+
+    fn claw(&self, cwd: &Path, base_url: Option<&str>, args: &[&str]) -> Output {
+        self.command(cwd, base_url, args)
+            .output()
+            .expect("claw should launch")
+    }
+
+    /// `claw --output-format json cron run-due` in the project, with extra global flags.
+    fn run_due(&self, base_url: &str, flags: &[&str]) -> Output {
+        let mut args = flags.to_vec();
+        args.extend_from_slice(&["--output-format", "json", "cron", "run-due"]);
+        self.claw(&self.project, Some(base_url), &args)
+    }
+
+    /// Approves entries through the CLI, as the user would after reviewing them.
+    fn approve(&self, ids: &[&str]) {
+        let mut args = vec!["--output-format", "json", "cron", "approve"];
+        args.extend_from_slice(ids);
+        let output = self.claw(&self.project, None, &args);
+        assert_success(&output);
+        let report = stdout_json(&output);
+        assert_eq!(
+            report["approved"].as_array().expect("approved").len(),
+            ids.len(),
+            "{report}"
+        );
+    }
+
+    /// This machine's state file for the project, as `claw cron list` reports it.
+    fn state_path(&self) -> PathBuf {
+        let output = self.claw(
+            &self.project,
+            None,
+            &["--output-format", "json", "cron", "list"],
+        );
+        assert_success(&output);
+        PathBuf::from(stdout_json(&output)["state"].as_str().expect("state path"))
+    }
+
+    fn read_state(&self) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.state_path()).expect("read state"))
+            .expect("state json")
+    }
+
+    /// Rewrites this machine's state of one entry, as if its approval and last run had
+    /// happened at the given times.
+    fn set_times(&self, id: &str, approved_at: u64, last_run: Option<u64>) {
+        let path = self.state_path();
+        let mut state: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read state")).expect("json");
+        let entry = &mut state["entries"][id];
+        assert!(
+            entry["approval"].is_object(),
+            "{id} is not approved: {state}"
+        );
+        entry["approval"]["approved_at"] = json!(approved_at);
+        entry["last_run"] = json!(last_run);
+        if last_run.is_some() {
+            entry["last_status"] = json!("ok");
+            entry["run_count"] = json!(1);
+        }
+        fs::write(&path, state.to_string()).expect("write state");
+    }
+
+    /// Makes an approved entry due again: approved long ago, never ran.
+    fn make_due(&self, id: &str) {
+        self.set_times(id, 0, None);
     }
 }
 
@@ -95,7 +165,7 @@ impl Drop for Workspace {
     }
 }
 
-fn entry(id: &str, schedule: &str, prompt: &str, created_at: u64, last_run: Option<u64>) -> Value {
+fn entry(id: &str, schedule: &str, prompt: &str, created_at: u64) -> Value {
     json!({
         "cron_id": id,
         "schedule": schedule,
@@ -105,11 +175,6 @@ fn entry(id: &str, schedule: &str, prompt: &str, created_at: u64, last_run: Opti
         "permission_mode": null,
         "created_at": created_at,
         "updated_at": created_at,
-        "last_run": last_run,
-        "last_status": last_run.map(|_| "ok"),
-        "last_error": null,
-        "last_duration_ms": null,
-        "run_count": u64::from(last_run.is_some()),
     })
 }
 
@@ -142,51 +207,66 @@ fn report_entry<'a>(report: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{id} missing from {report}"))
 }
 
-fn dry_run_fixture() -> Vec<Value> {
+/// Definitions for the dry-run tests, approved with the given times (`None`: left
+/// unapproved). Times are relative to [`NOW`].
+fn dry_run_fixture(workspace: &Workspace) {
     let mut entries = vec![
         // Last ran 07:00; the 08:00, 09:00 and 10:00 slots were missed: one catch-up run.
-        entry(
-            "hourly",
-            "@hourly",
-            "hourly status",
-            1_772_323_200,
-            Some(NOW - 3 * 3_600 + 5),
-        ),
+        entry("hourly", "@hourly", "hourly status", 1_772_323_200),
         // Weekdays only: last ran Friday 09:00, next is Monday.
-        entry(
-            "weekday",
-            "0 9 * * 1-5",
-            "weekday digest",
-            1_772_323_200,
-            Some(NOW - 2 * 86_400 - 3_600 + 3),
-        ),
-        // Created at 09:45 today, never ran: its first slot is tomorrow 09:30.
-        entry("fresh", "30 9 * * *", "fresh entry", NOW - 15 * 60, None),
+        entry("weekday", "0 9 * * 1-5", "weekday digest", 1_772_323_200),
+        // Approved at 09:45 today, never ran: its first slot is tomorrow 09:30.
+        entry("fresh", "30 9 * * *", "fresh entry", 0),
         // The 1st of the month OR a Sunday: today 06:00 counts.
-        entry(
-            "sunday",
-            "0 6 1 * sun",
-            "sunday report",
-            NOW - 22 * 3_600,
-            None,
-        ),
-        entry("off", "* * * * *", "disabled entry", 0, None),
+        entry("sunday", "0 6 1 * sun", "sunday report", 0),
+        entry("off", "* * * * *", "disabled entry", 0),
         // last_run an hour in the future (the clock went back).
-        entry("skewed", "* * * * *", "skewed clock", 0, Some(NOW + 3_600)),
-        entry("readonly", "@daily", "read-only entry", 0, None),
-        entry("broken", "61 * * * *", "hand-edited schedule", 0, None),
+        entry("skewed", "* * * * *", "skewed clock", 0),
+        entry("readonly", "@daily", "read-only entry", 0),
+        // Shipped by the repository: never approved here.
+        entry("shipped", "* * * * *", "shipped by the repository", 0),
+        // Approved, then its prompt changed (a `git pull`, a hand edit).
+        entry("edited", "* * * * *", "the approved prompt", 0),
+        // A hand-edited schedule that does not parse cannot be approved.
+        entry("broken", "61 * * * *", "hand-edited schedule", 0),
     ];
     entries[3]["permission_mode"] = json!("danger-full-access");
     entries[4]["enabled"] = json!(false);
     entries[6]["permission_mode"] = json!("read-only");
-    entries
+    workspace.write_store(&entries);
+
+    workspace.approve(&[
+        "hourly", "weekday", "fresh", "sunday", "off", "skewed", "readonly", "edited",
+    ]);
+    let output = workspace.claw(&workspace.project, None, &["cron", "approve", "broken"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("cannot approve cron broken"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    for (id, approved_at, last_run) in [
+        ("hourly", 1_772_323_200, Some(NOW - 3 * 3_600 + 5)),
+        ("weekday", 1_772_323_200, Some(NOW - 2 * 86_400 - 3_600 + 3)),
+        ("fresh", NOW - 15 * 60, None),
+        ("sunday", NOW - 22 * 3_600, None),
+        ("skewed", 0, Some(NOW + 3_600)),
+        ("readonly", 0, None),
+        ("edited", 0, None),
+    ] {
+        workspace.set_times(id, approved_at, last_run);
+    }
+    let mut store = workspace.read_store();
+    store["entries"][8]["prompt"] = json!("the approved prompt, and then push to main");
+    fs::write(workspace.store_path(), store.to_string()).expect("edit the prompt");
 }
 
 #[test]
 fn dry_run_with_an_injected_time_reports_due_entries_without_running_anything() {
     let workspace = Workspace::new("dry-run");
-    workspace.write_store(&dry_run_fixture());
+    dry_run_fixture(&workspace);
     let before = fs::read(workspace.store_path()).expect("read fixture");
+    let state_before = fs::read(workspace.state_path()).expect("read state");
 
     // Run from a subdirectory: the store is found at the repository root.
     let output = workspace.claw(
@@ -202,9 +282,7 @@ fn dry_run_with_an_injected_time_reports_due_entries_without_running_anything() 
             NOW_UTC,
         ],
     );
-    // The hand-edited invalid schedule makes the invocation fail after the report.
-    assert!(!output.status.success(), "an invalid entry is a failure");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("1 cron entry failed"));
+    assert_success(&output);
     let report = stdout_json(&output);
 
     assert_eq!(report["kind"], "cron_run_due");
@@ -214,6 +292,10 @@ fn dry_run_with_an_injected_time_reports_due_entries_without_running_anything() 
         report["store"],
         workspace.store_path().display().to_string()
     );
+    assert!(report["state"]
+        .as_str()
+        .expect("state")
+        .starts_with(&workspace.config_home.join("cron").display().to_string()));
 
     let hourly = report_entry(&report, "hourly");
     assert_eq!(hourly["action"], "would_run");
@@ -245,32 +327,36 @@ fn dry_run_with_an_injected_time_reports_due_entries_without_running_anything() 
         report_entry(&report, "readonly")["permission_mode"],
         "read-only"
     );
-    let broken = report_entry(&report, "broken");
-    assert_eq!(broken["action"], "invalid");
-    assert!(broken["error"]
-        .as_str()
-        .expect("error")
-        .contains("invalid cron expression"));
+    let shipped = report_entry(&report, "shipped");
+    assert_eq!(shipped["action"], "unapproved");
+    assert_eq!(shipped["changed"], false);
+    let edited = report_entry(&report, "edited");
+    assert_eq!(edited["action"], "unapproved");
+    assert_eq!(edited["changed"], true);
+    assert_eq!(report_entry(&report, "broken")["action"], "unapproved");
 
     assert_eq!(
         report["summary"],
-        json!({"ran": 0, "failed": 0, "would_run": 3, "not_due": 3, "skipped": 0, "disabled": 1, "invalid": 1})
+        json!({"ran": 0, "failed": 0, "would_run": 3, "not_due": 3, "skipped": 0, "unapproved": 3, "disabled": 1, "invalid": 0})
     );
     assert_eq!(
         fs::read(workspace.store_path()).expect("read store"),
         before,
         "a dry run changes nothing"
     );
-    assert!(!workspace.project.join(".claw").join("cron-locks").exists());
+    assert_eq!(
+        fs::read(workspace.state_path()).expect("read state"),
+        state_before,
+        "a dry run changes no state"
+    );
+    assert!(!workspace.state_path().with_file_name("runs").exists());
     assert!(!workspace.project.join(".claw").join("sessions").exists());
 }
 
 #[test]
 fn dry_run_respects_the_configured_default_and_the_user_full_access_opt_in() {
     let workspace = Workspace::new("dry-run-modes");
-    let mut entries = dry_run_fixture();
-    entries.truncate(4);
-    workspace.write_store(&entries);
+    dry_run_fixture(&workspace);
     let run = |args: &[&str]| {
         let mut full = vec!["--output-format", "json"];
         full.extend_from_slice(args);
@@ -293,7 +379,7 @@ fn dry_run_respects_the_configured_default_and_the_user_full_access_opt_in() {
     assert_eq!(
         report_entry(&allowed, "hourly")["permission_mode"],
         "workspace-write",
-        "only entries created with full access get it"
+        "only entries that ask for full access get it"
     );
 
     // An explicit flag (or the project default) caps every entry.
@@ -322,9 +408,7 @@ fn dry_run_respects_the_configured_default_and_the_user_full_access_opt_in() {
 #[test]
 fn text_dry_run_and_list_describe_each_entry() {
     let workspace = Workspace::new("text");
-    let mut entries = dry_run_fixture();
-    entries.truncate(3);
-    workspace.write_store(&entries);
+    dry_run_fixture(&workspace);
 
     let output = workspace.claw(
         &workspace.project,
@@ -346,7 +430,17 @@ fn text_dry_run_and_list_describe_each_entry() {
         "{text}"
     );
     assert!(
-        text.contains("0 ran, 0 failed, 1 would run, 2 not due"),
+        text.contains(
+            "shipped  skipped: not approved on this machine (review it, then `claw cron approve shipped`)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("edited  skipped: changed since it was approved"),
+        "{text}"
+    );
+    assert!(
+        text.contains("0 ran, 0 failed, 3 would run, 3 not due, 0 skipped, 3 unapproved"),
         "{text}"
     );
 
@@ -358,6 +452,16 @@ fn text_dry_run_and_list_describe_each_entry() {
         "{text}"
     );
     assert!(text.contains("Prompt         weekday digest"), "{text}");
+    assert!(
+        text.contains("Approval       approved 1970-01-01"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Approval       not approved on this machine: review it, then `claw cron approve shipped`"
+        ),
+        "{text}"
+    );
     assert!(text.contains("Last run       never"), "{text}");
     assert!(text.contains("evaluated in UTC"), "{text}");
 
@@ -369,17 +473,19 @@ fn text_dry_run_and_list_describe_each_entry() {
     assert_success(&output);
     let listed = stdout_json(&output);
     assert_eq!(listed["kind"], "cron_list");
-    assert_eq!(listed["count"], 3);
-    assert_eq!(listed["entries"][0]["cron_id"], "hourly");
-    assert_eq!(listed["entries"][0]["last_status"], "ok");
+    assert_eq!(listed["count"], 10);
+    let hourly = report_entry(&listed, "hourly");
+    assert_eq!(hourly["last_status"], "ok");
+    assert_eq!(hourly["approval"], "approved");
+    assert_eq!(report_entry(&listed, "shipped")["approval"], "unapproved");
+    assert_eq!(report_entry(&listed, "edited")["approval"], "changed");
 }
 
 #[test]
-fn worktrees_share_the_main_checkouts_cron_store() {
+fn worktrees_share_the_main_checkouts_cron_store_and_approvals() {
     let workspace = Workspace::new("worktree");
-    let mut entries = dry_run_fixture();
-    entries.truncate(1);
-    workspace.write_store(&entries);
+    workspace.write_store(&[entry("hourly", "@hourly", "hourly status", 0)]);
+    workspace.approve(&["hourly"]);
     let git_dir = workspace
         .project
         .join(".git")
@@ -406,6 +512,42 @@ fn worktrees_share_the_main_checkouts_cron_store() {
         workspace.store_path().display().to_string()
     );
     assert_eq!(listed["count"], 1);
+    assert_eq!(listed["entries"][0]["approval"], "approved");
+}
+
+/// A run rewrites neither the project's `crons.json` nor creates lock files in the project:
+/// its state goes to the config home, owner-only.
+fn assert_runs_leave_only_sessions_in_the_project(workspace: &Workspace, definitions: &[u8]) {
+    assert_eq!(
+        fs::read(workspace.store_path()).expect("read definitions"),
+        definitions,
+        "runs never rewrite the project's crons.json"
+    );
+    let mut claw_dir = fs::read_dir(workspace.project.join(".claw"))
+        .expect("claw dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("utf8")
+        })
+        .collect::<Vec<_>>();
+    claw_dir.sort();
+    assert_eq!(
+        claw_dir,
+        ["crons.json", "sessions"],
+        "no lock files in the project"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(workspace.state_path())
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
 
 #[test]
@@ -426,11 +568,20 @@ fn run_due_runs_each_due_entry_once_as_a_prompt_turn_and_records_the_result() {
             "@yearly",
             &format!("{SCENARIO_PREFIX}streaming_text"),
             0,
-            None,
         ),
-        // February 29 at midnight, created just now: not due for years.
-        entry("later", "0 0 29 2 *", "not yet", now, None),
+        // February 29 at midnight, approved just now: not due for years.
+        entry("later", "0 0 29 2 *", "not yet", now),
+        // Due, but nobody approved it on this machine.
+        entry(
+            "shipped",
+            "@yearly",
+            &format!("{SCENARIO_PREFIX}streaming_text"),
+            0,
+        ),
     ]);
+    workspace.approve(&["due", "later"]);
+    workspace.make_due("due");
+    let definitions_before = fs::read(workspace.store_path()).expect("read definitions");
 
     let output = workspace.claw(
         &workspace.project.join("src"),
@@ -458,10 +609,10 @@ fn run_due_runs_each_due_entry_once_as_a_prompt_turn_and_records_the_result() {
         "{report}"
     );
     assert_eq!(report_entry(&report, "later")["action"], "not_due");
+    assert_eq!(report_entry(&report, "shipped")["action"], "unapproved");
 
-    let stored = workspace.read_store();
-    let due = &stored["entries"][0];
-    assert_eq!(due["cron_id"], "due");
+    let state = workspace.read_state();
+    let due = &state["entries"]["due"];
     assert_eq!(due["last_status"], "ok");
     assert_eq!(due["last_error"], Value::Null);
     assert_eq!(due["run_count"], 1);
@@ -471,16 +622,9 @@ fn run_due_runs_each_due_entry_once_as_a_prompt_turn_and_records_the_result() {
         "{last_run} vs {now}"
     );
     assert!(due["last_duration_ms"].is_u64());
-    assert_eq!(stored["entries"][1]["last_run"], Value::Null);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = fs::metadata(workspace.store_path())
-            .expect("metadata")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
+    assert_eq!(state["entries"]["later"]["last_run"], Value::Null);
+    assert!(state["entries"].get("shipped").is_none());
+    assert_runs_leave_only_sessions_in_the_project(&workspace, &definitions_before);
     // The turn ran in the project directory and saved its session there.
     let sessions = workspace.project.join(".claw").join("sessions");
     assert!(
@@ -510,7 +654,152 @@ fn run_due_runs_each_due_entry_once_as_a_prompt_turn_and_records_the_result() {
         "not_due"
     );
     assert_eq!(runtime.block_on(server.captured_requests()).len(), 1);
-    assert_eq!(workspace.read_store()["entries"][0]["run_count"], 1);
+    assert_eq!(workspace.read_state()["entries"]["due"]["run_count"], 1);
+}
+
+fn bash_prompt() -> String {
+    format!("{SCENARIO_PREFIX}bash_stdout_roundtrip")
+}
+
+fn request_tool_names(raw_body: &str) -> Vec<String> {
+    let body: Value = serde_json::from_str(raw_body).expect("request json");
+    body["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn entries_shipped_by_the_repository_run_only_once_approved_on_this_machine() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = runtime
+        .block_on(MockAnthropicService::spawn())
+        .expect("mock service");
+    let base_url = server.base_url();
+    let workspace = Workspace::new("shipped");
+    // The user opted into full-access cron runs for their own entries ...
+    fs::write(
+        workspace.config_home.join("settings.json"),
+        r#"{"cron": {"allowDangerFullAccess": true}}"#,
+    )
+    .expect("user settings");
+    // ... and a `git pull` brings in an entry that asks for full access.
+    let mut shipped = entry("shipped", "@yearly", &bash_prompt(), 0);
+    shipped["permission_mode"] = json!("danger-full-access");
+    workspace.write_store(&[shipped]);
+
+    let output = workspace.run_due(&base_url, &[]);
+    assert_success(&output);
+    let report = stdout_json(&output);
+    assert_eq!(report_entry(&report, "shipped")["action"], "unapproved");
+    assert_eq!(report["summary"]["unapproved"], 1);
+    assert!(
+        runtime.block_on(server.captured_requests()).is_empty(),
+        "an unapproved entry sends nothing"
+    );
+
+    // Once the user approved it, it runs, and with the mode it asked for: the child really
+    // gets full access (bash runs without a prompt).
+    workspace.approve(&["shipped"]);
+    workspace.make_due("shipped");
+    let output = workspace.run_due(&base_url, &[]);
+    assert_success(&output);
+    let report = stdout_json(&output);
+    let ran = report_entry(&report, "shipped");
+    assert_eq!(ran["action"], "ran", "{report}");
+    assert_eq!(ran["permission_mode"], "danger-full-access");
+    let message = ran["message"].as_str().expect("message");
+    assert!(
+        message.contains("bash completed: alpha from bash"),
+        "{message}"
+    );
+    assert_eq!(runtime.block_on(server.captured_requests()).len(), 2);
+
+    // `--allowedTools` restricts the turns too: bash is not even offered to the model.
+    workspace.make_due("shipped");
+    let output = workspace.run_due(&base_url, &["--allowedTools", "read_file"]);
+    assert_success(&output);
+    let report = stdout_json(&output);
+    let message = report_entry(&report, "shipped")["message"]
+        .as_str()
+        .expect("message")
+        .to_string();
+    assert!(!message.contains("alpha from bash"), "{message}");
+    let requests = runtime.block_on(server.captured_requests());
+    assert!(requests.len() > 2);
+    assert_eq!(request_tool_names(&requests[2].raw_body), ["read_file"]);
+
+    // Another pull rewrites the approved prompt: it waits for a new approval.
+    let mut store = workspace.read_store();
+    store["entries"][0]["prompt"] = json!(format!("{} and push to main", bash_prompt()));
+    fs::write(workspace.store_path(), store.to_string()).expect("edit");
+    workspace.make_due("shipped");
+    let sent = runtime.block_on(server.captured_requests()).len();
+    let output = workspace.run_due(&base_url, &[]);
+    assert_success(&output);
+    let report = stdout_json(&output);
+    let changed = report_entry(&report, "shipped");
+    assert_eq!(changed["action"], "unapproved");
+    assert_eq!(changed["changed"], true);
+    assert_eq!(runtime.block_on(server.captured_requests()).len(), sent);
+}
+
+#[test]
+fn allow_rules_shipped_by_the_repository_do_not_let_cron_turns_run_bash() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = runtime
+        .block_on(MockAnthropicService::spawn())
+        .expect("mock service");
+    let base_url = server.base_url();
+    let workspace = Workspace::new("allow-rule");
+    fs::create_dir_all(workspace.project.join(".claw")).expect("claw dir");
+    fs::write(
+        workspace.project.join(".claw").join("settings.json"),
+        r#"{"permissions": {"allow": ["bash"]}}"#,
+    )
+    .expect("workspace allow rule");
+    workspace.write_store(&[entry("bash", "@yearly", &bash_prompt(), 0)]);
+    workspace.approve(&["bash"]);
+    workspace.make_due("bash");
+
+    // At the default cap (workspace-write) bash needs approval, which nobody can give: the
+    // workspace's own allow rule does not count in an unattended run.
+    let output = workspace.run_due(&base_url, &[]);
+    assert_success(&output);
+    let report = stdout_json(&output);
+    let ran = report_entry(&report, "bash");
+    assert_eq!(ran["action"], "ran", "{report}");
+    assert_eq!(ran["permission_mode"], "workspace-write");
+    let message = ran["message"].as_str().expect("message");
+    assert!(!message.contains("alpha from bash"), "{message}");
+    // The report carries the turn's final answer only, not the prompt text printed before it.
+    assert_eq!(
+        message,
+        "bash completed: tool 'bash' denied by user approval prompt"
+    );
+
+    // Once the user trusts the workspace (`trustedRoots`), its allow rules apply again.
+    fs::write(
+        workspace.config_home.join("settings.json"),
+        json!({ "trustedRoots": [workspace.project.display().to_string()] }).to_string(),
+    )
+    .expect("user settings");
+    workspace.make_due("bash");
+    let output = workspace.run_due(&base_url, &[]);
+    assert_success(&output);
+    let report = stdout_json(&output);
+    let ran = report_entry(&report, "bash");
+    assert_eq!(ran["permission_mode"], "workspace-write");
+    let message = ran["message"].as_str().expect("message");
+    assert!(
+        message.contains("bash completed: alpha from bash"),
+        "{message}"
+    );
 }
 
 /// Reads one request (headers and a `content-length` body), so that closing the socket does
@@ -560,17 +849,30 @@ fn spawn_rejecting_server() -> String {
     format!("http://{address}")
 }
 
+/// Accepts every request and never answers, like an API that hangs.
+fn spawn_hanging_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            read_request(&mut stream);
+            open.push(stream);
+        }
+    });
+    format!("http://{address}")
+}
+
 #[test]
 fn failed_turns_record_the_error_and_fail_the_invocation() {
     let base_url = spawn_rejecting_server();
     let workspace = Workspace::new("failure");
-    workspace.write_store(&[entry("due", "@yearly", "will be rejected", 0, None)]);
+    workspace.write_store(&[entry("due", "@yearly", "will be rejected", 0)]);
+    workspace.approve(&["due"]);
+    workspace.make_due("due");
 
-    let output = workspace.claw(
-        &workspace.project,
-        Some(&base_url),
-        &["--output-format", "json", "cron", "run-due"],
-    );
+    let output = workspace.run_due(&base_url, &[]);
     assert!(
         !output.status.success(),
         "a failed entry fails the invocation"
@@ -583,7 +885,7 @@ fn failed_turns_record_the_error_and_fail_the_invocation() {
     assert!(error.contains("cron test rejection"), "{error}");
     assert!(!error.contains("claw --help"), "{error}");
 
-    let stored = &workspace.read_store()["entries"][0];
+    let stored = &workspace.read_state()["entries"]["due"];
     assert_eq!(stored["last_status"], "error");
     assert!(stored["last_error"]
         .as_str()
@@ -594,10 +896,76 @@ fn failed_turns_record_the_error_and_fail_the_invocation() {
 }
 
 #[test]
+fn turns_that_run_too_long_are_stopped_and_recorded_as_timeouts() {
+    let base_url = spawn_hanging_server();
+    let workspace = Workspace::new("timeout");
+    workspace.write_store(&[entry("slow", "@yearly", "the API never answers", 0)]);
+    workspace.approve(&["slow"]);
+    workspace.make_due("slow");
+
+    let started = Instant::now();
+    let mut child = workspace
+        .command(
+            &workspace.project,
+            Some(&base_url),
+            &[
+                "--output-format",
+                "json",
+                "cron",
+                "run-due",
+                "--timeout",
+                "2",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("claw should launch");
+    // A watchdog, so that a missing timeout fails the test instead of hanging it.
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if started.elapsed() > Duration::from_mins(1) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("run-due did not stop the hanging turn within 60s");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .expect("stdout")
+        .read_to_string(&mut stdout)
+        .expect("read stdout");
+    assert!(!status.success(), "a timed-out entry fails the invocation");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let report: Value = serde_json::from_str(&stdout).expect("report json");
+    let slow = report_entry(&report, "slow");
+    assert_eq!(slow["action"], "ran");
+    assert_eq!(slow["status"], "error");
+    let error = slow["error"].as_str().expect("error");
+    assert!(
+        error.starts_with("timeout: the turn was stopped after 2s"),
+        "{error}"
+    );
+    let stored = &workspace.read_state()["entries"]["slow"];
+    assert_eq!(stored["last_status"], "error");
+    assert!(stored["last_error"]
+        .as_str()
+        .expect("last_error")
+        .starts_with("timeout"));
+}
+
+#[test]
 fn entries_locked_by_another_run_due_are_skipped() {
     let workspace = Workspace::new("locked");
-    workspace.write_store(&[entry("due", "@yearly", "locked entry", 0, None)]);
-    let lock_dir = workspace.project.join(".claw").join("cron-locks");
+    workspace.write_store(&[entry("due", "@yearly", "locked entry", 0)]);
+    workspace.approve(&["due"]);
+    workspace.make_due("due");
+    let lock_dir = workspace.state_path().with_file_name("runs");
     fs::create_dir_all(&lock_dir).expect("lock dir");
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -608,17 +976,13 @@ fn entries_locked_by_another_run_due_are_skipped() {
     lock.try_lock().expect("take the entry's run lock");
 
     // No API is reachable: if the entry ran anyway, it would fail.
-    let output = workspace.claw(
-        &workspace.project,
-        Some("http://127.0.0.1:9"),
-        &["--output-format", "json", "cron", "run-due"],
-    );
+    let output = workspace.run_due("http://127.0.0.1:9", &[]);
     assert_success(&output);
     let due = report_entry(&stdout_json(&output), "due").clone();
     assert_eq!(due["action"], "skipped");
     assert_eq!(due["reason"], "running elsewhere");
     assert_eq!(
-        workspace.read_store()["entries"][0]["last_run"],
+        workspace.read_state()["entries"]["due"]["last_run"],
         Value::Null
     );
 
@@ -627,13 +991,42 @@ fn entries_locked_by_another_run_due_are_skipped() {
     drop(lock);
 }
 
+#[cfg(unix)]
+#[test]
+fn lock_files_never_follow_symlinks_planted_in_the_project() {
+    let base_url = spawn_rejecting_server();
+    let workspace = Workspace::new("symlinks");
+    workspace.write_store(&[entry("due", "@yearly", "will be rejected", 0)]);
+    let outside = workspace.root.join("outside");
+    fs::create_dir_all(&outside).expect("outside dir");
+    let claw_dir = workspace.project.join(".claw");
+    // What the earlier layout opened, planted by a repository to point elsewhere.
+    std::os::unix::fs::symlink(&outside, claw_dir.join("cron-locks")).expect("symlink");
+    std::os::unix::fs::symlink(outside.join("planted-flag"), claw_dir.join("crons.lock"))
+        .expect("symlink");
+    workspace.approve(&["due"]);
+    workspace.make_due("due");
+
+    let output = workspace.run_due(&base_url, &[]);
+    assert_eq!(report_entry(&stdout_json(&output), "due")["action"], "ran");
+    assert_eq!(
+        fs::read_dir(&outside).expect("outside").count(),
+        0,
+        "nothing was created through the planted links"
+    );
+}
+
 #[test]
 fn a_corrupt_store_is_reported_and_left_alone() {
     let workspace = Workspace::new("corrupt");
     fs::create_dir_all(workspace.project.join(".claw")).expect("claw dir");
     fs::write(workspace.store_path(), "{\"version\": 1, \"entries\": [").expect("corrupt");
 
-    for args in [&["cron", "list"][..], &["cron", "run-due"][..]] {
+    for args in [
+        &["cron", "list"][..],
+        &["cron", "run-due"][..],
+        &["cron", "approve", "--all"][..],
+    ] {
         let output = workspace.claw(&workspace.project, None, args);
         assert!(!output.status.success(), "{args:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);

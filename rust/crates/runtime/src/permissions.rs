@@ -890,7 +890,8 @@ fn workspace_write_escape(path: &str, root: &Path) -> Option<(String, Option<Str
 /// Workspace files whose contents decide permissions: the settings files
 /// (`permissions`, hooks, MCP servers, sandbox), the `EnterPlanMode` state
 /// that `ExitPlanMode` restores into them, and the cron store, whose entries
-/// `claw cron run-due` runs unattended with the permission mode they name.
+/// `claw cron run-due` runs unattended (once approved) with the permission mode
+/// they name.
 /// Compared case-insensitively for case-insensitive filesystems.
 fn is_permission_settings_path(relative: &Path) -> bool {
     let parts = relative

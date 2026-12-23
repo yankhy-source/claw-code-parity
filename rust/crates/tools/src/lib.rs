@@ -11,7 +11,7 @@ use api::{
 use plugins::PluginTool;
 use reqwest::blocking::Client;
 use runtime::{
-    cron::{format_utc_timestamp, CronJob, CronPermission, CronStore, NewCronJob},
+    cron::{format_utc_timestamp, CronEntry, CronPermission, CronStore, NewCronJob},
     current_date, edit_file, execute_bash, glob_search, grep_search, load_system_prompt,
     lsp_client::LspRegistry,
     mcp_tool_bridge::McpToolRegistry,
@@ -1009,7 +1009,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronCreate",
-            description: "Save a recurring prompt for this project in <repo>/.claw/crons.json. The schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week) or a macro such as @hourly, evaluated in UTC; invalid schedules are rejected. claw has no background daemon: due entries run only when `claw cron run-due` is invoked (the user drives it from system cron, launchd or a systemd timer), each as one non-interactive turn in the project directory, at most once per invocation however many times it was missed. Runs use at most the project's default permission mode and never danger-full-access unless permission_mode asks for it and the user's settings allow it.",
+            description: "Save a recurring prompt for this project in <repo>/.claw/crons.json. The schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week) or a macro such as @hourly, evaluated in UTC; invalid schedules are rejected. claw has no background daemon: due entries run only when `claw cron run-due` is invoked (the user drives it from system cron, launchd or a systemd timer), each as one non-interactive turn in the project directory, at most once per invocation however many times it was missed. Creating an entry approves it on this machine; an entry that reaches crons.json any other way (by hand, through git) runs only after the user runs `claw cron approve <id>`, and any change to its schedule, prompt or permission_mode needs a new approval. Runs use at most the project's default permission mode and never danger-full-access unless permission_mode asks for it and the user's settings allow it; allow rules, hooks and plugin settings from the workspace's own settings files are ignored in these runs unless the user trusts the workspace (trustedRoots).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1458,11 +1458,11 @@ fn run_memory_write(input: MemoryWriteInput) -> Result<String, String> {
     }
 }
 
-/// Tasks, teams and cron entries are bookkeeping only; results say so.
+/// Tasks and teams are bookkeeping only; results say so.
 const TASK_RECORD_ONLY_NOTE: &str =
     "Recorded only: claw does not execute recorded tasks. Use the Agent tool to run work in a sub-agent.";
 const CRON_RUN_DUE_NOTE: &str =
-    "Saved in the project's .claw/crons.json. claw has no background daemon: due entries run when `claw cron run-due` is invoked, e.g. every minute from system cron, launchd or a systemd timer (see the README). Schedules are evaluated in UTC.";
+    "Saved in the project's .claw/crons.json and approved on this machine. claw has no background daemon: due entries run when `claw cron run-due` is invoked, e.g. every minute from system cron, launchd or a systemd timer (see the README). Schedules are evaluated in UTC. Entries that arrive in crons.json any other way (by hand, through git) run only after `claw cron approve <id>`.";
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_task_create(input: TaskCreateInput) -> Result<String, String> {
@@ -1724,26 +1724,28 @@ fn workspace_cron_store() -> Result<CronStore, String> {
     Ok(CronStore::discover(&cwd))
 }
 
-fn cron_entry_json(store: &CronStore, entry: &CronJob, now: u64) -> Value {
+fn cron_entry_json(store: &CronStore, entry: &CronEntry, now: u64) -> Value {
+    let (job, state) = (&entry.job, &entry.state);
     json!({
-        "cron_id": entry.cron_id,
-        "schedule": entry.schedule,
-        "prompt": entry.prompt,
-        "description": entry.description,
-        "enabled": entry.enabled,
-        "permission_mode": entry.permission_mode.map_or("default", CronPermission::as_str),
-        "created_at": entry.created_at,
-        "last_run": entry.last_run,
-        "last_run_utc": entry.last_run.map(format_utc_timestamp),
-        "last_status": entry.last_status.map(|status| {
-            if status == runtime::cron::CronRunStatus::Running && !store.is_running(&entry.cron_id) {
+        "cron_id": job.cron_id,
+        "schedule": job.schedule,
+        "prompt": job.prompt,
+        "description": job.description,
+        "enabled": job.enabled,
+        "permission_mode": job.permission_mode.map_or("default", CronPermission::as_str),
+        "created_at": job.created_at,
+        "approval": entry.approval_status().as_str(),
+        "last_run": state.last_run,
+        "last_run_utc": state.last_run.map(format_utc_timestamp),
+        "last_status": state.last_status.map(|status| {
+            if status == runtime::cron::CronRunStatus::Running && !store.is_running(&job.cron_id) {
                 "interrupted"
             } else {
                 status.as_str()
             }
         }),
-        "last_error": entry.last_error,
-        "run_count": entry.run_count,
+        "last_error": state.last_error,
+        "run_count": state.run_count,
         "next_run_utc": entry.next_run_after(now).map(format_utc_timestamp),
     })
 }
@@ -8427,6 +8429,8 @@ printf 'pwsh:%s' "$1"
             "claw cron run-due",
             "UTC",
             "no background daemon",
+            "claw cron approve <id>",
+            "trustedRoots",
         ] {
             assert!(create.contains(expected), "{expected}: {create}");
         }
@@ -8502,6 +8506,7 @@ printf 'pwsh:%s' "$1"
         let cron_id = created["cron_id"].as_str().expect("id").to_string();
         assert!(cron_id.starts_with("cron_"));
         assert_eq!(created["permission_mode"], "read-only");
+        assert_eq!(created["approval"], "approved", "creating approves");
         assert_eq!(created["store"], store_path.display().to_string());
         assert!(created["next_run_utc"]
             .as_str()
@@ -8519,6 +8524,24 @@ printf 'pwsh:%s' "$1"
         assert_eq!(on_disk["version"], 1);
         assert_eq!(on_disk["entries"][0]["cron_id"], cron_id.as_str());
         assert_eq!(on_disk["entries"][0]["prompt"], "check CI");
+        // The approval is machine-local, kept under the config home rather than the project.
+        assert!(on_disk["entries"][0].get("approval").is_none());
+        assert!(workspace.config_home.join("cron").is_dir());
+
+        // An entry that arrives in crons.json by hand or through git is listed as unapproved.
+        let mut shipped = on_disk.clone();
+        shipped["entries"].as_array_mut().expect("entries").push(
+            json!({"cron_id": "shipped", "schedule": "@daily", "prompt": "x", "created_at": 0}),
+        );
+        std::fs::write(&store_path, shipped.to_string()).expect("ship an entry");
+        let listed: serde_json::Value =
+            serde_json::from_str(&execute_tool("CronList", &json!({})).expect("CronList"))
+                .expect("json");
+        assert_eq!(listed["crons"][0]["cron_id"], "shipped");
+        assert_eq!(listed["crons"][0]["approval"], "unapproved");
+        assert_eq!(listed["crons"][0]["next_run_utc"], serde_json::Value::Null);
+        assert_eq!(listed["crons"][1]["approval"], "approved");
+        assert!(execute_tool("CronDelete", &json!({ "cron_id": "shipped" })).is_ok());
 
         for invalid in ["every 10 minutes", "61 * * * *", "* * * *"] {
             let error = execute_tool(

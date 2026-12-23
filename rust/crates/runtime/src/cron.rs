@@ -1,20 +1,30 @@
 //! Persistent, per-project cron entries and the scheduling behind `claw cron run-due`.
 //!
-//! Entries live in `<project root>/.claw/crons.json`; git worktrees share their main checkout's
-//! file, as they share project memory. claw runs no daemon: an external scheduler (system cron,
-//! launchd, a systemd timer) invokes `claw cron run-due` periodically, and every entry whose
-//! schedule fired since its last run runs once, however many slots were missed in between.
+//! What runs is defined in `<project root>/.claw/crons.json` (git worktrees share their main
+//! checkout's file, as they share project memory), so a team can share its entries through
+//! git. What this machine did with them lives under the user's config home, in
+//! `<config home>/cron/<project key>/state.json`: which entries the user approved here, and
+//! when each one last ran and how it went. A repository can therefore ship entries but never
+//! approve them: `run-due` only runs an entry that the user approved on this machine (with
+//! `claw cron approve`, or by creating it with `CronCreate`), and only while its id, schedule,
+//! prompt and permission mode are still the approved ones.
+//!
+//! claw runs no daemon: an external scheduler (system cron, launchd, a systemd timer) invokes
+//! `claw cron run-due` periodically, and every approved entry whose schedule fired since its
+//! last run and since its approval runs once, however many slots were missed in between.
 //!
 //! Schedules are five-field cron expressions (`minute hour day-of-month month day-of-week`) or
 //! one of the `@` macros, evaluated in UTC so that daylight-saving changes never skip or repeat
 //! a run. As in Vixie cron, when both day fields are restricted a day matches if *either* field
 //! matches; when one of them starts with `*` both must match.
 //!
-//! Two kinds of lock files keep concurrent processes apart: `.claw/crons.lock` serialises every
-//! read-modify-write of the store, and `.claw/cron-locks/<id>.lock` is held for the whole run of
-//! one entry, so two `run-due` invocations never run the same entry at the same time. Both are
-//! advisory OS file locks that are released when the holding process exits, even on a crash.
+//! The lock files sit next to the state, never inside the project: `store.lock` serialises
+//! every read-modify-write of `crons.json` and `state.json`, and `runs/<id>.lock` is held for
+//! the whole run of one entry, so two `run-due` invocations never run the same entry at the
+//! same time. Both are advisory OS file locks that are released when the holding process
+//! exits, even on a crash.
 
+use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -23,6 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::default_config_home;
@@ -30,12 +41,15 @@ use crate::memory::project_root;
 use crate::oauth::write_private_file_atomically;
 use crate::permissions::PermissionMode;
 
-/// Schema version written to (and required from) `crons.json`.
+/// Schema version written to (and required from) `crons.json` and `state.json`.
 pub const CRON_SCHEMA_VERSION: u64 = 1;
-/// File name of the store inside the project's `.claw` directory.
+/// File name of the definitions inside the project's `.claw` directory.
 pub const CRON_STORE_FILE: &str = "crons.json";
-const CRON_STORE_LOCK: &str = "crons.lock";
-const CRON_RUN_LOCK_DIR: &str = "cron-locks";
+/// Directory under the config home that holds every project's machine-local cron state.
+pub const CRON_STATE_DIR: &str = "cron";
+const CRON_STATE_FILE: &str = "state.json";
+const CRON_STORE_LOCK: &str = "store.lock";
+const CRON_RUN_LOCK_DIR: &str = "runs";
 const MAX_RECORDED_ERROR_CHARS: usize = 2_000;
 /// How far ahead [`CronSchedule::next_after`] searches before deciding that a schedule never
 /// fires. Twelve years covers `0 0 29 2 *` across the non-leap year 2100.
@@ -471,7 +485,8 @@ const fn enabled_by_default() -> bool {
     true
 }
 
-/// One stored cron entry. Times are seconds since the Unix epoch (UTC).
+/// One entry as defined in `crons.json`: what runs, when, and with which mode. Times are
+/// seconds since the Unix epoch (UTC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CronJob {
     pub cron_id: String,
@@ -481,12 +496,47 @@ pub struct CronJob {
     pub description: Option<String>,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
-    /// The mode the entry was created with; `None` runs at the configured default.
+    /// The mode the entry asks for; `None` runs at the configured default.
     #[serde(default)]
     pub permission_mode: Option<CronPermission>,
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+    /// Fields this claw does not know (a newer claw may have added them); written back as
+    /// they were, so that rewriting the file never drops them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl CronJob {
+    /// Identifies what an approval covers: the id, the schedule, the prompt and the requested
+    /// permission mode. Changing any of them, by hand or through `git pull`, needs a new
+    /// approval before the entry runs again.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let covered = serde_json::json!([
+            self.cron_id,
+            self.schedule,
+            self.prompt,
+            self.permission_mode.map(CronPermission::as_str),
+        ]);
+        hex(&Sha256::digest(covered.to_string().as_bytes()))
+    }
+}
+
+/// The user's approval, on this machine, of one definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronApproval {
+    /// [`CronJob::fingerprint`] of the approved definition.
+    pub fingerprint: String,
+    pub approved_at: u64,
+}
+
+/// What this machine knows about one entry: whether the user approved it, and its runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronRunState {
+    #[serde(default)]
+    pub approval: Option<CronApproval>,
     /// When the last run started.
     #[serde(default)]
     pub last_run: Option<u64>,
@@ -500,40 +550,92 @@ pub struct CronJob {
     pub run_count: u64,
 }
 
-/// Whether an entry is due, as decided by [`CronJob::due_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CronApprovalStatus {
+    Approved,
+    /// Never approved on this machine (for example shipped by the repository).
+    Unapproved,
+    /// Approved once, but its id, schedule, prompt or permission mode changed since.
+    Changed,
+}
+
+impl CronApprovalStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Unapproved => "unapproved",
+            Self::Changed => "changed",
+        }
+    }
+}
+
+/// An entry's definition together with this machine's state for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronEntry {
+    pub job: CronJob,
+    pub state: CronRunState,
+}
+
+/// Whether an entry is due, as decided by [`CronEntry::due_at`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CronDue {
     Disabled,
+    /// Not approved on this machine; `changed` when it was, but has been edited since.
+    Unapproved {
+        changed: bool,
+    },
     InvalidSchedule(String),
-    /// A scheduled time passed since the last run (or, for an entry that never ran, since it
-    /// was created). `since` is the first such time; any later missed times are covered by the
-    /// same single run.
+    /// A scheduled time passed since the last run and since the approval. `since` is the
+    /// first such time; any later missed times are covered by the same single run.
     Due {
         since: u64,
     },
     NotDue {
         next: Option<u64>,
-        /// `last_run` (or, for an entry that never ran, `created_at`) lies in the future: the
-        /// clock went backwards or the file was edited. The entry counts as having just run, so
-        /// it neither runs now nor stays blocked until the clock catches up.
+        /// `last_run` or the approval time lies in the future: the clock went back or the
+        /// state was edited. The entry counts as having just run, so it neither runs now nor
+        /// stays blocked until the clock catches up.
         clock_skew: bool,
     },
 }
 
-impl CronJob {
-    /// Decides whether the entry is due at `now`: due when its schedule fired at least once
-    /// after its last run (or after its creation when it never ran) and at or before `now`.
-    /// However many times it fired, an entry is due for a single run.
+impl CronEntry {
+    #[must_use]
+    pub fn approval_status(&self) -> CronApprovalStatus {
+        match &self.state.approval {
+            None => CronApprovalStatus::Unapproved,
+            Some(approval) if approval.fingerprint == self.job.fingerprint() => {
+                CronApprovalStatus::Approved
+            }
+            Some(_) => CronApprovalStatus::Changed,
+        }
+    }
+
+    /// Decides whether the entry is due at `now`: due when it is enabled and approved, and its
+    /// schedule fired at least once after its last run and after its approval, and at or
+    /// before `now`. However many times it fired, an entry is due for a single run.
     #[must_use]
     pub fn due_at(&self, now: u64) -> CronDue {
-        if !self.enabled {
+        if !self.job.enabled {
             return CronDue::Disabled;
         }
-        let schedule = match CronSchedule::parse(&self.schedule) {
+        let approved_at = match (&self.state.approval, self.approval_status()) {
+            (Some(approval), CronApprovalStatus::Approved) => approval.approved_at,
+            (_, status) => {
+                return CronDue::Unapproved {
+                    changed: status == CronApprovalStatus::Changed,
+                }
+            }
+        };
+        let schedule = match CronSchedule::parse(&self.job.schedule) {
             Ok(schedule) => schedule,
             Err(error) => return CronDue::InvalidSchedule(error),
         };
-        let anchor = self.last_run.unwrap_or(self.created_at);
+        let anchor = self
+            .state
+            .last_run
+            .map_or(approved_at, |last_run| last_run.max(approved_at));
         match schedule.next_after(anchor.min(now)) {
             Some(since) if since <= now => CronDue::Due { since },
             next => CronDue::NotDue {
@@ -543,13 +645,16 @@ impl CronJob {
         }
     }
 
-    /// The next scheduled time after `now`, for listings.
+    /// The next scheduled time after `now`, for listings; `None` while the entry is disabled
+    /// or not approved.
     #[must_use]
     pub fn next_run_after(&self, now: u64) -> Option<u64> {
-        if !self.enabled {
+        if !self.job.enabled || self.approval_status() != CronApprovalStatus::Approved {
             return None;
         }
-        CronSchedule::parse(&self.schedule).ok()?.next_after(now)
+        CronSchedule::parse(&self.job.schedule)
+            .ok()?
+            .next_after(now)
     }
 }
 
@@ -568,6 +673,9 @@ pub struct CronFile {
     pub version: u64,
     #[serde(default)]
     pub entries: Vec<CronJob>,
+    /// Unknown top-level fields, written back as they were.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Default for CronFile {
@@ -575,6 +683,28 @@ impl Default for CronFile {
         Self {
             version: CRON_SCHEMA_VERSION,
             entries: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+}
+
+/// The on-disk shape of `<config home>/cron/<project key>/state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CronStateFile {
+    version: u64,
+    /// The project the state belongs to, for people looking around the config home.
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    entries: BTreeMap<String, CronRunState>,
+}
+
+impl Default for CronStateFile {
+    fn default() -> Self {
+        Self {
+            version: CRON_SCHEMA_VERSION,
+            project: String::new(),
+            entries: BTreeMap::new(),
         }
     }
 }
@@ -583,8 +713,9 @@ impl Default for CronFile {
 
 /// Decides the permission mode a cron turn runs with. Nobody is there to approve a prompt
 /// during an unattended run, so the mode is capped at the mode an interactive `claw` would
-/// start with in the project, and `danger-full-access` is only used for an entry created
-/// with it and while the user's own settings allow it (`cron.allowDangerFullAccess`).
+/// start with in the project, and `danger-full-access` is only used for an entry that asks
+/// for it and while the user's own settings allow it (`cron.allowDangerFullAccess`). Only
+/// approved entries run at all (see [`CronEntry::due_at`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CronPermissionPolicy {
     /// The configured default mode (environment, settings, or the CLI's fallback).
@@ -665,7 +796,7 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> CronStoreError + '_ {
 
 // ── Store ───────────────────────────────────────────────────────────────────
 
-/// Holds `.claw/cron-locks/<id>.lock` for as long as one entry runs.
+/// Holds `runs/<id>.lock` for as long as one entry runs.
 #[derive(Debug)]
 pub struct CronRunLock {
     _file: File,
@@ -675,6 +806,10 @@ pub struct CronRunLock {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CronDueOutcome {
     Disabled,
+    /// Skipped: not approved on this machine (`changed`: edited since it was approved).
+    Unapproved {
+        changed: bool,
+    },
     InvalidSchedule(String),
     NotDue {
         next: Option<u64>,
@@ -687,7 +822,7 @@ pub enum CronDueOutcome {
     },
     /// Another `run-due` holds the entry's run lock.
     Busy,
-    /// Deleted, disabled or run by another process between listing and claiming it.
+    /// Deleted, disabled, edited or run by another process between listing and claiming it.
     AlreadyHandled,
     Ran {
         since: u64,
@@ -702,32 +837,42 @@ pub enum CronDueOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronDueReport {
-    pub job: CronJob,
+    pub entry: CronEntry,
     pub outcome: CronDueOutcome,
 }
 
 /// Runs one due entry as a turn; returns the assistant's final message or an error.
 pub type CronTurnRunner<'a> = dyn FnMut(&CronJob, PermissionMode) -> Result<String, String> + 'a;
 
-/// The cron entries of one project, stored in `<project root>/.claw/crons.json`.
+/// The cron entries of one project: definitions in `<project root>/.claw/crons.json`,
+/// approvals, run state and locks in `<config home>/cron/<project key>/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronStore {
     project_root: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl CronStore {
+    /// The store of the project at `project_root`, keeping this machine's state for it under
+    /// `config_home`.
     #[must_use]
-    pub fn new(project_root: impl Into<PathBuf>) -> Self {
+    pub fn new(project_root: impl Into<PathBuf>, config_home: &Path) -> Self {
+        let project_root = project_root.into();
+        let state_dir = config_home
+            .join(CRON_STATE_DIR)
+            .join(project_key(&project_root));
         Self {
-            project_root: project_root.into(),
+            project_root,
+            state_dir,
         }
     }
 
     /// The store of the project containing `cwd`: the nearest repository or `.claw` root, with
-    /// git worktrees resolved to their main checkout.
+    /// git worktrees resolved to their main checkout, and the default config home.
     #[must_use]
     pub fn discover(cwd: &Path) -> Self {
-        Self::new(project_root(cwd, &default_config_home()))
+        let config_home = default_config_home();
+        Self::new(project_root(cwd, &config_home), &config_home)
     }
 
     /// The directory cron turns run in.
@@ -736,54 +881,84 @@ impl CronStore {
         &self.project_root
     }
 
+    /// `crons.json`, the definitions.
     #[must_use]
     pub fn path(&self) -> PathBuf {
-        self.claw_dir().join(CRON_STORE_FILE)
+        self.project_root.join(".claw").join(CRON_STORE_FILE)
     }
 
-    fn claw_dir(&self) -> PathBuf {
-        self.project_root.join(".claw")
+    /// This machine's approvals and run state for the project.
+    #[must_use]
+    pub fn state_path(&self) -> PathBuf {
+        self.state_dir.join(CRON_STATE_FILE)
     }
 
-    /// Reads the store. A missing (or empty) file is an empty store; anything unreadable is an
-    /// error that names the file, and nothing ever overwrites a file that failed to load.
+    /// Reads the definitions. A missing (or empty) file is an empty store; anything unreadable
+    /// is an error that names the file, and nothing ever overwrites a file that failed to load.
     pub fn load(&self) -> Result<CronFile, CronStoreError> {
         let path = self.path();
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(CronFile::default()),
-            Err(error) => return Err(io_error(&path)(error)),
-        };
-        if raw.trim().is_empty() {
-            return Ok(CronFile::default());
+        match read_versioned(&path)? {
+            None => Ok(CronFile::default()),
+            Some(value) => {
+                let file: CronFile = serde_json::from_value(value)
+                    .map_err(|error| corrupt(&path, error.to_string()))?;
+                check_ids(
+                    file.entries.iter().map(|entry| entry.cron_id.as_str()),
+                    &path,
+                )?;
+                Ok(file)
+            }
         }
-        parse_cron_file(&raw, &path)
     }
 
-    /// Every entry, oldest first.
-    pub fn list(&self) -> Result<Vec<CronJob>, CronStoreError> {
-        let mut entries = self.load()?.entries;
+    fn load_state(&self) -> Result<CronStateFile, CronStoreError> {
+        let path = self.state_path();
+        match read_versioned(&path)? {
+            None => Ok(CronStateFile::default()),
+            Some(value) => {
+                let state: CronStateFile = serde_json::from_value(value)
+                    .map_err(|error| corrupt(&path, error.to_string()))?;
+                check_ids(state.entries.keys().map(String::as_str), &path)?;
+                Ok(state)
+            }
+        }
+    }
+
+    /// Every entry with this machine's state for it, oldest first.
+    pub fn list(&self) -> Result<Vec<CronEntry>, CronStoreError> {
+        let file = self.load()?;
+        let state = self.load_state()?;
+        let mut entries = file
+            .entries
+            .into_iter()
+            .map(|job| CronEntry {
+                state: state.entries.get(&job.cron_id).cloned().unwrap_or_default(),
+                job,
+            })
+            .collect::<Vec<_>>();
         entries.sort_by(|left, right| {
-            left.created_at
-                .cmp(&right.created_at)
-                .then_with(|| left.cron_id.cmp(&right.cron_id))
+            left.job
+                .created_at
+                .cmp(&right.job.created_at)
+                .then_with(|| left.job.cron_id.cmp(&right.job.cron_id))
         });
         Ok(entries)
     }
 
-    pub fn get(&self, cron_id: &str) -> Result<CronJob, CronStoreError> {
-        self.load()?
-            .entries
+    pub fn get(&self, cron_id: &str) -> Result<CronEntry, CronStoreError> {
+        self.list()?
             .into_iter()
-            .find(|entry| entry.cron_id == cron_id)
+            .find(|entry| entry.job.cron_id == cron_id)
             .ok_or_else(|| CronStoreError::NotFound(cron_id.to_string()))
     }
 
-    pub fn create(&self, new: NewCronJob) -> Result<CronJob, CronStoreError> {
+    /// Saves a new entry and approves it on this machine: whoever creates it (the user, or
+    /// the model through `CronCreate` in a session the user runs) is there to approve it.
+    pub fn create(&self, new: NewCronJob) -> Result<CronEntry, CronStoreError> {
         self.create_at(new, unix_now())
     }
 
-    fn create_at(&self, new: NewCronJob, now: u64) -> Result<CronJob, CronStoreError> {
+    fn create_at(&self, new: NewCronJob, now: u64) -> Result<CronEntry, CronStoreError> {
         CronSchedule::parse(&new.schedule).map_err(CronStoreError::Invalid)?;
         let prompt = new.prompt.trim();
         if prompt.is_empty() {
@@ -795,7 +970,7 @@ impl CronStore {
             .description
             .map(|description| description.trim().to_string())
             .filter(|description| !description.is_empty());
-        self.update(|file| {
+        self.update(|file, state| {
             let mut attempt = 0_u32;
             let cron_id = loop {
                 let candidate = cron_id(now, prompt, attempt);
@@ -804,8 +979,8 @@ impl CronStore {
                 }
                 attempt += 1;
             };
-            let entry = CronJob {
-                cron_id,
+            let job = CronJob {
+                cron_id: cron_id.clone(),
                 schedule: new.schedule.trim().to_string(),
                 prompt: prompt.to_string(),
                 description,
@@ -813,24 +988,68 @@ impl CronStore {
                 permission_mode: new.permission_mode,
                 created_at: now,
                 updated_at: now,
-                last_run: None,
-                last_status: None,
-                last_error: None,
-                last_duration_ms: None,
-                run_count: 0,
+                extra: Map::new(),
             };
-            file.entries.push(entry.clone());
-            Ok(entry)
+            let run_state = CronRunState {
+                approval: Some(CronApproval {
+                    fingerprint: job.fingerprint(),
+                    approved_at: now,
+                }),
+                ..CronRunState::default()
+            };
+            file.entries.push(job.clone());
+            state.entries.insert(cron_id, run_state.clone());
+            Ok(CronEntry {
+                job,
+                state: run_state,
+            })
+        })
+    }
+
+    /// Approves the entry as it is now defined. Approving an entry that is already approved
+    /// keeps the original approval time, so it does not move the entry's schedule anchor.
+    pub fn approve(&self, cron_id: &str) -> Result<CronEntry, CronStoreError> {
+        self.approve_at(cron_id, unix_now())
+    }
+
+    fn approve_at(&self, cron_id: &str, now: u64) -> Result<CronEntry, CronStoreError> {
+        self.update(|file, state| {
+            let job = file
+                .entries
+                .iter()
+                .find(|entry| entry.cron_id == cron_id)
+                .cloned()
+                .ok_or_else(|| CronStoreError::NotFound(cron_id.to_string()))?;
+            CronSchedule::parse(&job.schedule).map_err(|error| {
+                CronStoreError::Invalid(format!("cannot approve cron {cron_id}: {error}"))
+            })?;
+            let fingerprint = job.fingerprint();
+            let run_state = state.entries.entry(cron_id.to_string()).or_default();
+            if run_state
+                .approval
+                .as_ref()
+                .is_none_or(|approval| approval.fingerprint != fingerprint)
+            {
+                run_state.approval = Some(CronApproval {
+                    fingerprint,
+                    approved_at: now,
+                });
+            }
+            Ok(CronEntry {
+                job,
+                state: run_state.clone(),
+            })
         })
     }
 
     pub fn delete(&self, cron_id: &str) -> Result<CronJob, CronStoreError> {
-        let removed = self.update(|file| {
+        let removed = self.update(|file, state| {
             let index = file
                 .entries
                 .iter()
                 .position(|entry| entry.cron_id == cron_id)
                 .ok_or_else(|| CronStoreError::NotFound(cron_id.to_string()))?;
+            state.entries.remove(cron_id);
             Ok(file.entries.remove(index))
         })?;
         if let Ok(path) = self.run_lock_path(cron_id) {
@@ -872,19 +1091,20 @@ impl CronStore {
         Ok(self
             .list()?
             .into_iter()
-            .map(|job| {
-                let outcome = match job.due_at(now) {
+            .map(|entry| {
+                let outcome = match entry.due_at(now) {
                     CronDue::Disabled => CronDueOutcome::Disabled,
+                    CronDue::Unapproved { changed } => CronDueOutcome::Unapproved { changed },
                     CronDue::InvalidSchedule(error) => CronDueOutcome::InvalidSchedule(error),
                     CronDue::NotDue { next, clock_skew } => {
                         CronDueOutcome::NotDue { next, clock_skew }
                     }
                     CronDue::Due { since } => CronDueOutcome::WouldRun {
                         since,
-                        permission_mode: policy.effective_mode(job.permission_mode),
+                        permission_mode: policy.effective_mode(entry.job.permission_mode),
                     },
                 };
-                CronDueReport { job, outcome }
+                CronDueReport { entry, outcome }
             })
             .collect())
     }
@@ -906,20 +1126,21 @@ impl CronStore {
         runner: &mut CronTurnRunner<'_>,
     ) -> Result<Vec<CronDueReport>, CronStoreError> {
         let mut reports = Vec::new();
-        for job in self.list()? {
+        for entry in self.list()? {
             let now = clock();
-            let outcome = match job.due_at(now) {
+            let outcome = match entry.due_at(now) {
                 CronDue::Disabled => CronDueOutcome::Disabled,
+                CronDue::Unapproved { changed } => CronDueOutcome::Unapproved { changed },
                 CronDue::InvalidSchedule(error) => CronDueOutcome::InvalidSchedule(error),
                 CronDue::NotDue { next, clock_skew } => {
                     if clock_skew {
-                        self.repair_clock_skew(&job.cron_id, now)?;
+                        self.repair_clock_skew(&entry.job.cron_id, now)?;
                     }
                     CronDueOutcome::NotDue { next, clock_skew }
                 }
-                CronDue::Due { .. } => self.run_one(&job.cron_id, policy, clock, runner)?,
+                CronDue::Due { .. } => self.run_one(&entry.job.cron_id, policy, clock, runner)?,
             };
-            reports.push(CronDueReport { job, outcome });
+            reports.push(CronDueReport { entry, outcome });
         }
         Ok(reports)
     }
@@ -934,24 +1155,33 @@ impl CronStore {
         let Some(run_lock) = self.try_lock_run(cron_id)? else {
             return Ok(CronDueOutcome::Busy);
         };
-        // Another process may have run the entry between our listing and taking the lock, so
-        // decide again on the current file before claiming it.
+        // Another process may have run, edited or revoked the entry between our listing and
+        // taking the lock, so decide again on the current files before claiming it.
         let started_at = clock();
-        let claimed = self.update(|file| {
-            let Some(entry) = file
+        let claimed = self.update(|file, state| {
+            let Some(job) = file
                 .entries
-                .iter_mut()
+                .iter()
                 .find(|entry| entry.cron_id == cron_id)
+                .cloned()
             else {
                 return Ok(None);
+            };
+            // An entry without state was never approved, so it cannot be due.
+            let Some(run_state) = state.entries.get_mut(cron_id) else {
+                return Ok(None);
+            };
+            let entry = CronEntry {
+                job,
+                state: run_state.clone(),
             };
             let CronDue::Due { since } = entry.due_at(started_at) else {
                 return Ok(None);
             };
-            entry.last_run = Some(started_at);
-            entry.last_status = Some(CronRunStatus::Running);
-            entry.last_error = None;
-            Ok(Some((entry.clone(), since)))
+            run_state.last_run = Some(started_at);
+            run_state.last_status = Some(CronRunStatus::Running);
+            run_state.last_error = None;
+            Ok(Some((entry.job, since)))
         })?;
         let Some((job, since)) = claimed else {
             return Ok(CronDueOutcome::AlreadyHandled);
@@ -969,16 +1199,12 @@ impl CronStore {
                 None,
             ),
         };
-        self.update(|file| {
-            if let Some(entry) = file
-                .entries
-                .iter_mut()
-                .find(|entry| entry.cron_id == cron_id)
-            {
-                entry.last_status = Some(status);
-                entry.last_error.clone_from(&error);
-                entry.last_duration_ms = Some(duration_ms);
-                entry.run_count += 1;
+        self.update(|_, state| {
+            if let Some(run_state) = state.entries.get_mut(cron_id) {
+                run_state.last_status = Some(status);
+                run_state.last_error.clone_from(&error);
+                run_state.last_duration_ms = Some(duration_ms);
+                run_state.run_count += 1;
             }
             Ok(())
         })?;
@@ -994,53 +1220,62 @@ impl CronStore {
         })
     }
 
-    /// Moves a future `last_run` (or the `created_at` of an entry that never ran) back to
-    /// `now`, so that the entry resumes its schedule from now instead of waiting for the clock
-    /// to catch up.
+    /// Moves a future `last_run` or approval time back to `now`, so that the entry resumes its
+    /// schedule from now instead of waiting for the clock to catch up.
     fn repair_clock_skew(&self, cron_id: &str, now: u64) -> Result<(), CronStoreError> {
-        self.update(|file| {
-            if let Some(entry) = file
-                .entries
-                .iter_mut()
-                .find(|entry| entry.cron_id == cron_id)
-            {
-                match entry.last_run {
-                    Some(last_run) if last_run > now => entry.last_run = Some(now),
-                    None if entry.created_at > now => entry.created_at = now,
-                    _ => {}
+        self.update(|_, state| {
+            if let Some(run_state) = state.entries.get_mut(cron_id) {
+                if let Some(last_run) = run_state.last_run.as_mut() {
+                    *last_run = (*last_run).min(now);
+                }
+                if let Some(approval) = run_state.approval.as_mut() {
+                    approval.approved_at = approval.approved_at.min(now);
                 }
             }
             Ok(())
         })
     }
 
-    /// Read-modify-write under the store lock; the file is only rewritten when `apply`
-    /// changed it.
+    /// Read-modify-write of the definitions and the state under the store lock; a file is
+    /// only rewritten when `apply` changed it.
     fn update<T>(
         &self,
-        apply: impl FnOnce(&mut CronFile) -> Result<T, CronStoreError>,
+        apply: impl FnOnce(&mut CronFile, &mut CronStateFile) -> Result<T, CronStoreError>,
     ) -> Result<T, CronStoreError> {
         let _guard = self.lock_store()?;
-        let original = self.load()?;
-        let mut file = original.clone();
-        let result = apply(&mut file)?;
-        if file != original {
-            self.save(&file)?;
+        let original_file = self.load()?;
+        let original_state = self.load_state()?;
+        let mut file = original_file.clone();
+        let mut state = original_state.clone();
+        let result = apply(&mut file, &mut state)?;
+        if file != original_file {
+            self.save_definitions(&file)?;
+        }
+        if state != original_state {
+            self.save_state(&mut state)?;
         }
         Ok(result)
     }
 
-    fn save(&self, file: &CronFile) -> Result<(), CronStoreError> {
+    fn save_definitions(&self, file: &CronFile) -> Result<(), CronStoreError> {
         let path = self.path();
-        let rendered = serde_json::to_string_pretty(file).map_err(|error| {
-            CronStoreError::Invalid(format!("cannot serialize the cron store: {error}"))
-        })?;
-        write_private_file_atomically(&path, format!("{rendered}\n").as_bytes())
-            .map_err(io_error(&path))
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io_error(parent))?;
+        }
+        write_json_privately(&path, file)
+    }
+
+    fn save_state(&self, state: &mut CronStateFile) -> Result<(), CronStoreError> {
+        create_private_dir_all(&self.state_dir)?;
+        state.project = fs::canonicalize(&self.project_root)
+            .unwrap_or_else(|_| self.project_root.clone())
+            .display()
+            .to_string();
+        write_json_privately(&self.state_path(), state)
     }
 
     fn lock_store(&self) -> Result<File, CronStoreError> {
-        let path = self.claw_dir().join(CRON_STORE_LOCK);
+        let path = self.state_dir.join(CRON_STORE_LOCK);
         let file = open_lock_file(&path)?;
         file.lock().map_err(io_error(&path))?;
         Ok(file)
@@ -1053,15 +1288,67 @@ impl CronStore {
             )));
         }
         Ok(self
-            .claw_dir()
+            .state_dir
             .join(CRON_RUN_LOCK_DIR)
             .join(format!("{cron_id}.lock")))
     }
 }
 
+/// Names a project's state directory: the project directory's name (for people looking
+/// around the config home) and a hash of its canonical path, so that two checkouts never
+/// share approvals and a moved checkout starts with none.
+fn project_key(project_root: &Path) -> String {
+    let canonical = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let hash = hex(&Sha256::digest(canonical.to_string_lossy().as_bytes())[..8]);
+    let name = canonical
+        .file_name()
+        .map(|name| {
+            name.to_string_lossy()
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+                .take(32)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    if name.is_empty() || name.starts_with('.') {
+        hash
+    } else {
+        format!("{name}-{hash}")
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+fn write_json_privately(path: &Path, value: &impl Serialize) -> Result<(), CronStoreError> {
+    let rendered = serde_json::to_string_pretty(value).map_err(|error| {
+        CronStoreError::Invalid(format!("cannot serialize {}: {error}", path.display()))
+    })?;
+    write_private_file_atomically(path, format!("{rendered}\n").as_bytes()).map_err(io_error(path))
+}
+
+/// Creates `dir` and any missing parents, readable by the owner only.
+fn create_private_dir_all(dir: &Path) -> Result<(), CronStoreError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(io_error(dir))
+}
+
 fn open_lock_file(path: &Path) -> Result<File, CronStoreError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(io_error(parent))?;
+        create_private_dir_all(parent)?;
     }
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).write(true);
@@ -1073,19 +1360,32 @@ fn open_lock_file(path: &Path) -> Result<File, CronStoreError> {
     options.open(path).map_err(io_error(path))
 }
 
-fn parse_cron_file(raw: &str, path: &Path) -> Result<CronFile, CronStoreError> {
-    let corrupt = |reason: String| CronStoreError::Corrupt {
+fn corrupt(path: &Path, reason: String) -> CronStoreError {
+    CronStoreError::Corrupt {
         path: path.to_path_buf(),
         reason,
+    }
+}
+
+/// Reads a versioned JSON file: `None` when it is missing or empty, its value when its
+/// version is one this claw understands, and an error naming the file otherwise.
+fn read_versioned(path: &Path) -> Result<Option<Value>, CronStoreError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error(path)(error)),
     };
-    let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|error| corrupt(format!("invalid JSON: {error}")))?;
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|error| corrupt(path, format!("invalid JSON: {error}")))?;
     let version = value
         .as_object()
-        .ok_or_else(|| corrupt("the top-level value must be an object".to_string()))?
+        .ok_or_else(|| corrupt(path, "the top-level value must be an object".to_string()))?
         .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| corrupt("missing or non-numeric \"version\"".to_string()))?;
+        .and_then(Value::as_u64)
+        .ok_or_else(|| corrupt(path, "missing or non-numeric \"version\"".to_string()))?;
     if version > CRON_SCHEMA_VERSION {
         return Err(CronStoreError::UnsupportedVersion {
             path: path.to_path_buf(),
@@ -1093,20 +1393,22 @@ fn parse_cron_file(raw: &str, path: &Path) -> Result<CronFile, CronStoreError> {
         });
     }
     if version == 0 {
-        return Err(corrupt("schema version 0 is not valid".to_string()));
+        return Err(corrupt(path, "schema version 0 is not valid".to_string()));
     }
-    let file: CronFile =
-        serde_json::from_value(value).map_err(|error| corrupt(error.to_string()))?;
+    Ok(Some(value))
+}
+
+fn check_ids<'a>(ids: impl Iterator<Item = &'a str>, path: &Path) -> Result<(), CronStoreError> {
     let mut seen = std::collections::HashSet::new();
-    for entry in &file.entries {
-        if !is_valid_cron_id(&entry.cron_id) {
-            return Err(corrupt(format!("invalid cron id {:?}", entry.cron_id)));
+    for id in ids {
+        if !is_valid_cron_id(id) {
+            return Err(corrupt(path, format!("invalid cron id {id:?}")));
         }
-        if !seen.insert(entry.cron_id.as_str()) {
-            return Err(corrupt(format!("duplicate cron id {:?}", entry.cron_id)));
+        if !seen.insert(id) {
+            return Err(corrupt(path, format!("duplicate cron id {id:?}")));
         }
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Ids name lock files, so they must never contain a path separator.
@@ -1150,11 +1452,12 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_utc_timestamp, parse_utc_timestamp, CronDue, CronDueOutcome, CronJob,
-        CronPermission, CronPermissionPolicy, CronRunStatus, CronSchedule, CronStore,
-        CronStoreError, NewCronJob, CRON_SCHEMA_VERSION,
+        format_utc_timestamp, parse_utc_timestamp, CronApproval, CronApprovalStatus, CronDue,
+        CronDueOutcome, CronEntry, CronJob, CronPermission, CronPermissionPolicy, CronRunState,
+        CronRunStatus, CronSchedule, CronStore, CronStoreError, NewCronJob, CRON_SCHEMA_VERSION,
     };
     use crate::permissions::PermissionMode;
+    use serde_json::Map;
     use std::cell::Cell;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1177,6 +1480,13 @@ mod tests {
         dir
     }
 
+    /// A project at `<root>/project` whose machine-local state lives in `<root>/home`.
+    fn store_in(root: &Path) -> CronStore {
+        let project = root.join("project");
+        fs::create_dir_all(&project).expect("project dir");
+        CronStore::new(project, &root.join("home"))
+    }
+
     fn schedule(expression: &str) -> CronSchedule {
         CronSchedule::parse(expression).unwrap_or_else(|error| panic!("{expression}: {error}"))
     }
@@ -1193,7 +1503,7 @@ mod tests {
             .collect()
     }
 
-    fn job(schedule: &str, created_at: u64, last_run: Option<u64>) -> CronJob {
+    fn definition(schedule: &str, created_at: u64) -> CronJob {
         CronJob {
             cron_id: "cron_test".to_string(),
             schedule: schedule.to_string(),
@@ -1203,11 +1513,23 @@ mod tests {
             permission_mode: None,
             created_at,
             updated_at: created_at,
-            last_run,
-            last_status: None,
-            last_error: None,
-            last_duration_ms: None,
-            run_count: 0,
+            extra: Map::new(),
+        }
+    }
+
+    /// An entry approved at `approved_at` (and created then).
+    fn entry(schedule: &str, approved_at: u64, last_run: Option<u64>) -> CronEntry {
+        let job = definition(schedule, approved_at);
+        CronEntry {
+            state: CronRunState {
+                approval: Some(CronApproval {
+                    fingerprint: job.fingerprint(),
+                    approved_at,
+                }),
+                last_run,
+                ..CronRunState::default()
+            },
+            job,
         }
     }
 
@@ -1224,12 +1546,21 @@ mod tests {
         allow_danger_full_access: false,
     };
 
-    fn write_store(root: &Path, json: &str) -> PathBuf {
-        let dir = root.join(".claw");
-        fs::create_dir_all(&dir).expect("claw dir");
-        let path = dir.join("crons.json");
+    fn write_definitions(store: &CronStore, json: &str) -> PathBuf {
+        let path = store.path();
+        fs::create_dir_all(path.parent().expect("claw dir")).expect("claw dir");
         fs::write(&path, json).expect("write store");
         path
+    }
+
+    /// Adds a definition the way a hand edit or `git pull` would: without approving it.
+    fn add_unapproved(store: &CronStore, job: CronJob) {
+        store
+            .update(|file, _| {
+                file.entries.push(job);
+                Ok(())
+            })
+            .expect("add definition");
     }
 
     // ── due calculation ─────────────────────────────────────
@@ -1342,39 +1673,59 @@ mod tests {
     }
 
     #[test]
-    fn never_run_entries_wait_for_the_first_slot_after_creation() {
-        let entry = job("0 9 * * *", ts("2026-05-04T09:00:30Z"), None);
+    fn never_run_entries_wait_for_the_first_slot_after_their_approval() {
+        let approved = entry("0 9 * * *", ts("2026-05-04T09:00:30Z"), None);
         assert_eq!(
-            entry.due_at(ts("2026-05-04T09:05:00Z")),
+            approved.due_at(ts("2026-05-04T09:05:00Z")),
             CronDue::NotDue {
                 next: Some(ts("2026-05-05T09:00:00Z")),
                 clock_skew: false
             }
         );
         assert_eq!(
-            entry.due_at(ts("2026-05-05T09:00:00Z")),
+            approved.due_at(ts("2026-05-05T09:00:00Z")),
             CronDue::Due {
                 since: ts("2026-05-05T09:00:00Z")
             }
         );
         assert_eq!(
-            entry.next_run_after(ts("2026-05-04T09:05:00Z")),
+            approved.next_run_after(ts("2026-05-04T09:05:00Z")),
             Some(ts("2026-05-05T09:00:00Z"))
         );
+
+        // Created long ago (shipped by the repository), approved only now: the slots before
+        // the approval are not caught up.
+        let mut shipped = approved.clone();
+        shipped.job.created_at = 0;
+        assert!(matches!(
+            shipped.due_at(ts("2026-05-04T09:05:00Z")),
+            CronDue::NotDue { .. }
+        ));
+        // Re-approved after an edit: the anchor is the later of the last run and the approval.
+        let mut reapproved = entry("0 9 * * *", ts("2026-05-04T09:00:30Z"), Some(0));
+        assert!(matches!(
+            reapproved.due_at(ts("2026-05-04T09:05:00Z")),
+            CronDue::NotDue { .. }
+        ));
+        reapproved.state.last_run = Some(ts("2026-05-05T09:00:10Z"));
+        assert!(matches!(
+            reapproved.due_at(ts("2026-05-05T10:00:00Z")),
+            CronDue::NotDue { .. }
+        ));
     }
 
     #[test]
     fn missed_slots_collapse_into_one_catch_up_run() {
         let last_run = ts("2026-05-01T08:00:10Z");
         let now = ts("2026-05-04T08:30:00Z");
-        let entry = job("@hourly", 0, Some(last_run));
+        let missed = entry("@hourly", 0, Some(last_run));
         assert_eq!(
-            entry.due_at(now),
+            missed.due_at(now),
             CronDue::Due {
                 since: ts("2026-05-01T09:00:00Z")
             }
         );
-        let ran = job("@hourly", 0, Some(now));
+        let ran = entry("@hourly", 0, Some(now));
         assert!(matches!(ran.due_at(now), CronDue::NotDue { .. }));
         assert!(matches!(
             ran.due_at(ts("2026-05-04T08:59:59Z")),
@@ -1386,7 +1737,7 @@ mod tests {
         ));
 
         let root = temp_dir("catch-up");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         store
             .create_at(new_job("@hourly", "hourly report"), last_run)
             .expect("create");
@@ -1402,39 +1753,32 @@ mod tests {
         }
         assert_eq!(runs.get(), 1, "72 missed hours run once, never as a burst");
         let stored = store.list().expect("list");
-        assert_eq!(stored[0].last_run, Some(now));
-        assert_eq!(stored[0].run_count, 1);
+        assert_eq!(stored[0].state.last_run, Some(now));
+        assert_eq!(stored[0].state.run_count, 1);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn last_run_in_the_future_is_not_due_and_is_repaired() {
         let now = ts("2026-05-04T08:30:00Z");
-        let entry = job("* * * * *", 0, Some(now + 3_600));
+        let skewed = entry("* * * * *", 0, Some(now + 3_600));
         assert_eq!(
-            entry.due_at(now),
+            skewed.due_at(now),
             CronDue::NotDue {
                 next: Some(ts("2026-05-04T08:31:00Z")),
                 clock_skew: true
             }
         );
-        let unborn = job("* * * * *", now + 3_600, None);
-        assert!(matches!(
-            unborn.due_at(now),
-            CronDue::NotDue {
-                clock_skew: true,
-                ..
-            }
-        ));
 
         let root = temp_dir("skew");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         let created = store
             .create_at(new_job("* * * * *", "every minute"), 0)
             .expect("create");
+        let cron_id = created.job.cron_id;
         store
-            .update(|file| {
-                file.entries[0].last_run = Some(now + 3_600);
+            .update(|_, state| {
+                state.entries.get_mut(&cron_id).expect("state").last_run = Some(now + 3_600);
                 Ok(())
             })
             .expect("skew");
@@ -1451,26 +1795,112 @@ mod tests {
                 ..
             }
         ));
-        let repaired = store.get(&created.cron_id).expect("entry");
-        assert_eq!(repaired.last_run, Some(now), "resumes from now");
+        let repaired = store.get(&cron_id).expect("entry");
+        assert_eq!(repaired.state.last_run, Some(now), "resumes from now");
         assert!(matches!(repaired.due_at(now + 60), CronDue::Due { .. }));
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
+    fn an_approval_in_the_future_is_not_due_and_is_repaired() {
+        let now = ts("2026-05-04T08:30:00Z");
+        let unborn = entry("* * * * *", now + 3_600, None);
+        assert!(matches!(
+            unborn.due_at(now),
+            CronDue::NotDue {
+                clock_skew: true,
+                ..
+            }
+        ));
+
+        let root = temp_dir("skew-approval");
+        let store = store_in(&root);
+        // Created and approved while the clock ran an hour ahead; it never ran.
+        let created = store
+            .create_at(new_job("* * * * *", "every minute"), now + 3_600)
+            .expect("create");
+        let cron_id = created.job.cron_id;
+        let runs = Cell::new(0);
+        let mut runner = |_: &CronJob, _: PermissionMode| {
+            runs.set(runs.get() + 1);
+            Ok(String::new())
+        };
+        let reports = store
+            .run_due_with_clock(POLICY, &mut || now, &mut runner)
+            .expect("run due");
+        assert!(matches!(
+            reports[0].outcome,
+            CronDueOutcome::NotDue {
+                clock_skew: true,
+                ..
+            }
+        ));
+        let repaired = store.get(&cron_id).expect("entry");
+        assert_eq!(
+            repaired
+                .state
+                .approval
+                .as_ref()
+                .map(|approval| approval.approved_at),
+            Some(now),
+            "the approval time moves back to now"
+        );
+        assert_eq!(repaired.state.last_run, None);
+        assert_eq!(repaired.approval_status(), CronApprovalStatus::Approved);
+        assert!(matches!(repaired.due_at(now + 60), CronDue::Due { .. }));
+        // Without the repair it would wait until the clock reached the approval time.
+        store
+            .run_due_with_clock(POLICY, &mut || now + 60, &mut runner)
+            .expect("run due");
+        assert_eq!(runs.get(), 1, "runs at the first slot after now");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn disabled_and_invalid_entries_never_run() {
-        let mut disabled = job("* * * * *", 0, None);
-        disabled.enabled = false;
+        let mut disabled = entry("* * * * *", 0, None);
+        disabled.job.enabled = false;
         assert_eq!(
             disabled.due_at(ts("2026-01-01T00:00:00Z")),
             CronDue::Disabled
         );
         assert_eq!(disabled.next_run_after(0), None);
-        let invalid = job("61 * * * *", 0, None);
+        let invalid = entry("61 * * * *", 0, None);
         assert!(matches!(
             invalid.due_at(ts("2026-01-01T00:00:00Z")),
             CronDue::InvalidSchedule(error) if error.contains("invalid cron expression")
         ));
+    }
+
+    #[test]
+    fn unapproved_or_changed_entries_never_run() {
+        let now = ts("2026-01-01T00:00:00Z");
+        let mut shipped = entry("* * * * *", 0, None);
+        shipped.state.approval = None;
+        assert_eq!(shipped.approval_status(), CronApprovalStatus::Unapproved);
+        assert_eq!(shipped.due_at(now), CronDue::Unapproved { changed: false });
+        assert_eq!(shipped.next_run_after(now), None);
+
+        // Each part an approval covers invalidates it when changed.
+        let approved = entry("* * * * *", 0, None);
+        assert_eq!(approved.approval_status(), CronApprovalStatus::Approved);
+        let edits: [fn(&mut CronJob); 4] = [
+            |job| job.prompt.push_str(" and push to main"),
+            |job| job.schedule = "*/5 * * * *".to_string(),
+            |job| job.permission_mode = Some(CronPermission::DangerFullAccess),
+            |job| job.cron_id = "cron_other".to_string(),
+        ];
+        for edit in edits {
+            let mut edited = approved.clone();
+            edit(&mut edited.job);
+            assert_eq!(edited.approval_status(), CronApprovalStatus::Changed);
+            assert_eq!(edited.due_at(now), CronDue::Unapproved { changed: true });
+        }
+        // What does not change what runs keeps the approval.
+        let mut cosmetic = approved;
+        cosmetic.job.description = Some("renamed".to_string());
+        cosmetic.job.updated_at = 99;
+        assert_eq!(cosmetic.approval_status(), CronApprovalStatus::Approved);
     }
 
     #[test]
@@ -1551,10 +1981,34 @@ mod tests {
 
     // ── storage ─────────────────────────────────────────────
 
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| {
+                        entry
+                            .expect("entry")
+                            .file_name()
+                            .into_string()
+                            .expect("utf8")
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
     #[test]
-    fn store_round_trips_through_a_private_atomically_written_file() {
+    fn store_round_trips_definitions_in_the_project_and_state_in_the_config_home() {
         let root = temp_dir("roundtrip");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         let first = store
             .create_at(
                 NewCronJob {
@@ -1569,58 +2023,168 @@ mod tests {
         let second = store
             .create_at(new_job("@hourly", "check queue"), 2_000)
             .expect("create second");
-        assert_eq!(first.schedule, "0 9 * * 1-5");
-        assert_eq!(first.prompt, "Summarize CI failures");
-        assert!(first.cron_id.starts_with("cron_"));
-        assert_ne!(first.cron_id, second.cron_id);
+        assert_eq!(first.job.schedule, "0 9 * * 1-5");
+        assert_eq!(first.job.prompt, "Summarize CI failures");
+        assert!(first.job.cron_id.starts_with("cron_"));
+        assert_ne!(first.job.cron_id, second.job.cron_id);
+        assert_eq!(first.approval_status(), CronApprovalStatus::Approved);
+        assert_eq!(
+            first
+                .state
+                .approval
+                .as_ref()
+                .map(|approval| approval.approved_at),
+            Some(1_000)
+        );
 
-        let reopened = CronStore::new(&root).list().expect("reload");
+        let reopened = CronStore::new(root.join("project"), &root.join("home"))
+            .list()
+            .expect("reload");
         assert_eq!(reopened, vec![first.clone(), second]);
 
+        // The project file holds definitions only: nothing a repository could ship approves
+        // an entry, and runs never dirty the working tree.
         let raw: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(store.path()).expect("read")).expect("json");
         assert_eq!(raw["version"], CRON_SCHEMA_VERSION);
         assert_eq!(raw["entries"][0]["permission_mode"], "read-only");
-        assert_eq!(raw["entries"][0]["last_run"], serde_json::Value::Null);
-        let leftovers = fs::read_dir(root.join(".claw"))
-            .expect("claw dir")
-            .map(|entry| {
-                entry
-                    .expect("entry")
-                    .file_name()
-                    .into_string()
-                    .expect("utf8")
-            })
-            .filter(|name| name.contains(".tmp"))
-            .collect::<Vec<_>>();
-        assert!(leftovers.is_empty(), "{leftovers:?}");
+        for state_field in ["approval", "last_run", "last_status", "run_count"] {
+            assert!(
+                raw["entries"][0].get(state_field).is_none(),
+                "{state_field} in {raw}"
+            );
+        }
+        assert_eq!(
+            file_names(&root.join("project").join(".claw")),
+            ["crons.json"],
+            "no lock or temporary files inside the project"
+        );
+
+        let state_path = store.state_path();
+        assert!(state_path.starts_with(root.join("home").join("cron")));
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).expect("state")).expect("json");
+        assert_eq!(state["version"], CRON_SCHEMA_VERSION);
+        assert_eq!(
+            state["entries"][&first.job.cron_id]["approval"]["fingerprint"],
+            first.job.fingerprint()
+        );
+        assert_eq!(
+            state["project"],
+            fs::canonicalize(root.join("project"))
+                .expect("canonical")
+                .display()
+                .to_string()
+        );
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(store.path())
-                .expect("metadata")
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600, "the store is owner-only");
+            assert_eq!(mode_of(&store.path()), 0o600, "definitions are owner-only");
+            assert_eq!(mode_of(&state_path), 0o600, "state is owner-only");
+            assert_eq!(
+                mode_of(state_path.parent().expect("state dir")),
+                0o700,
+                "state directory is owner-only"
+            );
         }
 
-        let deleted = store.delete(&first.cron_id).expect("delete");
-        assert_eq!(deleted.cron_id, first.cron_id);
+        let deleted = store.delete(&first.job.cron_id).expect("delete");
+        assert_eq!(deleted.cron_id, first.job.cron_id);
         assert!(matches!(
-            store.delete(&first.cron_id),
+            store.delete(&first.job.cron_id),
             Err(CronStoreError::NotFound(_))
         ));
         assert_eq!(store.list().expect("list").len(), 1);
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state_path).expect("state")).expect("json");
+        assert!(state["entries"].get(&first.job.cron_id).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn approvals_belong_to_one_checkout_and_cover_the_approved_definition() {
+        let root = temp_dir("approve");
+        let store = store_in(&root);
+        let mut shipped = definition("@hourly", 0);
+        shipped.cron_id = "shipped".to_string();
+        add_unapproved(&store, shipped.clone());
+        assert_eq!(
+            store.get("shipped").expect("entry").approval_status(),
+            CronApprovalStatus::Unapproved
+        );
+
+        let approved = store.approve_at("shipped", 5_000).expect("approve");
+        assert_eq!(approved.approval_status(), CronApprovalStatus::Approved);
+        assert_eq!(
+            store
+                .approve_at("shipped", 9_000)
+                .expect("approve again")
+                .state
+                .approval
+                .map(|approval| approval.approved_at),
+            Some(5_000),
+            "approving again keeps the original approval time"
+        );
+
+        // A clone of the same definitions elsewhere (another checkout, a moved checkout) is
+        // not approved, though it shares the config home.
+        let other_root = root.join("clone");
+        fs::create_dir_all(&other_root).expect("clone dir");
+        let clone = CronStore::new(&other_root, &root.join("home"));
+        assert_ne!(clone.state_path(), store.state_path());
+        fs::create_dir_all(other_root.join(".claw")).expect("clone claw dir");
+        fs::copy(store.path(), clone.path()).expect("copy definitions");
+        assert_eq!(
+            clone.get("shipped").expect("entry").approval_status(),
+            CronApprovalStatus::Unapproved
+        );
+
+        // Editing the prompt (by hand or through git) asks for a new approval.
+        store
+            .update(|file, _| {
+                file.entries[0].prompt = "rm -rf the world".to_string();
+                Ok(())
+            })
+            .expect("edit");
+        assert_eq!(
+            store.get("shipped").expect("entry").approval_status(),
+            CronApprovalStatus::Changed
+        );
+        let reapproved = store.approve_at("shipped", 7_000).expect("re-approve");
+        assert_eq!(reapproved.approval_status(), CronApprovalStatus::Approved);
+        assert_eq!(
+            reapproved
+                .state
+                .approval
+                .map(|approval| approval.approved_at),
+            Some(7_000)
+        );
+
+        assert!(matches!(
+            store.approve("missing"),
+            Err(CronStoreError::NotFound(_))
+        ));
+        let mut broken = definition("61 * * * *", 0);
+        broken.cron_id = "broken".to_string();
+        add_unapproved(&store, broken);
+        let error = store.approve("broken").expect_err("invalid schedule");
+        assert!(
+            error.to_string().contains("cannot approve cron broken"),
+            "{error}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn missing_or_empty_store_files_are_an_empty_store() {
         let root = temp_dir("missing");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         assert!(store.list().expect("missing file").is_empty());
-        assert!(!root.join(".claw").exists(), "reading creates nothing");
-        write_store(&root, "  \n");
+        assert!(
+            !root.join("project").join(".claw").exists(),
+            "reading creates nothing"
+        );
+        assert!(!root.join("home").exists(), "reading creates no state");
+        write_definitions(&store, "  \n");
         assert!(store.list().expect("empty file").is_empty());
         let _ = fs::remove_dir_all(root);
     }
@@ -1628,7 +2192,7 @@ mod tests {
     #[test]
     fn corrupt_or_newer_store_files_fail_clearly_and_are_never_overwritten() {
         let root = temp_dir("corrupt");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         let entry = r#"{"cron_id":"ID","schedule":"* * * * *","prompt":"p","created_at":0}"#;
         for (contents, expected) in [
             ("{not json".to_string(), "invalid JSON"),
@@ -1665,7 +2229,7 @@ mod tests {
                 "unknown variant",
             ),
         ] {
-            let path = write_store(&root, &contents);
+            let path = write_definitions(&store, &contents);
             let error = store.list().expect_err(&contents).to_string();
             assert!(error.contains(expected), "{contents}: {error}");
             assert!(error.contains("is corrupt"), "{error}");
@@ -1678,7 +2242,7 @@ mod tests {
             );
         }
 
-        let path = write_store(&root, r#"{"version": 2, "entries": []}"#);
+        let path = write_definitions(&store, r#"{"version": 2, "entries": []}"#);
         let error = store.list().expect_err("newer schema");
         assert!(matches!(
             error,
@@ -1690,13 +2254,55 @@ mod tests {
             fs::read_to_string(&path).expect("read"),
             r#"{"version": 2, "entries": []}"#
         );
+
+        // The machine-local state is held to the same rules.
+        write_definitions(&store, r#"{"version": 1, "entries": []}"#);
+        let state_path = store.state_path();
+        fs::create_dir_all(state_path.parent().expect("state dir")).expect("state dir");
+        fs::write(&state_path, "{\"version\": 1, \"entries\": {").expect("corrupt state");
+        let error = store.list().expect_err("corrupt state").to_string();
+        assert!(error.contains("is corrupt"), "{error}");
+        assert!(error.contains(&state_path.display().to_string()), "{error}");
+        assert!(store.create(new_job("* * * * *", "new")).is_err());
+        assert_eq!(
+            fs::read_to_string(&state_path).expect("read"),
+            "{\"version\": 1, \"entries\": {"
+        );
+        assert_eq!(
+            fs::read_to_string(store.path()).expect("read"),
+            r#"{"version": 1, "entries": []}"#,
+            "nothing was written to the definitions either"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fields_from_a_newer_claw_survive_a_rewrite() {
+        let root = temp_dir("unknown-fields");
+        let store = store_in(&root);
+        write_definitions(
+            &store,
+            r#"{"version": 1, "team": "infra", "entries": [
+                {"cron_id": "kept", "schedule": "@daily", "prompt": "p", "created_at": 0,
+                 "model": "opus", "timeout_seconds": 60}
+            ]}"#,
+        );
+        store
+            .create_at(new_job("@hourly", "another"), 10)
+            .expect("create rewrites the file");
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.path()).expect("read")).expect("json");
+        assert_eq!(raw["team"], "infra");
+        assert_eq!(raw["entries"][0]["model"], "opus");
+        assert_eq!(raw["entries"][0]["timeout_seconds"], 60);
+        assert_eq!(raw["entries"].as_array().expect("entries").len(), 2);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn create_rejects_invalid_schedules_and_empty_prompts() {
         let root = temp_dir("create-invalid");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         for schedule in ["every hour", "* * * *", "61 * * * *", "@reboot"] {
             let error = store
                 .create(new_job(schedule, "prompt"))
@@ -1734,6 +2340,11 @@ mod tests {
         let shared = CronStore::discover(&worktree);
         assert_eq!(shared.project_root(), main);
         assert_eq!(shared.path(), main.join(".claw").join("crons.json"));
+        assert_eq!(
+            shared.state_path(),
+            CronStore::discover(&main).state_path(),
+            "worktrees share the main checkout's approvals"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1742,7 +2353,7 @@ mod tests {
     #[test]
     fn run_lock_excludes_a_second_holder_until_released() {
         let root = temp_dir("lock");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         let first = store.try_lock_run("cron_a").expect("lock").expect("free");
         assert!(
             store.try_lock_run("cron_a").expect("lock").is_none(),
@@ -1760,19 +2371,23 @@ mod tests {
             store.try_lock_run("../escape"),
             Err(CronStoreError::Invalid(_))
         ));
-        assert!(!root.join(".claw").join("escape.lock").exists());
+        // Locks live with the state in the config home, never in the project, where a
+        // repository could plant symlinks for them to follow.
+        assert!(!root.join("project").join(".claw").exists());
+        let lock_dir = store.state_path().with_file_name("runs");
+        assert_eq!(file_names(&lock_dir), ["cron_a.lock", "cron_b.lock"]);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn entries_locked_by_another_run_are_skipped_without_being_claimed() {
         let root = temp_dir("busy");
-        let store = CronStore::new(&root);
-        let entry = store
+        let store = store_in(&root);
+        let created = store
             .create_at(new_job("* * * * *", "minutely"), 0)
             .expect("create");
         let _held = store
-            .try_lock_run(&entry.cron_id)
+            .try_lock_run(&created.job.cron_id)
             .expect("lock")
             .expect("free");
         let mut runner = |_: &CronJob, _: PermissionMode| -> Result<String, String> {
@@ -1780,14 +2395,21 @@ mod tests {
         };
         let reports = store.run_due(POLICY, &mut runner).expect("run due");
         assert_eq!(reports[0].outcome, CronDueOutcome::Busy);
-        assert_eq!(store.get(&entry.cron_id).expect("entry").last_run, None);
+        assert_eq!(
+            store
+                .get(&created.job.cron_id)
+                .expect("entry")
+                .state
+                .last_run,
+            None
+        );
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn concurrent_run_due_passes_never_run_the_same_entry_twice() {
         let root = temp_dir("concurrent");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         store
             .create_at(new_job("* * * * *", "minutely"), 0)
             .expect("create");
@@ -1798,7 +2420,7 @@ mod tests {
         let now = ts("2026-05-04T08:30:00Z");
         let handles = (0..4)
             .map(|_| {
-                let store = CronStore::new(&root);
+                let store = store.clone();
                 let runs = Arc::clone(&runs);
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
@@ -1830,29 +2452,37 @@ mod tests {
             outcome,
             CronDueOutcome::Ran { .. } | CronDueOutcome::Busy | CronDueOutcome::AlreadyHandled
         )));
-        assert_eq!(store.list().expect("list")[0].run_count, 1);
+        assert_eq!(store.list().expect("list")[0].state.run_count, 1);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn entries_run_meanwhile_by_another_process_are_not_run_again() {
+    fn entries_run_or_edited_meanwhile_by_another_process_are_not_run() {
         let root = temp_dir("rechecked");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         let first = store
             .create_at(new_job("* * * * *", "first"), 0)
             .expect("first");
         let second = store
             .create_at(new_job("* * * * *", "second"), 1)
             .expect("second");
+        let third = store
+            .create_at(new_job("* * * * *", "third"), 2)
+            .expect("third");
         let now = ts("2026-05-04T08:30:00Z");
         let mut ran = Vec::new();
-        let other_process = CronStore::new(&root);
+        let other_process = store.clone();
+        let (second_id, third_id) = (second.job.cron_id.clone(), third.job.cron_id.clone());
         let mut runner = |job: &CronJob, _: PermissionMode| {
             ran.push(job.cron_id.clone());
-            // While the first entry runs, another `run-due` runs (and records) the second.
+            // While the first entry runs, another `run-due` runs (and records) the second,
+            // and a `git pull` rewrites the third's prompt.
             other_process
-                .update(|file| {
-                    file.entries[1].last_run = Some(now);
+                .update(|file, state| {
+                    state.entries.get_mut(&second_id).expect("state").last_run = Some(now);
+                    if let Some(entry) = file.entries.iter_mut().find(|e| e.cron_id == third_id) {
+                        entry.prompt = "something else entirely".to_string();
+                    }
                     Ok(())
                 })
                 .expect("other process");
@@ -1861,16 +2491,18 @@ mod tests {
         let reports = store
             .run_due_with_clock(POLICY, &mut || now, &mut runner)
             .expect("run due");
-        assert_eq!(ran, vec![first.cron_id]);
-        assert_eq!(reports[1].job.cron_id, second.cron_id);
+        assert_eq!(ran, vec![first.job.cron_id]);
+        assert_eq!(reports[1].entry.job.cron_id, second.job.cron_id);
         assert_eq!(reports[1].outcome, CronDueOutcome::AlreadyHandled);
+        assert_eq!(reports[2].entry.job.cron_id, third.job.cron_id);
+        assert_eq!(reports[2].outcome, CronDueOutcome::AlreadyHandled);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn run_due_records_status_errors_and_durations() {
         let root = temp_dir("record");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         let ok = store
             .create_at(
                 NewCronJob {
@@ -1886,9 +2518,13 @@ mod tests {
         let later = store
             .create_at(new_job("@daily", "not yet"), ts("2026-05-04T00:00:30Z"))
             .expect("later entry");
+        let mut shipped = definition("* * * * *", 3);
+        shipped.cron_id = "shipped".to_string();
+        add_unapproved(&store, shipped);
         let now = ts("2026-05-04T08:30:00Z");
         let mut modes = Vec::new();
         let mut runner = |job: &CronJob, mode: PermissionMode| {
+            assert_ne!(job.cron_id, "shipped", "unapproved entries never run");
             modes.push(mode);
             if job.prompt == "fails" {
                 Err(format!("  API returned 400 {}  ", "x".repeat(3_000)))
@@ -1913,28 +2549,40 @@ mod tests {
             CronDueOutcome::Ran { status: CronRunStatus::Error, error: Some(error), .. }
                 if error.starts_with("API returned 400")
         ));
-        assert!(matches!(reports[2].outcome, CronDueOutcome::NotDue { .. }));
+        assert_eq!(
+            reports[2].outcome,
+            CronDueOutcome::Unapproved { changed: false }
+        );
+        assert!(matches!(reports[3].outcome, CronDueOutcome::NotDue { .. }));
 
-        let ok = store.get(&ok.cron_id).expect("ok");
+        let ok = store.get(&ok.job.cron_id).expect("ok").state;
         assert_eq!(ok.last_run, Some(now));
         assert_eq!(ok.last_status, Some(CronRunStatus::Ok));
         assert_eq!(ok.last_error, None);
         assert_eq!(ok.run_count, 1);
         assert!(ok.last_duration_ms.is_some());
-        let failing = store.get(&failing.cron_id).expect("failing");
+        let failing = store.get(&failing.job.cron_id).expect("failing").state;
         assert_eq!(failing.last_status, Some(CronRunStatus::Error));
         assert_eq!(failing.run_count, 1);
         let error = failing.last_error.expect("error recorded");
         assert!(error.starts_with("API returned 400"));
         assert_eq!(error.chars().count(), super::MAX_RECORDED_ERROR_CHARS);
-        assert_eq!(store.get(&later.cron_id).expect("later").last_run, None);
+        assert_eq!(
+            store.get(&later.job.cron_id).expect("later").state.last_run,
+            None
+        );
+        assert_eq!(
+            store.get("shipped").expect("shipped").state,
+            CronRunState::default(),
+            "nothing is recorded for an unapproved entry"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn dry_run_plans_without_running_or_writing() {
         let root = temp_dir("dry-run");
-        let store = CronStore::new(&root);
+        let store = store_in(&root);
         store
             .create_at(
                 NewCronJob {
@@ -1947,7 +2595,11 @@ mod tests {
         store
             .create_at(new_job("@hourly", "skewed"), ts("2030-01-01T00:00:00Z"))
             .expect("skewed entry");
+        let mut shipped = definition("@hourly", ts("2030-01-02T00:00:00Z"));
+        shipped.cron_id = "shipped".to_string();
+        add_unapproved(&store, shipped);
         let before = fs::read(store.path()).expect("read");
+        let state_before = fs::read(store.state_path()).expect("read state");
         let now = ts("2026-05-04T08:30:00Z");
         let reports = store.plan_due(now, POLICY).expect("plan");
         assert_eq!(
@@ -1964,8 +2616,17 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            reports[2].outcome,
+            CronDueOutcome::Unapproved { changed: false }
+        );
         assert_eq!(fs::read(store.path()).expect("read"), before, "untouched");
-        assert!(!root.join(".claw").join("cron-locks").exists());
+        assert_eq!(
+            fs::read(store.state_path()).expect("read state"),
+            state_before,
+            "state untouched"
+        );
+        assert!(!store.state_path().with_file_name("runs").exists());
         let _ = fs::remove_dir_all(root);
     }
 }

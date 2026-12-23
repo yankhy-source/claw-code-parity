@@ -142,12 +142,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         CliAction::Login => run_login()?,
         CliAction::Logout => run_logout()?,
         CliAction::Init => run_init()?,
-        CliAction::Cron {
-            command,
-            output_format,
-            model,
-            permission_mode,
-        } => cron_cmd::run_cron_command(command, output_format, &model, permission_mode)?,
+        CliAction::Cron { command, options } => cron_cmd::run_cron_command(command, &options)?,
         CliAction::Repl {
             model,
             allowed_tools,
@@ -197,10 +192,7 @@ enum CliAction {
     Init,
     Cron {
         command: cron_cmd::CronCommand,
-        output_format: CliOutputFormat,
-        model: String,
-        /// Set only by an explicit `--permission-mode` / `--dangerously-skip-permissions`.
-        permission_mode: Option<PermissionMode>,
+        options: cron_cmd::CronOptions,
     },
     Repl {
         model: String,
@@ -386,9 +378,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "init" => Ok(CliAction::Init),
         "cron" => Ok(CliAction::Cron {
             command: cron_cmd::parse_cron_args(&rest[1..])?,
-            output_format,
-            model,
-            permission_mode: explicit_permission_mode,
+            options: cron_cmd::CronOptions {
+                output_format,
+                model,
+                permission_mode: explicit_permission_mode,
+                allowed_tools: allowed_tools.map(|tools| tools.into_iter().collect()),
+            },
         }),
         "prompt" => {
             let prompt = rest[1..].join(" ");
@@ -6376,10 +6371,18 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
         out,
         "      List this project's cron entries (.claw/crons.json)"
     )?;
-    writeln!(out, "  claw cron run-due [--dry-run] [--now TIME]")?;
+    writeln!(out, "  claw cron approve <id>... | --all")?;
     writeln!(
         out,
-        "      Run every due cron entry once; drive it from cron, launchd or systemd"
+        "      Approve cron entries to run on this machine (needed for entries not created here)"
+    )?;
+    writeln!(
+        out,
+        "  claw cron run-due [--dry-run] [--now TIME] [--timeout DURATION]"
+    )?;
+    writeln!(
+        out,
+        "      Run every due, approved cron entry once; drive it from cron, launchd or systemd"
     )?;
     writeln!(out)?;
     writeln!(out, "Flags:")?;
@@ -6978,9 +6981,12 @@ mod tests {
             parse_args(&args(&["cron"])).expect("cron should parse"),
             CliAction::Cron {
                 command: super::cron_cmd::CronCommand::List,
-                output_format: CliOutputFormat::Text,
-                model: DEFAULT_MODEL.to_string(),
-                permission_mode: None,
+                options: super::cron_cmd::CronOptions {
+                    output_format: CliOutputFormat::Text,
+                    model: DEFAULT_MODEL.to_string(),
+                    permission_mode: None,
+                    allowed_tools: None,
+                },
             }
         );
         assert_eq!(
@@ -7002,10 +7008,14 @@ mod tests {
                 command: super::cron_cmd::CronCommand::RunDue {
                     dry_run: true,
                     now: Some(1_774_778_400),
+                    timeout: super::cron_cmd::DEFAULT_TURN_TIMEOUT,
                 },
-                output_format: CliOutputFormat::Json,
-                model: "claude-sonnet-4-6".to_string(),
-                permission_mode: Some(PermissionMode::ReadOnly),
+                options: super::cron_cmd::CronOptions {
+                    output_format: CliOutputFormat::Json,
+                    model: "claude-sonnet-4-6".to_string(),
+                    permission_mode: Some(PermissionMode::ReadOnly),
+                    allowed_tools: None,
+                },
             }
         );
         assert!(matches!(
@@ -7015,9 +7025,28 @@ mod tests {
                 "run-due"
             ])),
             Ok(CliAction::Cron {
-                permission_mode: Some(PermissionMode::DangerFullAccess),
+                options: super::cron_cmd::CronOptions {
+                    permission_mode: Some(PermissionMode::DangerFullAccess),
+                    ..
+                },
                 ..
             })
+        ));
+        // `--allowedTools` restricts every turn the cron command starts.
+        assert!(matches!(
+            parse_args(&args(&[
+                "--allowedTools",
+                "read,glob",
+                "cron",
+                "run-due"
+            ])),
+            Ok(CliAction::Cron {
+                options: super::cron_cmd::CronOptions {
+                    allowed_tools: Some(tools),
+                    ..
+                },
+                ..
+            }) if tools == ["glob_search", "read_file"]
         ));
         let error = parse_args(&args(&["cron", "run-due", "--now", "0"]))
             .expect_err("--now needs --dry-run");
