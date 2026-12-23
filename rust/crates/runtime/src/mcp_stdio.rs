@@ -2668,9 +2668,11 @@ mod tests {
                     ]),
                 ),
             )]);
-            // The explicit short-timeout path: the hung initialize must time out quickly.
+            // The explicit short-timeout path. The hang never ends, so any finite limit proves the
+            // timeout; it also bounds the retry that must succeed (a fresh python3 start plus
+            // `initialize`), so it keeps headroom for a machine busy building and testing.
             let mut manager =
-                McpServerManager::from_servers(&servers).with_request_timeouts(200, 300);
+                McpServerManager::from_servers(&servers).with_request_timeouts(1_000, 5_000);
 
             let tools = manager
                 .discover_tools()
