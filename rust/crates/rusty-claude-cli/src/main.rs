@@ -2018,9 +2018,15 @@ impl RuntimeMcpState {
         qualified_tool_name: &str,
         arguments: Option<serde_json::Value>,
     ) -> Result<String, ToolError> {
+        // Ctrl-C stops waiting for the server (see `call_tool_with_abort_signal`).
+        let abort_signal = runtime::current_tool_abort_signal();
         let response = self
             .runtime
-            .block_on(self.manager.call_tool(qualified_tool_name, arguments))
+            .block_on(self.manager.call_tool_with_abort_signal(
+                qualified_tool_name,
+                arguments,
+                abort_signal.as_ref(),
+            ))
             .map_err(|error| ToolError::new(error.to_string()))?;
         if let Some(error) = response.error {
             return Err(ToolError::new(format!(
@@ -9489,6 +9495,72 @@ UU conflicted.rs",
         let _ = fs::remove_dir_all(workspace);
     }
 
+    /// Ctrl-C while an MCP tool call waits: the executor stops waiting at once and the server
+    /// answers the next call. (`"hang": true` makes the fixture never answer a call.)
+    #[test]
+    fn ctrl_c_stops_waiting_for_an_mcp_tool_call_and_the_server_stays_usable() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        fs::write(
+            config_home.join("settings.json"),
+            json!({"mcpServers": {"alpha": {
+                "command": "python3",
+                "args": [script_path.to_string_lossy()],
+                "toolCallTimeoutMs": 10_000
+            }}})
+            .to_string(),
+        )
+        .expect("write mcp settings");
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        let mut executor = CliToolExecutor::new(
+            None,
+            false,
+            state.tool_registry.clone(),
+            state.mcp_state.clone(),
+        );
+        let signal = runtime::HookAbortSignal::new();
+        let trigger = signal.clone();
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            trigger.abort();
+        });
+        let started = std::time::Instant::now();
+
+        let error = runtime::with_tool_abort_signal(&signal, || {
+            executor.execute("mcp__alpha__echo", r#"{"text":"stuck","hang":true}"#)
+        })
+        .expect_err("a cancelled MCP call must fail");
+        let elapsed = started.elapsed();
+        aborter.join().expect("aborter thread");
+
+        assert!(error.to_string().contains("cancelled by user"), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the call took {elapsed:?} to stop"
+        );
+        let output = executor
+            .execute("mcp__alpha__echo", r#"{"text":"after"}"#)
+            .expect("the server answers the next call");
+        assert!(output.contains("echo:after"), "{output}");
+
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
     #[test]
     fn builtin_mcp_tools_are_served_by_the_live_mcp_servers() {
         let config_home = temp_dir();
@@ -10212,6 +10284,8 @@ fn write_mcp_server_fixture(script_path: &Path) {
             "        })",
             "    elif method == 'tools/call':",
             "        args = request['params'].get('arguments') or {}",
+            "        if args.get('hang'):",
+            "            continue",
             "        send_message({",
             "            'jsonrpc': '2.0',",
             "            'id': request['id'],",

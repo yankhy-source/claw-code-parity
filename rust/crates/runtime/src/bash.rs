@@ -66,6 +66,11 @@ pub struct BashCommandOutput {
     pub sandbox_status: Option<SandboxStatus>,
 }
 
+/// `stderr` of a shell command (bash, `PowerShell`) that a cancelled turn (Ctrl-C) killed.
+pub const COMMAND_INTERRUPTED_BY_CANCEL: &str = "Command interrupted: the turn was cancelled";
+/// `stderr` of a shell command of an already cancelled turn, which was never started.
+pub const COMMAND_NOT_RUN_AFTER_CANCEL: &str = "Command not run: the turn was cancelled";
+
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
     let sandbox_status = sandbox_status_for_input(&input, &cwd);
@@ -78,7 +83,7 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
         return Ok(interrupted_output(
             &input,
             sandbox_status,
-            "Command not run: the turn was cancelled".to_string(),
+            COMMAND_NOT_RUN_AFTER_CANCEL.to_string(),
             "interrupted",
         ));
     }
@@ -157,7 +162,7 @@ async fn execute_bash_async(
             return Ok(interrupted_output(
                 &input,
                 sandbox_status,
-                "Command interrupted: the turn was cancelled".to_string(),
+                COMMAND_INTERRUPTED_BY_CANCEL.to_string(),
                 "interrupted",
             ));
         }
