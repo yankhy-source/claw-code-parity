@@ -69,6 +69,19 @@ pub struct BashCommandOutput {
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
     let sandbox_status = sandbox_status_for_input(&input, &cwd);
+    let abort_signal = current_tool_abort_signal();
+    // The turn was cancelled before the command started: do not start it at all.
+    if abort_signal
+        .as_ref()
+        .is_some_and(HookAbortSignal::is_aborted)
+    {
+        return Ok(interrupted_output(
+            &input,
+            sandbox_status,
+            "Command not run: the turn was cancelled".to_string(),
+            "interrupted",
+        ));
+    }
 
     if input.run_in_background.unwrap_or(false) {
         let mut child = prepare_command(&input.command, &cwd, &sandbox_status, false);
@@ -97,7 +110,6 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
         });
     }
 
-    let abort_signal = current_tool_abort_signal();
     let runtime = Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(execute_bash_async(input, sandbox_status, cwd, abort_signal))
 }
@@ -498,6 +510,46 @@ mod tests {
             !marker.exists(),
             "a process started by the cancelled command kept running"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_of_an_already_cancelled_turn_never_starts() {
+        let _guard = crate::test_env_lock();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time should move forward")
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!("bash-cancelled-marker-{unique}"));
+        let signal = crate::HookAbortSignal::new();
+        signal.abort();
+
+        for run_in_background in [false, true] {
+            let output = crate::with_tool_abort_signal(&signal, || {
+                execute_bash(BashCommandInput {
+                    command: format!("touch '{}'", marker.display()),
+                    timeout: Some(10_000),
+                    description: None,
+                    run_in_background: Some(run_in_background),
+                    dangerously_disable_sandbox: None,
+                    namespace_restrictions: None,
+                    isolate_network: None,
+                    filesystem_mode: None,
+                    allowed_mounts: None,
+                })
+            })
+            .expect("bash should answer");
+
+            assert!(output.interrupted, "background: {run_in_background}");
+            assert_eq!(output.background_task_id, None);
+            assert!(
+                output.stderr.contains("not run"),
+                "background: {run_in_background}: {}",
+                output.stderr
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!marker.exists(), "the cancelled turn's command ran");
     }
 
     #[test]

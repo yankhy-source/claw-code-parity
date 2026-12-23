@@ -457,6 +457,16 @@ where
                 };
 
                 let result_message = match permission_outcome {
+                    // Ctrl-C while the hook or the permission prompt waited: a later "yes" must
+                    // not start the tool.
+                    PermissionOutcome::Allow if self.hook_abort_signal.is_aborted() => {
+                        ConversationMessage::tool_result(
+                            tool_use_id,
+                            tool_name,
+                            TOOL_CANCELLED_MESSAGE.to_string(),
+                            true,
+                        )
+                    }
                     PermissionOutcome::Allow => {
                         self.record_tool_started(iterations, &tool_name);
                         let tool_executor = &mut self.tool_executor;
@@ -1101,6 +1111,62 @@ mod tests {
                 if tool_use_id == "tool-2" && output.contains("cancelled")
         ));
         assert!(!RuntimeError::new("boom").is_cancelled());
+    }
+
+    #[test]
+    fn ctrl_c_during_the_permission_prompt_keeps_an_approved_tool_from_running() {
+        struct OneToolOnce;
+        impl ApiClient for OneToolOnce {
+            fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                assert_eq!(request.messages.len(), 1, "a cancelled turn must stop");
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "add".to_string(),
+                        input: "2,2".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+        /// Ctrl-C arrives while the prompt waits for input; the user then answers "y".
+        struct InterruptedThenApproved(crate::HookAbortSignal);
+        impl PermissionPrompter for InterruptedThenApproved {
+            fn decide(&mut self, _request: &PermissionRequest) -> PermissionPromptDecision {
+                self.0.abort();
+                PermissionPromptDecision::Allow
+            }
+        }
+
+        let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executed_in_tool = Arc::clone(&executed);
+        let tool_executor = StaticToolExecutor::new().register("add", move |_input| {
+            executed_in_tool.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("4".to_string())
+        });
+        let signal = crate::HookAbortSignal::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneToolOnce,
+            tool_executor,
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(signal.clone());
+
+        let error = runtime
+            .run_turn("add", Some(&mut InterruptedThenApproved(signal)))
+            .expect_err("the turn should be cancelled");
+
+        assert!(error.is_cancelled(), "{error}");
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 3, "{messages:#?}");
+        assert!(matches!(
+            &messages[2].blocks[0],
+            ContentBlock::ToolResult { is_error: true, tool_use_id, output, .. }
+                if tool_use_id == "tool-1" && output.contains("cancelled")
+        ));
     }
 
     #[test]
