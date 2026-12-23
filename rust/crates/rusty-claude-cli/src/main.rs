@@ -4554,7 +4554,7 @@ impl runtime::PermissionPrompter for CliPermissionPrompter {
 }
 
 /// The CLI's model client. Despite the name it talks to whichever provider the model belongs
-/// to (Anthropic, xAI or OpenAI) through [`ProviderClient`].
+/// to (Anthropic, xAI or `OpenAI`) through [`ProviderClient`].
 struct AnthropicRuntimeClient {
     runtime: tokio::runtime::Runtime,
     client: ProviderClient,
@@ -4567,6 +4567,7 @@ struct AnthropicRuntimeClient {
 }
 
 impl AnthropicRuntimeClient {
+    #[allow(clippy::needless_pass_by_value)]
     fn new(
         session_id: &str,
         model: String,
@@ -4593,7 +4594,7 @@ impl AnthropicRuntimeClient {
 }
 
 /// Anthropic models keep the CLI's OAuth-aware credential resolution and the prompt cache;
-/// xAI and OpenAI models read their API key (and base URL override) from the environment.
+/// xAI and `OpenAI` models read their API key (and base URL override) from the environment.
 fn build_provider_client(
     session_id: &str,
     model: &str,

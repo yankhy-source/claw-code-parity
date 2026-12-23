@@ -778,7 +778,7 @@ fn should_request_stream_usage(config: OpenAiCompatConfig) -> bool {
     matches!(config.provider_name, "OpenAI")
 }
 
-/// OpenAI's o-series and GPT-5 models only accept `max_completion_tokens`.
+/// The o-series and GPT-5 models on `OpenAI` only accept `max_completion_tokens`.
 fn uses_max_completion_tokens(model: &str, config: OpenAiCompatConfig) -> bool {
     if config.provider_name != "OpenAI" {
         return false;

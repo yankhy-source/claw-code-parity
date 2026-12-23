@@ -20,7 +20,7 @@ pub(crate) const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(8);
 pub(crate) const DEFAULT_MAX_RETRIES: u32 = 4;
 /// Upper bound for a server-requested `retry-after` wait, so a bogus or huge header cannot
 /// stall the CLI indefinitely.
-pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_mins(1);
 
 /// Reads the server's requested retry delay: `retry-after-ms` (milliseconds, sent by some
 /// OpenAI-compatible gateways) takes precedence over `retry-after` (seconds). The HTTP-date
@@ -227,7 +227,7 @@ pub fn metadata_for_model(model: &str) -> Option<ProviderMetadata> {
     None
 }
 
-/// Model families that only OpenAI serves: `gpt-*`, `chatgpt-*` and the o-series reasoning
+/// Model families that only `OpenAI` serves: `gpt-*`, `chatgpt-*` and the o-series reasoning
 /// models (`o1`, `o3`, `o4` and their `-mini`/dated variants).
 fn is_openai_model(model: &str) -> bool {
     let model = model.trim().to_ascii_lowercase();
@@ -239,9 +239,9 @@ fn is_openai_model(model: &str) -> bool {
 }
 
 /// Picks the provider for `model`. Explicit families win first (`claude*` and the Anthropic
-/// aliases go to Anthropic, `grok*` to xAI). Known OpenAI models go to the OpenAI-compatible
+/// aliases go to Anthropic, `grok*` to xAI). Known `OpenAI` models go to the OpenAI-compatible
 /// client when `OPENAI_API_KEY` is set, even if Anthropic credentials exist too. Anything else
-/// keeps the credential-based fallback order: Anthropic, OpenAI, xAI.
+/// keeps the credential-based fallback order: Anthropic, `OpenAI`, xAI.
 #[must_use]
 pub fn detect_provider_kind(model: &str) -> ProviderKind {
     if let Some(metadata) = metadata_for_model(model) {
@@ -346,7 +346,7 @@ mod tests {
             Duration::from_secs(5)
         );
         assert_eq!(
-            retry_delay(&rate_limited(Some(Duration::from_secs(3_600))), backoff),
+            retry_delay(&rate_limited(Some(Duration::from_hours(1))), backoff),
             MAX_RETRY_AFTER
         );
         let fallback = retry_delay(&rate_limited(None), backoff);
