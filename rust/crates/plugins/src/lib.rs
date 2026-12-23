@@ -388,12 +388,18 @@ pub struct InstalledPluginRecord {
     pub source: PluginInstallSource,
     pub installed_at_unix_ms: u128,
     pub updated_at_unix_ms: u128,
+    /// Keys this version does not know about, kept so rewrites do not drop them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledPluginRegistry {
     #[serde(default)]
     pub plugins: BTreeMap<String, InstalledPluginRecord>,
+    /// Keys this version does not know about, kept so rewrites do not drop them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 fn default_plugin_kind() -> PluginKind {
@@ -1208,6 +1214,7 @@ impl PluginManager {
             source: install_source,
             installed_at_unix_ms: now,
             updated_at_unix_ms: now,
+            extra: Map::new(),
         };
 
         let mut registry = self.load_registry()?;
@@ -1475,6 +1482,9 @@ impl PluginManager {
                     source: PluginInstallSource::LocalPath { path: source_root },
                     installed_at_unix_ms,
                     updated_at_unix_ms: now,
+                    extra: existing_record
+                        .map(|record| record.extra.clone())
+                        .unwrap_or_default(),
                 },
             );
             changed = true;
@@ -1539,12 +1549,10 @@ impl PluginManager {
     }
 
     fn store_registry(&self, registry: &InstalledPluginRegistry) -> Result<(), PluginError> {
-        let path = self.registry_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, serde_json::to_string_pretty(registry)?)?;
-        Ok(())
+        write_file_atomically(
+            &self.registry_path(),
+            serde_json::to_string_pretty(registry)?.as_bytes(),
+        )
     }
 
     fn write_enabled_state(
@@ -2313,8 +2321,60 @@ fn update_settings_json(
         ))
     })?;
     update(object);
-    fs::write(path, serde_json::to_string_pretty(&root)?)?;
-    Ok(())
+    write_file_atomically(path, serde_json::to_string_pretty(&root)?.as_bytes())
+}
+
+/// Replaces `path` with `contents` atomically: the data goes to a uniquely named temp
+/// file next to the target, which is then renamed over it, so readers never see a
+/// truncated or half-written file and concurrent writers never share a temp file.
+/// A symlinked target (e.g. managed dotfiles) is written through, not replaced, and the
+/// existing file's permissions are kept.
+fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<(), PluginError> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let target = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = target.file_name().map_or_else(
+        || "file".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos()),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(contents)?;
+        if let Ok(metadata) = fs::metadata(&target) {
+            fs::set_permissions(&temp_path, metadata.permissions())?;
+        }
+        file.sync_all()?;
+        fs::rename(&temp_path, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    Ok(result?)
 }
 
 fn ensure_object<'a>(root: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
@@ -3044,6 +3104,7 @@ mod tests {
                 },
                 installed_at_unix_ms: 1,
                 updated_at_unix_ms: 1,
+                extra: Map::new(),
             },
         );
         manager.store_registry(&registry).expect("store registry");
@@ -3104,6 +3165,7 @@ mod tests {
                 },
                 installed_at_unix_ms: 1,
                 updated_at_unix_ms: 1,
+                extra: Map::new(),
             },
         );
         manager.store_registry(&registry).expect("store registry");
@@ -3150,6 +3212,7 @@ mod tests {
                 },
                 installed_at_unix_ms: 1,
                 updated_at_unix_ms: 1,
+                extra: Map::new(),
             },
         );
         manager.store_registry(&registry).expect("store registry");
@@ -3272,6 +3335,171 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn registry_rewrites_preserve_unknown_keys() {
+        // given
+        let config_home = temp_dir("registry-unknown-keys-home");
+        let first_source = temp_dir("registry-unknown-keys-first");
+        let second_source = temp_dir("registry-unknown-keys-second");
+        write_external_plugin(&first_source, "first", "1.0.0");
+        write_external_plugin(&second_source, "second", "1.0.0");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(first_source.to_str().expect("utf8 path"))
+            .expect("first install");
+        let registry_path = manager.registry_path();
+        let mut stored: Value =
+            serde_json::from_str(&fs::read_to_string(&registry_path).expect("registry"))
+                .expect("registry json");
+        stored["schemaVersion"] = Value::from(2);
+        stored["plugins"]["first@external"]["marketplaceUrl"] =
+            Value::from("https://plugins.example/first");
+        fs::write(&registry_path, stored.to_string()).expect("seed unknown keys");
+
+        // when
+        manager
+            .install(second_source.to_str().expect("utf8 path"))
+            .expect("second install rewrites the registry");
+
+        // then
+        let rewritten: Value =
+            serde_json::from_str(&fs::read_to_string(&registry_path).expect("registry"))
+                .expect("registry json");
+        assert_eq!(rewritten["schemaVersion"], 2);
+        assert_eq!(
+            rewritten["plugins"]["first@external"]["marketplaceUrl"],
+            "https://plugins.example/first"
+        );
+        assert!(rewritten["plugins"]["second@external"].is_object());
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(first_source);
+        let _ = fs::remove_dir_all(second_source);
+    }
+
+    #[test]
+    fn settings_updates_are_atomic_and_use_unique_temp_files() {
+        // given
+        let root = temp_dir("settings-atomic");
+        let settings_path = root.join(SETTINGS_FILE_NAME);
+        write_file(&settings_path, r#"{"model":"opus","custom":{"keep":true}}"#);
+        let padding = "p".repeat(512 * 1024);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let settings_path = settings_path.clone();
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut torn_reads = 0_usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(contents) = fs::read_to_string(&settings_path) {
+                        if serde_json::from_str::<Value>(&contents).is_err() {
+                            torn_reads += 1;
+                        }
+                    }
+                }
+                torn_reads
+            })
+        };
+
+        // when
+        let writers = (0..4)
+            .map(|writer| {
+                let settings_path = settings_path.clone();
+                let padding = padding.clone();
+                std::thread::spawn(move || {
+                    (0..25)
+                        .map(|round| {
+                            update_settings_json(&settings_path, |root| {
+                                root.insert("padding".to_string(), Value::from(padding.as_str()));
+                                ensure_object(root, "enabledPlugins").insert(
+                                    format!("writer-{writer}@external"),
+                                    Value::Bool(round % 2 == 0),
+                                );
+                            })
+                            .map_err(|error| error.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = writers
+            .into_iter()
+            .flat_map(|writer| writer.join().expect("writer thread"))
+            .collect::<Vec<_>>();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let torn_reads = reader.join().expect("reader thread");
+
+        // then
+        assert!(
+            results.iter().all(Result::is_ok),
+            "concurrent writers must not clobber each other's temp file: {:?}",
+            results.iter().find(|result| result.is_err())
+        );
+        assert_eq!(torn_reads, 0, "readers must never observe a partial file");
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).expect("settings"))
+                .expect("settings json");
+        assert_eq!(settings["model"], "opus");
+        assert_eq!(settings["custom"]["keep"], true);
+        let leftovers = fs::read_dir(&root)
+            .expect("settings dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != SETTINGS_FILE_NAME)
+            .collect::<Vec<_>>();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_updates_write_through_symlinks_and_keep_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // given
+        let root = temp_dir("settings-symlink");
+        let dotfiles = root.join("dotfiles");
+        let real_settings = dotfiles.join("claw-settings.json");
+        write_file(&real_settings, r#"{"model":"opus"}"#);
+        fs::set_permissions(&real_settings, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let config_home = root.join("config");
+        fs::create_dir_all(&config_home).expect("config home");
+        let settings_path = config_home.join(SETTINGS_FILE_NAME);
+        std::os::unix::fs::symlink(&real_settings, &settings_path).expect("symlink");
+
+        // when
+        update_settings_json(&settings_path, |root| {
+            ensure_object(root, "enabledPlugins")
+                .insert("demo@external".to_string(), Value::Bool(true));
+        })
+        .expect("update through symlink");
+
+        // then
+        assert!(fs::symlink_metadata(&settings_path)
+            .expect("settings metadata")
+            .file_type()
+            .is_symlink());
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(&real_settings).expect("settings"))
+                .expect("settings json");
+        assert_eq!(settings["model"], "opus");
+        assert_eq!(settings["enabledPlugins"]["demo@external"], true);
+        assert_eq!(
+            fs::metadata(&real_settings)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
