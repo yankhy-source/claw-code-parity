@@ -1904,15 +1904,7 @@ fn run_remote_trigger(input: RemoteTriggerInput) -> Result<String, String> {
         Ok(response) => {
             let status = response.status().as_u16();
             let body = response.text().unwrap_or_default();
-            let truncated_body = if body.len() > 8192 {
-                format!(
-                    "{}\n\n[response truncated — {} bytes total]",
-                    &body[..8192],
-                    body.len()
-                )
-            } else {
-                body
-            };
+            let truncated_body = truncate_remote_trigger_body(body);
             to_pretty_json(json!({
                 "url": input.url,
                 "method": method,
@@ -1928,6 +1920,22 @@ fn run_remote_trigger(input: RemoteTriggerInput) -> Result<String, String> {
             "success": false
         })),
     }
+}
+
+const REMOTE_TRIGGER_MAX_BODY_BYTES: usize = 8192;
+
+/// Keep at most `REMOTE_TRIGGER_MAX_BODY_BYTES` of a response body, cut at a
+/// character boundary so multibyte text cannot split (and panic).
+fn truncate_remote_trigger_body(body: String) -> String {
+    if body.len() <= REMOTE_TRIGGER_MAX_BODY_BYTES {
+        return body;
+    }
+    let cut = body.floor_char_boundary(REMOTE_TRIGGER_MAX_BODY_BYTES);
+    format!(
+        "{}\n\n[response truncated — {} bytes total]",
+        &body[..cut],
+        body.len()
+    )
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -2816,10 +2824,12 @@ fn summarize_web_fetch(
 
 fn extract_title(content: &str, raw_body: &str, content_type: &str) -> Option<String> {
     if content_type.contains("html") {
-        let lowered = raw_body.to_lowercase();
-        if let Some(start) = lowered.find("<title>") {
+        // Search the original text ASCII-case-insensitively: Unicode
+        // lowercasing can change byte lengths, so offsets found in a
+        // lowercased copy do not line up with `raw_body`.
+        if let Some(start) = find_ascii_case_insensitive(raw_body, "<title>") {
             let after = start + "<title>".len();
-            if let Some(end_rel) = lowered[after..].find("</title>") {
+            if let Some(end_rel) = find_ascii_case_insensitive(&raw_body[after..], "</title>") {
                 let title =
                     collapse_whitespace(&decode_html_entities(&raw_body[after..after + end_rel]));
                 if !title.is_empty() {
@@ -2836,6 +2846,27 @@ fn extract_title(content: &str, raw_body: &str, content_type: &str) -> Option<St
         }
     }
     None
+}
+
+/// Byte offset of the first ASCII-case-insensitive match of an ASCII
+/// `needle`. Matches start on an ASCII byte, so the offset is always a char
+/// boundary of `haystack`.
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// `text` without its first character (empty stays empty).
+fn skip_first_char(text: &str) -> &str {
+    text.chars()
+        .next()
+        .map_or(text, |first| &text[first.len_utf8()..])
 }
 
 fn html_to_text(html: &str) -> String {
@@ -2911,7 +2942,7 @@ fn extract_search_hits(html: &str) -> Vec<SearchHit> {
         };
         let after_tag = &rest[close_tag_idx + 1..];
         let Some(end_anchor_idx) = after_tag.find("</a>") else {
-            remaining = &after_tag[1..];
+            remaining = skip_first_char(after_tag);
             continue;
         };
         let title = html_to_text(&after_tag[..end_anchor_idx]);
@@ -5746,6 +5777,78 @@ mod tests {
         let titled_output: serde_json::Value = serde_json::from_str(&titled).expect("valid json");
         let titled_summary = titled_output["result"].as_str().expect("result string");
         assert!(titled_summary.contains("Title: Ignored"));
+    }
+
+    #[test]
+    fn web_fetch_title_survives_unicode_case_folding() {
+        // 'İ' lowercases to a longer byte sequence, which used to shift the
+        // title offsets into the middle of a multibyte character.
+        let page = "<html><head><meta name=\"x\" content=\"İİİ\"><TITLE>Größe – Ü</TITLE></head><body>Inhalt</body></html>";
+        assert_eq!(
+            super::extract_title("Inhalt", page, "text/html"),
+            Some("Größe – Ü".to_string())
+        );
+
+        let server = TestServer::spawn(Arc::new(move |request_line: &str| {
+            assert!(request_line.starts_with("GET /unicode "));
+            HttpResponse::html(200, "OK", page)
+        }));
+        let titled = execute_tool(
+            "WebFetch",
+            &json!({
+                "url": format!("http://{}/unicode", server.addr()),
+                "prompt": "What is the title?"
+            }),
+        )
+        .expect("WebFetch title query should succeed");
+        let output: serde_json::Value = serde_json::from_str(&titled).expect("valid json");
+        assert!(output["result"]
+            .as_str()
+            .expect("result")
+            .contains("Title: Größe – Ü"));
+    }
+
+    #[test]
+    fn web_search_skips_unterminated_anchor_with_multibyte_text() {
+        let html = r#"<a class="result__a" href="https://a.test/">é never closed"#;
+        assert!(super::extract_search_hits(html).is_empty());
+
+        let html = r#"<a class="result__a" href="https://a.test/">"#;
+        assert!(super::extract_search_hits(html).is_empty());
+    }
+
+    #[test]
+    fn remote_trigger_truncates_multibyte_body_at_a_char_boundary() {
+        // 8191 ASCII bytes, then two-byte characters straddling byte 8192.
+        let body = format!("{}{}", "a".repeat(8191), "é".repeat(10));
+        let response_body = body.clone();
+        let server = TestServer::spawn(Arc::new(move |request_line: &str| {
+            assert!(request_line.starts_with("GET /hook "));
+            HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "text/plain; charset=utf-8",
+                body: response_body.clone(),
+            }
+        }));
+
+        let result = execute_tool(
+            "RemoteTrigger",
+            &json!({ "url": format!("http://{}/hook", server.addr()) }),
+        )
+        .expect("RemoteTrigger should succeed");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
+        assert_eq!(output["status_code"], 200);
+        let truncated = output["body"].as_str().expect("body");
+        assert!(truncated.starts_with(&"a".repeat(8191)));
+        assert!(!truncated.contains('é'));
+        assert!(truncated.ends_with(&format!(
+            "[response truncated — {} bytes total]",
+            body.len()
+        )));
+
+        let short = super::truncate_remote_trigger_body("ünïcödé".to_string());
+        assert_eq!(short, "ünïcödé");
     }
 
     #[test]
