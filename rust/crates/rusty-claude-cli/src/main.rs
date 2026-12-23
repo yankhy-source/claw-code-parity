@@ -4060,6 +4060,20 @@ fn build_plugin_manager(
     plugin_config.bundled_root = plugin_settings
         .bundled_root()
         .map(|path| resolve_plugin_path(cwd, loader.config_home(), path));
+    // Project and local settings are merged after the user settings file that
+    // enable/disable write to, so they can override it (see PluginManager::enable).
+    let scoped_entries = loader
+        .discover()
+        .into_iter()
+        .filter(|entry| matches!(entry.source, ConfigSource::Project | ConfigSource::Local))
+        .collect::<Vec<_>>();
+    plugin_config.local_settings_path = scoped_entries
+        .iter()
+        .rev()
+        .find(|entry| entry.source == ConfigSource::Local)
+        .map(|entry| entry.path.clone());
+    plugin_config.override_settings_paths =
+        scoped_entries.into_iter().map(|entry| entry.path).collect();
     PluginManager::new(plugin_config)
 }
 
@@ -7606,6 +7620,62 @@ UU conflicted.rs",
             hook_result.messages()
         );
         assert_eq!(hook_result.messages(), ["plugin pre hook".to_string()]);
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn plugin_toggles_take_effect_when_project_settings_pin_the_plugin() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
+        fs::create_dir_all(&source_root).expect("source root");
+        write_plugin_fixture(&source_root, "pinned-demo", false, false);
+        PluginManager::new(PluginManagerConfig::new(&config_home))
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        let project_settings = workspace.join(".claw").join("settings.json");
+        let project_contents = r#"{"enabledPlugins":{"pinned-demo@external":true}}"#;
+        fs::write(&project_settings, project_contents).expect("write project settings");
+        let effective_state = || {
+            ConfigLoader::new(&workspace, &config_home)
+                .load()
+                .expect("config should load")
+                .plugins()
+                .enabled_plugins()
+                .get("pinned-demo@external")
+                .copied()
+        };
+        let toggle = |action: &str| {
+            let loader = ConfigLoader::new(&workspace, &config_home);
+            let runtime_config = loader.load().expect("config should load");
+            let mut manager = super::build_plugin_manager(&workspace, &loader, &runtime_config);
+            super::handle_plugins_slash_command(Some(action), Some("pinned-demo"), &mut manager)
+                .expect("toggle should succeed")
+                .message
+        };
+
+        let disabled = toggle("disable");
+        assert_eq!(
+            effective_state(),
+            Some(false),
+            "disable must win over the project pin: {disabled}"
+        );
+        assert!(
+            disabled.contains("settings.local.json"),
+            "the report should name the file that was written: {disabled}"
+        );
+        let enabled = toggle("enable");
+        assert_eq!(effective_state(), Some(true), "{enabled}");
+        assert_eq!(
+            fs::read_to_string(&project_settings).expect("project settings"),
+            project_contents,
+            "the shared project settings file is left alone"
+        );
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);

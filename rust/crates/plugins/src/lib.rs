@@ -926,6 +926,13 @@ pub struct PluginManagerConfig {
     pub install_root: Option<PathBuf>,
     pub registry_path: Option<PathBuf>,
     pub bundled_root: Option<PathBuf>,
+    /// Settings files merged *after* the user settings file, lowest precedence first
+    /// (e.g. a project's `.claw.json`, `.claw/settings.json`, `.claw/settings.local.json`).
+    /// A plugin state they pin overrides what enable/disable write to user settings.
+    pub override_settings_paths: Vec<PathBuf>,
+    /// Machine-local settings file that wins over every other scope. When a higher
+    /// scope pins a different state, enable/disable write here so the change applies.
+    pub local_settings_path: Option<PathBuf>,
 }
 
 impl PluginManagerConfig {
@@ -938,8 +945,21 @@ impl PluginManagerConfig {
             install_root: None,
             registry_path: None,
             bundled_root: None,
+            override_settings_paths: Vec::new(),
+            local_settings_path: None,
         }
     }
+}
+
+/// Where an enable/disable was persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginStateChange {
+    /// Settings file the new state was written to.
+    pub settings_path: PathBuf,
+    /// A higher-precedence settings file that still pins a different state, so the
+    /// change does not take effect until that file is edited. Only set when no
+    /// [`PluginManagerConfig::local_settings_path`] is available to override it.
+    pub overridden_by: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1259,22 +1279,74 @@ impl PluginManager {
         })
     }
 
-    pub fn enable(&mut self, plugin_id: &str) -> Result<(), PluginError> {
-        self.ensure_known_plugin(plugin_id)?;
-        self.write_enabled_state(plugin_id, Some(true))?;
-        self.config
-            .enabled_plugins
-            .insert(plugin_id.to_string(), true);
-        Ok(())
+    pub fn enable(&mut self, plugin_id: &str) -> Result<PluginStateChange, PluginError> {
+        self.set_enabled(plugin_id, true)
     }
 
-    pub fn disable(&mut self, plugin_id: &str) -> Result<(), PluginError> {
+    pub fn disable(&mut self, plugin_id: &str) -> Result<PluginStateChange, PluginError> {
+        self.set_enabled(plugin_id, false)
+    }
+
+    /// Persists the plugin state in the scope that decides it: the user settings
+    /// file, unless a higher-precedence file pins a different state, in which case
+    /// the machine-local settings file (highest precedence) is written instead, or
+    /// the override is reported if no local file is configured.
+    fn set_enabled(
+        &mut self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<PluginStateChange, PluginError> {
         self.ensure_known_plugin(plugin_id)?;
-        self.write_enabled_state(plugin_id, Some(false))?;
+        let pinned_by = self
+            .config
+            .override_settings_paths
+            .iter()
+            .rev()
+            .find_map(|path| {
+                pinned_plugin_state(path, plugin_id).map(|state| (path.clone(), state))
+            })
+            .filter(|(_, state)| *state != enabled)
+            .map(|(path, _)| path);
+        let (settings_path, overridden_by) = match (pinned_by, &self.config.local_settings_path) {
+            (Some(_), Some(local)) => (local.clone(), None),
+            (pinned_by, _) => (self.settings_path(), pinned_by),
+        };
+        let key_path = self.enabled_state_key_path();
+        update_settings_json(&settings_path, |root| {
+            let states = match key_path {
+                EnabledStateKey::EnabledPlugins => ensure_object(root, "enabledPlugins"),
+                EnabledStateKey::PluginsEnabled => {
+                    ensure_object(ensure_object(root, "plugins"), "enabled")
+                }
+            };
+            states.insert(plugin_id.to_string(), Value::Bool(enabled));
+        })?;
         self.config
             .enabled_plugins
-            .insert(plugin_id.to_string(), false);
-        Ok(())
+            .insert(plugin_id.to_string(), enabled);
+        Ok(PluginStateChange {
+            settings_path,
+            overridden_by,
+        })
+    }
+
+    /// The merged config reads plugin states from `plugins.enabled` as soon as any
+    /// scope defines it (ignoring `enabledPlugins` entirely), else from `enabledPlugins`.
+    fn enabled_state_key_path(&self) -> EnabledStateKey {
+        let uses_plugins_enabled = std::iter::once(self.settings_path())
+            .chain(self.config.override_settings_paths.iter().cloned())
+            .any(|path| {
+                read_settings_object(&path).is_some_and(|root| {
+                    root.get("plugins")
+                        .and_then(|plugins| plugins.get("enabled"))
+                        .is_some_and(Value::is_object)
+                })
+            });
+        if uses_plugins_enabled {
+            EnabledStateKey::PluginsEnabled
+        } else {
+            EnabledStateKey::EnabledPlugins
+        }
     }
 
     pub fn uninstall(&mut self, plugin_id: &str) -> Result<(), PluginError> {
@@ -2440,6 +2512,36 @@ fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<(), PluginError
         let _ = fs::remove_file(&temp_path);
     }
     Ok(result?)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnabledStateKey {
+    EnabledPlugins,
+    PluginsEnabled,
+}
+
+fn read_settings_object(path: &Path) -> Option<Map<String, Value>> {
+    let contents = fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<Value>(&contents).ok()? {
+        Value::Object(root) => Some(root),
+        _ => None,
+    }
+}
+
+/// The state a settings file pins for `plugin_id`, via `enabledPlugins` or
+/// `plugins.enabled` (the latter wins when both are present, like the config loader).
+fn pinned_plugin_state(path: &Path, plugin_id: &str) -> Option<bool> {
+    let root = read_settings_object(path)?;
+    let from_plugins_enabled = root
+        .get("plugins")
+        .and_then(|plugins| plugins.get("enabled"))
+        .and_then(|enabled| enabled.get(plugin_id))
+        .and_then(Value::as_bool);
+    from_plugins_enabled.or_else(|| {
+        root.get("enabledPlugins")
+            .and_then(|enabled| enabled.get(plugin_id))
+            .and_then(Value::as_bool)
+    })
 }
 
 fn ensure_object<'a>(root: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
@@ -3743,6 +3845,110 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    fn scoped_manager(root: &Path, project_settings: &str, with_local: bool) -> PluginManager {
+        let bundled_root = root.join("bundled");
+        write_bundled_plugin(&bundled_root.join("starter"), "starter", "0.1.0", false);
+        write_file(
+            &root.join("project").join("settings.json"),
+            project_settings,
+        );
+        let mut config = PluginManagerConfig::new(root.join("home"));
+        config.bundled_root = Some(bundled_root);
+        config.override_settings_paths = vec![
+            root.join("project").join("settings.json"),
+            root.join("project").join("settings.local.json"),
+        ];
+        config.local_settings_path =
+            with_local.then(|| root.join("project").join("settings.local.json"));
+        PluginManager::new(config)
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).expect("settings file")).expect("json")
+    }
+
+    #[test]
+    fn plugin_toggles_write_the_local_scope_when_a_project_pin_would_win() {
+        // given
+        let root = temp_dir("scope-local");
+        let mut manager = scoped_manager(
+            &root,
+            r#"{"enabledPlugins":{"starter@bundled":true}}"#,
+            true,
+        );
+
+        // when
+        let disabled = manager.disable("starter@bundled").expect("disable");
+        let enabled = manager.enable("starter@bundled").expect("enable");
+
+        // then
+        let local = root.join("project").join("settings.local.json");
+        assert_eq!(disabled.settings_path, local);
+        assert_eq!(disabled.overridden_by, None);
+        assert_eq!(
+            enabled.settings_path, local,
+            "the local entry now pins the state, so it keeps being the one to update"
+        );
+        assert_eq!(read_json(&local)["enabledPlugins"]["starter@bundled"], true);
+        assert_eq!(
+            read_json(&root.join("project").join("settings.json"))["enabledPlugins"]
+                ["starter@bundled"],
+            true
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_toggles_report_an_override_when_no_local_scope_is_available() {
+        // given
+        let root = temp_dir("scope-report");
+        let mut manager = scoped_manager(
+            &root,
+            r#"{"enabledPlugins":{"starter@bundled":true}}"#,
+            false,
+        );
+
+        // when
+        let disabled = manager.disable("starter@bundled").expect("disable");
+        let enabled = manager.enable("starter@bundled").expect("enable");
+
+        // then
+        assert_eq!(disabled.settings_path, manager.settings_path());
+        assert_eq!(
+            disabled.overridden_by,
+            Some(root.join("project").join("settings.json"))
+        );
+        assert_eq!(
+            enabled.overridden_by, None,
+            "the project pin agrees with enable, so nothing overrides it"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_toggles_use_plugins_enabled_when_a_scope_defines_it() {
+        // given
+        let root = temp_dir("scope-plugins-enabled");
+        let mut manager = scoped_manager(
+            &root,
+            r#"{"plugins":{"enabled":{"other@external":true}}}"#,
+            true,
+        );
+
+        // when
+        let enabled = manager.enable("starter@bundled").expect("enable");
+
+        // then
+        assert_eq!(enabled.settings_path, manager.settings_path());
+        let user = read_json(&manager.settings_path());
+        assert_eq!(user["plugins"]["enabled"]["starter@bundled"], true);
+        assert!(user.get("enabledPlugins").is_none(), "{user}");
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

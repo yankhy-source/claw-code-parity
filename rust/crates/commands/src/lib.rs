@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use plugins::{
-    PluginError, PluginKind, PluginLoadFailure, PluginManager, PluginRegistryReport, PluginSummary,
+    PluginError, PluginKind, PluginLoadFailure, PluginManager, PluginRegistryReport,
+    PluginStateChange, PluginSummary,
 };
 use runtime::{
     compact_session, CompactionConfig, ConfigLoader, ConfigSource, McpOAuthConfig, McpServerConfig,
@@ -1592,12 +1593,9 @@ pub fn handle_plugins_slash_command(
                 });
             };
             let plugin = resolve_plugin_target(manager, target)?;
-            manager.enable(&plugin.metadata.id)?;
+            let change = manager.enable(&plugin.metadata.id)?;
             Ok(PluginsCommandResult {
-                message: format!(
-                    "Plugins\n  Result           enabled {}\n  Name             {}\n  Version          {}\n  Status           enabled",
-                    plugin.metadata.id, plugin.metadata.name, plugin.metadata.version
-                ),
+                message: render_plugin_toggle_report("enabled", &plugin, &change),
                 reload_runtime: true,
             })
         }
@@ -1609,12 +1607,9 @@ pub fn handle_plugins_slash_command(
                 });
             };
             let plugin = resolve_plugin_target(manager, target)?;
-            manager.disable(&plugin.metadata.id)?;
+            let change = manager.disable(&plugin.metadata.id)?;
             Ok(PluginsCommandResult {
-                message: format!(
-                    "Plugins\n  Result           disabled {}\n  Name             {}\n  Version          {}\n  Status           disabled",
-                    plugin.metadata.id, plugin.metadata.name, plugin.metadata.version
-                ),
+                message: render_plugin_toggle_report("disabled", &plugin, &change),
                 reload_runtime: true,
             })
         }
@@ -1803,6 +1798,27 @@ fn render_plugin_lines(
         ));
     }
     lines.join("\n")
+}
+
+fn render_plugin_toggle_report(
+    state: &str,
+    plugin: &PluginSummary,
+    change: &PluginStateChange,
+) -> String {
+    let status = match &change.overridden_by {
+        None => format!("  Status           {state}"),
+        Some(pinned_by) => format!(
+            "  Status           unchanged (overridden)\n  Overridden by    {} pins a different state for this plugin; edit it there to change the effective state",
+            pinned_by.display()
+        ),
+    };
+    format!(
+        "Plugins\n  Result           {state} {}\n  Name             {}\n  Version          {}\n{status}\n  Settings         {}",
+        plugin.metadata.id,
+        plugin.metadata.name,
+        plugin.metadata.version,
+        change.settings_path.display()
+    )
 }
 
 fn render_plugin_install_report(plugin_id: &str, plugin: Option<&PluginSummary>) -> String {
@@ -3971,6 +3987,51 @@ mod tests {
             .contains("enabled healthy@external"));
 
         let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn plugin_disable_reports_a_project_override_it_cannot_beat() {
+        // given
+        let config_home = temp_dir("override-home");
+        let project = temp_dir("override-project");
+        let source_root = temp_dir("override-source");
+        write_external_plugin(&source_root, "pinned", "1.0.0");
+        let project_settings = project.join(".claw").join("settings.json");
+        fs::create_dir_all(project_settings.parent().expect("parent")).expect("project dir");
+        fs::write(
+            &project_settings,
+            r#"{"enabledPlugins":{"pinned@external":true}}"#,
+        )
+        .expect("project settings");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.override_settings_paths = vec![project_settings.clone()];
+        let mut manager = PluginManager::new(config);
+        handle_plugins_slash_command(
+            Some("install"),
+            Some(source_root.to_str().expect("utf8 path")),
+            &mut manager,
+        )
+        .expect("install command should succeed");
+
+        // when
+        let disable = handle_plugins_slash_command(Some("disable"), Some("pinned"), &mut manager)
+            .expect("disable command should succeed");
+
+        // then
+        assert!(disable
+            .message
+            .contains("Status           unchanged (overridden)"));
+        assert!(disable
+            .message
+            .contains(&format!("Overridden by    {}", project_settings.display())));
+        assert!(disable.message.contains(&format!(
+            "Settings         {}",
+            manager.settings_path().display()
+        )));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(project);
         let _ = fs::remove_dir_all(source_root);
     }
 
