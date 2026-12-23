@@ -1793,6 +1793,9 @@ mod tests {
             .expect("create");
         let runs = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(4));
+        // One fixed time for every pass: with the wall clock, a pass that a loaded machine
+        // starts after the first one finished could land in the next minute's slot.
+        let now = ts("2026-05-04T08:30:00Z");
         let handles = (0..4)
             .map(|_| {
                 let store = CronStore::new(&root);
@@ -1805,7 +1808,9 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(300));
                         Ok(String::new())
                     };
-                    store.run_due(POLICY, &mut runner).expect("run due")
+                    store
+                        .run_due_with_clock(POLICY, &mut || now, &mut runner)
+                        .expect("run due")
                 })
             })
             .collect::<Vec<_>>();
