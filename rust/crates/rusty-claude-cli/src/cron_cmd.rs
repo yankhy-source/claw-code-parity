@@ -239,9 +239,7 @@ pub(crate) fn run_cron_command(
                 }
                 CliOutputFormat::Json => println!(
                     "{}",
-                    serde_json::to_string_pretty(&run_due_json(
-                        &store, now, dry_run, &reports, &summary
-                    ))?
+                    terminal_json(&run_due_json(&store, now, dry_run, &reports, &summary))?
                 ),
             }
             let failures = summary.failed + summary.invalid;
@@ -316,7 +314,7 @@ fn approve_entries(
                 lines.push(format!(
                     "  {}  approved: {}  runs as {}",
                     entry.job.cron_id,
-                    entry.job.schedule,
+                    single_line(&entry.job.schedule),
                     policy.effective_mode(entry.job.permission_mode).as_str()
                 ));
                 lines.push(format!(
@@ -325,7 +323,11 @@ fn approve_entries(
                 ));
             }
             for (id, error) in &errors {
-                lines.push(format!("  {id}  not approved: {error}"));
+                lines.push(format!(
+                    "  {}  not approved: {}",
+                    single_line(id),
+                    single_line(error)
+                ));
             }
             lines.push(format!(
                 "Approvals are kept in {}, for this checkout on this machine only.",
@@ -335,7 +337,7 @@ fn approve_entries(
         }
         CliOutputFormat::Json => println!(
             "{}",
-            serde_json::to_string_pretty(&json!({
+            terminal_json(&json!({
                 "kind": "cron_approve",
                 "store": store.path().display().to_string(),
                 "state": store.state_path().display().to_string(),
@@ -643,7 +645,7 @@ fn print_cron_list(
                 .collect::<Vec<_>>();
             println!(
                 "{}",
-                serde_json::to_string_pretty(&json!({
+                terminal_json(&json!({
                     "kind": "cron_list",
                     "project": store.project_root().display().to_string(),
                     "store": store.path().display().to_string(),
@@ -671,7 +673,7 @@ fn render_cron_list_text(store: &CronStore, entries: &[CronEntry], now: u64) -> 
         lines.push(format!(
             "  {}  {}  {}  mode {}",
             job.cron_id,
-            job.schedule,
+            single_line(&job.schedule),
             if job.enabled { "enabled" } else { "disabled" },
             permission_label(job)
         ));
@@ -736,7 +738,9 @@ fn render_run_due_text(
                     "not approved on this machine"
                 }
             ),
-            CronDueOutcome::InvalidSchedule(error) => format!("  {id}  invalid: {error}"),
+            CronDueOutcome::InvalidSchedule(error) => {
+                format!("  {id}  invalid: {}", single_line(error))
+            }
             CronDueOutcome::NotDue { next, clock_skew } => format!(
                 "  {id}  not due (next {}){}",
                 next.map_or_else(|| "never".to_string(), format_utc_timestamp),
@@ -782,7 +786,7 @@ fn render_run_due_text(
                 if let Some(message) = message.as_deref().filter(|text| !text.trim().is_empty()) {
                     for text in message.trim().lines() {
                         line.push_str("\n      ");
-                        line.push_str(text);
+                        line.push_str(&escape_controls(text));
                     }
                 }
                 line
@@ -895,8 +899,50 @@ fn run_due_json(
     })
 }
 
+/// Text from the cron files, which a repository can ship, on one line for the terminal: runs of
+/// whitespace become one space and every other control or bidirectional formatting character
+/// is escaped (see [`escape_controls`]).
 fn single_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    escape_controls(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// `text` with every control character but tab (ESC, BEL, DEL, C1 controls such as U+009B, ...)
+/// and every bidirectional formatting character shown as `\u{..}`, so that no text read from
+/// the cron files or a turn can move the cursor, erase or hide lines, reorder what is shown, or
+/// fake the output around it (such as an entry's permission mode).
+fn escape_controls(text: &str) -> String {
+    use std::fmt::Write as _;
+    text.chars()
+        .fold(String::with_capacity(text.len()), |mut out, ch| {
+            if (ch.is_control() && ch != '\t') || is_bidi_control(ch) {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(ch));
+            } else {
+                out.push(ch);
+            }
+            out
+        })
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Pretty JSON for the terminal: `serde_json` escapes the C0 controls in strings but writes DEL,
+/// the C1 controls and the bidirectional formatting characters as they are, so those are
+/// escaped too. They can only occur inside strings, where `\uXXXX` is valid JSON.
+fn terminal_json(value: &Value) -> Result<String, serde_json::Error> {
+    use std::fmt::Write as _;
+    let rendered = serde_json::to_string_pretty(value)?;
+    Ok(rendered
+        .chars()
+        .fold(String::with_capacity(rendered.len()), |mut out, ch| {
+            if (ch.is_control() && ch != '\n') || is_bidi_control(ch) {
+                let _ = write!(out, "\\u{:04x}", u32::from(ch));
+            } else {
+                out.push(ch);
+            }
+            out
+        }))
 }
 
 #[cfg(test)]
