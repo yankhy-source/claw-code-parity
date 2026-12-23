@@ -4,6 +4,7 @@ mod bootstrap;
 mod compact;
 mod config;
 mod conversation;
+pub mod cron;
 mod file_ops;
 pub mod green_contract;
 mod hooks;
@@ -49,7 +50,7 @@ pub use config::{
     McpServerConfig, McpStdioServerConfig, McpTransport, McpWebSocketServerConfig, OAuthConfig,
     ResolvedPermissionMode, RuntimeConfig, RuntimeFeatureConfig, RuntimeHookConfig,
     RuntimePermissionRuleConfig, RuntimePluginConfig, ScopedMcpServerConfig,
-    CLAW_SETTINGS_SCHEMA_NAME,
+    CLAW_SETTINGS_SCHEMA_NAME, UNATTENDED_ENV,
 };
 pub use conversation::{
     auto_compaction_threshold_from_env, ApiClient, ApiRequest, AssistantEvent, AutoCompactionEvent,

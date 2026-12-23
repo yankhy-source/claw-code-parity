@@ -114,6 +114,7 @@ Primary artifacts:
 | Notebook editing | ✅ |
 | CLAUDE.md / project memory | ✅ |
 | Durable cross-session memory (MemoryRecall / MemoryWrite, `/memory`) | ✅ |
+| Scheduled prompts (CronCreate / CronList / CronDelete, `claw cron run-due`) | ✅ (driven by system cron, launchd or systemd) |
 | Config file hierarchy (`.claw.json`, `.claw/settings.json`, `.claw/settings.local.json`) | ✅ |
 | Permission system | ✅ |
 | MCP server lifecycle | ✅ |
@@ -136,6 +137,91 @@ Claw keeps durable notes that survive sessions and are shared by every worker an
 - **User scope** — `$CLAW_CONFIG_HOME/memory/` (default `~/.claw/memory/`), personal notes that follow you across projects. Set `CLAW_MEMORY_DIR` (e.g. `~/Library/Mobile Documents/com~apple~CloudDocs/claw-memory` or a Dropbox/Syncthing folder) to share one personal memory across all your devices; because every note is its own file, syncing never produces merge conflicts.
 
 Each note is a small Markdown file with a `key: value` header (`id`, `kind`, `tags`, `pinned`, `created`), so you can read, edit, or delete notes by hand. Pinned notes and the newest notes are injected into the system prompt under `# Memory` (bounded to 6,000 characters; set `CLAW_DISABLE_MEMORY=1` to turn injection off). The model searches with `MemoryRecall` (read-only) and saves or deletes notes with `MemoryWrite` (workspace-write). Content that looks like a credential (API keys, private keys, `password: …`) is refused, and duplicate notes are collapsed.
+
+## Scheduled prompts (cron)
+
+The `CronCreate` tool saves a recurring prompt for the project; `CronList` and `CronDelete` show and remove entries. Two places hold them:
+
+- **Definitions** — what runs, when, and with which mode — are in `<repo>/.claw/crons.json` (git worktrees share their main checkout's file). The file is versioned (`"version": 1`), written atomically (temp file + rename) with mode `0600`, and can be edited by hand or shared through git; runs never rewrite it, and fields a newer claw added are kept. A file that does not parse is reported with its path and is never overwritten. Because its entries run unattended, writing it with the file tools needs the same approval as the settings files.
+- **This machine's state** — which entries you approved here, and each entry's `last_run`, `last_status` (`ok`, `error`, or `running`), `last_error`, duration and run count — is in `$CLAW_CONFIG_HOME/cron/<project>-<hash>/state.json` (default `~/.claw/cron/...`, directory `0700`, file `0600`), keyed by the checkout's canonical path. It is never inside the repository.
+
+**Entries run only once you approved them on this machine.** Creating an entry with `CronCreate` approves it. An entry that reaches `crons.json` any other way — a `git pull`, a merged pull request, a hand edit — is listed as `not approved` and skipped by `run-due` until you review it and run `claw cron approve <id>` (or `claw cron approve --all`). An approval covers the entry's id, schedule, prompt and permission mode: when any of them changes, the entry is skipped as `changed since it was approved` until you approve it again. A cloned or moved checkout starts with no approvals.
+
+**claw has no background daemon.** Due entries run only when `claw cron run-due` is invoked, so let the system scheduler call it every minute (or less often; nothing is lost):
+
+```bash
+claw cron list                               # entries, approval, last run/status, next run (UTC)
+claw cron approve cron_0a1b2c3d_4e5f6a7b      # approve an entry after reviewing it (or --all)
+claw cron run-due                            # run every due, approved entry once
+claw cron run-due --dry-run                  # show what would run; changes nothing
+claw cron run-due --dry-run --now 2026-03-30T09:00:00Z   # ... at another time
+claw cron run-due --timeout 10m              # stop a turn after 10 minutes (default 30m)
+claw --output-format json cron run-due       # machine-readable report
+```
+
+`cron` is a subcommand: `claw cron <words>` no longer sends `cron <words>` as a one-shot prompt (use `claw prompt "cron ..."` for that).
+
+- **Schedules** are five-field cron expressions (`minute hour day-of-month month day-of-week`; `*`, numbers, `a-b`, lists, `/step`, `N/step` meaning `N-max/step`, three-letter month and weekday names, `7` = Sunday) or `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight`, `@hourly`. They are evaluated in **UTC**, so daylight-saving changes never skip or repeat a run (`0 9 * * *` is 09:00 UTC). As in Vixie cron, when both day fields are restricted a day matches if either does (`0 6 1 * sun` = the 1st and every Sunday); when one of them starts with `*` both must match.
+- **When an entry is due:** it is enabled and approved, and its schedule fired after its last run and after its approval, and at or before now. Slots before the approval are not caught up. However many slots were missed (the machine was asleep, the scheduler was off), the entry runs **once** — never a burst of catch-up runs. A failed run counts as a run: the entry waits for its next slot. A `last_run` or approval time in the future (the clock went back) is treated as "just now": the entry resumes at its next slot from now.
+- **How it runs:** each due entry runs as one non-interactive turn, exactly like `claw --model MODEL --permission-mode MODE --output-format json -p PROMPT`, in the project root (its session is saved under `.claw/sessions/`). Stdin is closed, so any tool that would ask for approval is denied. `--model` and `--allowedTools` given to `claw cron run-due` are passed on. A turn that runs longer than `--timeout` (default 30 minutes) is stopped and recorded as an error starting with `timeout`. The report prints each answer; the exit status is non-zero when an entry failed or timed out (unapproved entries are reported, but are not failures).
+- **Permission mode:** at most the mode an interactive `claw` would start with in the project (`--permission-mode` given to `run-due`, `RUSTY_CLAUDE_PERMISSION_MODE`, `permissions.defaultMode` in the settings), and never `danger-full-access` unless the entry asks for `"permission_mode": "danger-full-access"`, **you approved it**, and your user settings (`~/.claw/settings.json`) contain `"cron": {"allowDangerFullAccess": true}`; workspace settings files cannot set that option. Without any configuration an entry runs as `workspace-write`.
+- **Workspace settings in cron runs:** the turns run with `CLAW_UNATTENDED=1`, and in an unattended run claw ignores what the workspace's own settings files (`.claw.json`, `.claw/settings.json`, `.claw/settings.local.json`) would add without anyone reviewing it — `permissions.allow` rules, `hooks`, and plugin settings (a workspace may still disable a plugin) — because a repository can ship those files, and change them with any pull. `deny` and `ask` rules, the default mode and everything in your user settings apply as usual, and workspace MCP servers still need your approval. If you do trust a workspace's settings, list it in `trustedRoots` in your user settings. You can set `CLAW_UNATTENDED=1` for other unattended `claw` scripts too.
+- **Concurrency:** next to the state file, `store.lock` serialises updates of `crons.json` and `state.json`, and `runs/<id>.lock` is held while an entry runs, so overlapping `run-due` invocations (a slow turn, two schedulers) never run the same entry **at the same time**; the second one reports it as skipped. A slot that passes while an entry runs makes it due again afterwards, as with any scheduler. The locks are OS file locks, released even if claw crashes; an entry left in `running` without a holder is listed as `interrupted`. The locks are per user: two users sharing one checkout each keep their own approvals and runs.
+
+The scheduler starts `claw` with a minimal environment: use absolute paths and give it the credentials it needs, either `HOME` (so that the OAuth login from `claw login` is found) or `ANTHROPIC_API_KEY` from a file only you can read (`chmod 600`) rather than in the scheduler's own config.
+
+**System cron** (`crontab -e`; `~/.config/claw/cron.env` holds `export ANTHROPIC_API_KEY=...`):
+
+```cron
+* * * * * cd /path/to/repo && . "$HOME/.config/claw/cron.env" && /usr/local/bin/claw cron run-due >> "$HOME/.claw/cron.log" 2>&1
+```
+
+**launchd** (macOS, `~/Library/LaunchAgents/dev.claw.cron.my-repo.plist`, then `launchctl load` it):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.claw.cron.my-repo</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/claw</string><string>cron</string><string>run-due</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/me/src/my-repo</string>
+  <key>EnvironmentVariables</key>
+  <dict><key>HOME</key><string>/Users/me</string></dict>
+  <key>StartInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>/Users/me/.claw/cron.log</string>
+  <key>StandardErrorPath</key><string>/Users/me/.claw/cron.log</string>
+</dict>
+</plist>
+```
+
+**systemd** (user units in `~/.config/systemd/user/`, then `systemctl --user enable --now claw-cron-my-repo.timer`; the `EnvironmentFile` holds `ANTHROPIC_API_KEY=...` without `export`):
+
+```ini
+# claw-cron-my-repo.service
+[Unit]
+Description=Run due claw cron entries for my-repo
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/src/my-repo
+EnvironmentFile=%h/.config/claw/cron.env
+ExecStart=%h/.local/bin/claw cron run-due
+
+# claw-cron-my-repo.timer
+[Unit]
+Description=Run due claw cron entries for my-repo every minute
+
+[Timer]
+OnCalendar=minutely
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
 
 ## Model Aliases
 
@@ -165,6 +251,9 @@ Commands:
   login              Authenticate via OAuth
   logout             Clear stored credentials
   init               Initialize project config
+  cron [list]        List this project's cron entries
+  cron approve       Approve cron entries to run on this machine (<id>... or --all)
+  cron run-due       Run due, approved cron entries once (--dry-run, --now TIME, --timeout)
   doctor             Check environment health
   self-update        Update to latest version
 ```

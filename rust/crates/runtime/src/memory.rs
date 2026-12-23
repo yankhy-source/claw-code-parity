@@ -645,7 +645,7 @@ fn user_memory_dir(config_home: &Path) -> PathBuf {
     }
 }
 
-fn project_root(cwd: &Path, config_home: &Path) -> PathBuf {
+pub(crate) fn project_root(cwd: &Path, config_home: &Path) -> PathBuf {
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
         let git = dir.join(".git");

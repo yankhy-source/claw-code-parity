@@ -108,7 +108,7 @@ Canonical scenario map: `rust/mock_parity_scenarios.json`
 - **Feature commit:** `c486ca6` — `feat(runtime+tools): TeamRegistry and CronRegistry — replace team/cron stubs`
 - **Merge commit:** `49653fe` — `Merge jobdori/team-cron-runtime: TeamRegistry + CronRegistry wired into tool dispatch`
 - **Evidence:** `rust/crates/runtime/src/team_cron_registry.rs` is **363 LOC** and adds thread-safe `TeamRegistry` and `CronRegistry`; `rust/crates/tools/src/lib.rs` wires `TeamCreate`, `TeamDelete`, `CronCreate`, `CronDelete`, and `CronList` into those registries.
-- **Current state:** team/cron tools now have in-memory lifecycle behavior on `main`; they still stop short of a real background scheduler or worker fleet.
+- **Current state:** team tools have in-memory lifecycle behavior on `main` and stop short of a worker fleet. Cron entries are defined per project in `.claw/crons.json` (`rust/crates/runtime/src/cron.rs`), approved per machine (approvals and run state live under the config home), and run by `claw cron run-due`, which an external scheduler (cron, launchd, systemd) invokes; claw itself runs no background daemon.
 
 ### Lane 7 — MCP lifecycle
 
