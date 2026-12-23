@@ -1,5 +1,7 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -421,10 +423,33 @@ fn ensure_cache_dirs(paths: &PromptCachePaths) -> std::io::Result<()> {
     fs::create_dir_all(&paths.completion_dir)
 }
 
+/// Replaces `path` atomically: the JSON goes to a uniquely named sibling first and is then
+/// renamed over the target, so a concurrent reader (another claw process on the same session,
+/// or this one after a crash) sees either the old or the new file, never a truncated one.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(value)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    fs::write(path, json)
+    let temp_path = temporary_path_for(path);
+    let result = fs::File::create(&temp_path)
+        .and_then(|mut file| file.write_all(&json))
+        .and_then(|()| fs::rename(&temp_path, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn temporary_path_for(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("prompt-cache");
+    path.with_file_name(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -464,19 +489,21 @@ fn hash_string(value: &str) -> u64 {
     stable_hash_bytes(value.as_bytes())
 }
 
+/// `<config home>/cache/prompt-cache`, where the config home is `$CLAW_CONFIG_HOME` or
+/// `~/.claw`, the same directory the rest of claw (settings, credentials, memory) uses.
 fn base_cache_root() -> PathBuf {
-    if let Some(config_home) = std::env::var_os("CLAUDE_CONFIG_HOME") {
+    if let Some(config_home) = std::env::var_os("CLAW_CONFIG_HOME") {
         return PathBuf::from(config_home)
             .join("cache")
             .join("prompt-cache");
     }
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home)
-            .join(".claude")
+            .join(".claw")
             .join("cache")
             .join("prompt-cache");
     }
-    std::env::temp_dir().join("claude-prompt-cache")
+    std::env::temp_dir().join("claw-prompt-cache")
 }
 
 fn now_unix_secs() -> u64 {
@@ -503,8 +530,9 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::{
-        detect_cache_break, read_json, request_hash_hex, sanitize_path_segment, PromptCache,
-        PromptCacheConfig, PromptCachePaths, TrackedPromptState, REQUEST_FINGERPRINT_PREFIX,
+        detect_cache_break, read_json, request_hash_hex, sanitize_path_segment, write_json,
+        PromptCache, PromptCacheConfig, PromptCachePaths, TrackedPromptState,
+        REQUEST_FINGERPRINT_PREFIX,
     };
     use crate::types::{InputMessage, MessageRequest, MessageResponse, OutputContentBlock, Usage};
 
@@ -592,7 +620,7 @@ mod tests {
                 .expect("time")
                 .as_nanos()
         ));
-        std::env::set_var("CLAUDE_CONFIG_HOME", &temp_root);
+        std::env::set_var("CLAW_CONFIG_HOME", &temp_root);
         let cache = PromptCache::new("unit-test-session");
         let request = sample_request("cache me");
         let response = sample_response(42, 12, "cached");
@@ -616,7 +644,7 @@ mod tests {
         assert_eq!(persisted.completion_cache_hits, 1);
 
         std::fs::remove_dir_all(temp_root).expect("cleanup temp root");
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
+        std::env::remove_var("CLAW_CONFIG_HOME");
     }
 
     #[test]
@@ -630,7 +658,7 @@ mod tests {
                 .expect("time")
                 .as_nanos()
         ));
-        std::env::set_var("CLAUDE_CONFIG_HOME", &temp_root);
+        std::env::set_var("CLAW_CONFIG_HOME", &temp_root);
         let cache = PromptCache::new("distinct-request-session");
         let first_request = sample_request("first");
         let second_request = sample_request("second");
@@ -641,7 +669,7 @@ mod tests {
         assert!(cache.lookup_completion(&second_request).is_none());
 
         std::fs::remove_dir_all(temp_root).expect("cleanup temp root");
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
+        std::env::remove_var("CLAW_CONFIG_HOME");
     }
 
     #[test]
@@ -655,7 +683,7 @@ mod tests {
                 .expect("time")
                 .as_nanos()
         ));
-        std::env::set_var("CLAUDE_CONFIG_HOME", &temp_root);
+        std::env::set_var("CLAW_CONFIG_HOME", &temp_root);
         let cache = PromptCache::with_config(PromptCacheConfig {
             session_id: "expired-session".to_string(),
             completion_ttl: Duration::ZERO,
@@ -672,7 +700,90 @@ mod tests {
         assert_eq!(stats.completion_cache_misses, 1);
 
         std::fs::remove_dir_all(temp_root).expect("cleanup temp root");
-        std::env::remove_var("CLAUDE_CONFIG_HOME");
+        std::env::remove_var("CLAW_CONFIG_HOME");
+    }
+
+    #[test]
+    fn cache_root_lives_in_the_claw_config_home() {
+        let _guard = test_env_lock();
+        let previous_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        let previous_home = std::env::var_os("HOME");
+        let config_home = std::env::temp_dir().join("prompt-cache-root-config-home");
+        let home = std::env::temp_dir().join("prompt-cache-root-home");
+
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_var("HOME", &home);
+        let with_config_home = PromptCachePaths::for_session("root-session");
+        std::env::remove_var("CLAW_CONFIG_HOME");
+        let with_home_only = PromptCachePaths::for_session("root-session");
+
+        match previous_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert_eq!(
+            with_config_home.root,
+            config_home.join("cache").join("prompt-cache")
+        );
+        assert_eq!(
+            with_home_only.root,
+            home.join(".claw").join("cache").join("prompt-cache")
+        );
+    }
+
+    #[test]
+    fn json_writes_replace_files_atomically() {
+        let dir = std::env::temp_dir().join(format!(
+            "prompt-cache-atomic-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("stats.json");
+        // Large enough that a non-atomic truncate-then-write is observable mid-way.
+        let small = vec![1_u64; 5_000];
+        let large = vec![u64::MAX; 60_000];
+        write_json(&path, &small).expect("initial write");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let path = path.clone();
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut torn_reads = 0_u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let bytes = std::fs::read(&path).expect("target file always exists");
+                    if serde_json::from_slice::<Vec<u64>>(&bytes).is_err() {
+                        torn_reads += 1;
+                    }
+                }
+                torn_reads
+            })
+        };
+        for round in 0..40 {
+            let value = if round % 2 == 0 { &large } else { &small };
+            write_json(&path, value).expect("write");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let torn_reads = reader.join().expect("reader thread");
+
+        let leftovers = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != "stats.json")
+            .count();
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        assert_eq!(torn_reads, 0, "reader observed partially written JSON");
+        assert_eq!(leftovers, 0, "temporary files were left behind");
     }
 
     #[test]
