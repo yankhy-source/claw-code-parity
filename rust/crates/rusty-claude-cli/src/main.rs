@@ -7456,6 +7456,68 @@ UU conflicted.rs",
     }
 
     #[test]
+    fn resume_latest_never_reopens_the_current_session_even_with_messages() {
+        let _guard = env_lock();
+        std::env::set_var(
+            "ANTHROPIC_API_KEY",
+            "test-dummy-key-for-resume-latest-active",
+        );
+        let root = temp_workspace("resume-latest-skips-active");
+        let workspace = root.join("project");
+        std::fs::create_dir_all(&workspace).expect("workspace should create");
+        let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+
+        let outcome = with_current_dir(&workspace, || {
+            let older = create_managed_session_handle("session-older").expect("handle");
+            let mut older_session = Session::new().with_persistence_path(older.path.clone());
+            older_session
+                .push_user_text("older work")
+                .expect("older session should save");
+            let older_id = older_session.session_id.clone();
+            std::thread::sleep(Duration::from_millis(20));
+
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let current_id = cli.session.id.clone();
+            // The current session has a prompt, so it is the newest session with messages.
+            cli.runtime
+                .session()
+                .clone()
+                .push_user_text("current work")
+                .expect("current session should save");
+            let newest = resolve_session_reference("latest").map(|handle| handle.id);
+            cli.handle_repl_command(SlashCommand::Resume {
+                session_path: Some("latest".to_string()),
+            })
+            .expect("/resume latest should succeed");
+            (older_id, current_id, newest, cli.session.id.clone())
+        });
+
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(root);
+        let (older_id, current_id, newest, resumed_id) = outcome;
+        assert_eq!(
+            newest.expect("latest should resolve"),
+            current_id,
+            "outside the REPL the current session is the latest one"
+        );
+        assert_eq!(
+            resumed_id, older_id,
+            "/resume latest reopened the current session"
+        );
+    }
+
+    #[test]
     fn live_system_prompt_and_system_prompt_command_use_todays_date() {
         let _guard = env_lock();
         let before = runtime::current_date();
