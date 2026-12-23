@@ -311,8 +311,14 @@ impl PluginTool {
             .stderr(Stdio::piped())
             .env("CLAWD_PLUGIN_ID", &self.plugin_id)
             .env("CLAWD_PLUGIN_NAME", &self.plugin_name)
-            .env("CLAWD_TOOL_NAME", &self.definition.name)
-            .env("CLAWD_TOOL_INPUT", &input_json);
+            .env("CLAWD_TOOL_NAME", &self.definition.name);
+        // Same contract as the hook runner: a single oversized environment entry makes
+        // spawn fail with E2BIG, so large inputs go to stdin only and are flagged.
+        if input_json.len() <= hooks::MAX_HOOK_ENV_PAYLOAD_BYTES {
+            process.env("CLAWD_TOOL_INPUT", &input_json);
+        } else {
+            process.env("CLAWD_TOOL_INPUT_OMITTED", "1");
+        }
         if let Some(root) = &self.root {
             process
                 .current_dir(root)
@@ -320,9 +326,15 @@ impl PluginTool {
         }
 
         let mut child = process.spawn()?;
-        if let Some(stdin) = child.stdin.as_mut() {
-            use std::io::Write as _;
-            stdin.write_all(input_json.as_bytes())?;
+        // Feed stdin on a helper thread while `wait_with_output` drains stdout/stderr:
+        // writing synchronously deadlocks once both pipes fill up, and a tool that exits
+        // without reading its input would turn the resulting broken pipe into a failure.
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = input_json.into_bytes();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = stdin.write_all(&payload);
+            });
         }
 
         let output = child.wait_with_output()?;
@@ -3295,6 +3307,91 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        write_file(path, contents);
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("chmod");
+    }
+
+    #[cfg(unix)]
+    fn script_tool(root: &Path, name: &str, script: &str) -> PluginTool {
+        let script_path = root.join("tools").join(format!("{name}.sh"));
+        write_executable(&script_path, script);
+        PluginTool::new(
+            "io-demo@external",
+            "io-demo",
+            PluginToolDefinition {
+                name: name.to_string(),
+                description: None,
+                input_schema: serde_json::json!({ "type": "object" }),
+            },
+            script_path.display().to_string(),
+            Vec::new(),
+            PluginToolPermission::WorkspaceWrite,
+            Some(root.to_path_buf()),
+        )
+    }
+
+    #[cfg(unix)]
+    fn execute_with_deadline(tool: &PluginTool, input: &Value) -> Result<String, String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let tool = tool.clone();
+        let input = input.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(tool.execute(&input).map_err(|error| error.to_string()));
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| Err("plugin tool did not finish (pipe deadlock)".to_string()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_tools_survive_large_inputs_and_tools_that_ignore_stdin() {
+        // given
+        let root = temp_dir("tool-io");
+        let reader = script_tool(
+            &root,
+            "reader",
+            "#!/bin/sh\nprintf '%s:%s' \"${CLAWD_TOOL_INPUT_OMITTED:-0}\" \"$(wc -c)\"\n",
+        );
+        let ignorer = script_tool(&root, "ignorer", "#!/bin/sh\nprintf 'ignored stdin'\n");
+        let chatty = script_tool(
+            &root,
+            "chatty",
+            "#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' 'y'\ncat >/dev/null\n",
+        );
+        let small = serde_json::json!({ "content": "hello" });
+        let medium = serde_json::json!({ "content": "m".repeat(100 * 1024) });
+        let huge = serde_json::json!({ "content": "x".repeat(512 * 1024) });
+
+        // when
+        let small_output = execute_with_deadline(&reader, &small);
+        let huge_output = execute_with_deadline(&reader, &huge);
+        let ignored_output = execute_with_deadline(&ignorer, &medium);
+        let chatty_output = execute_with_deadline(&chatty, &medium);
+
+        // then
+        assert_eq!(
+            small_output,
+            Ok(format!("0:{}", small.to_string().len())),
+            "small inputs keep CLAWD_TOOL_INPUT and still arrive on stdin"
+        );
+        assert_eq!(
+            huge_output,
+            Ok(format!("1:{}", huge.to_string().len())),
+            "inputs above the env cap are flagged and delivered on stdin only"
+        );
+        assert_eq!(ignored_output, Ok("ignored stdin".to_string()));
+        assert_eq!(chatty_output.map(|output| output.len()), Ok(262_144));
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

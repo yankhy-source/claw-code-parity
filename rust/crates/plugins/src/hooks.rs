@@ -304,7 +304,7 @@ fn shell_command(command: &str) -> CommandWithStdin {
 /// refuses to spawn a process whose single environment entry exceeds 128 KiB
 /// (`MAX_ARG_STRLEN`), so larger payloads are delivered on stdin only and the
 /// omission is flagged through `<NAME>_OMITTED=1`.
-const MAX_HOOK_ENV_PAYLOAD_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_HOOK_ENV_PAYLOAD_BYTES: usize = 32 * 1024;
 
 fn set_payload_env(child: &mut CommandWithStdin, key: &str, value: &str) {
     if value.len() <= MAX_HOOK_ENV_PAYLOAD_BYTES {
