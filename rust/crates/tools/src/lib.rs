@@ -977,7 +977,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamCreate",
-            description: "Record a team. Each entry's prompt and description become a recorded task assigned to the team; an entry may instead reference an existing task by task_id. Teams and their tasks are recorded, not executed. Use the Agent tool to run work in sub-agents.",
+            description: "Record a team. Each entry's prompt and description become a recorded task assigned to the team; an entry with a task_id references that existing task instead. Teams and their tasks are recorded, not executed. Use the Agent tool to run work in sub-agents.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1646,10 +1646,15 @@ fn parse_team_task_entry(index: usize, entry: &Value) -> Result<TeamTaskEntry, S
     if !entry.is_object() {
         return Err(format!("tasks[{index}] must be an object"));
     }
+    // A task_id always wins: entries that carry one reference that task, as
+    // TeamCreate always accepted; any prompt beside it is only type-checked.
     match (field("prompt")?, field("task_id")?) {
-        (Some(_), Some(_)) => Err(format!(
-            "tasks[{index}] has both prompt and task_id; pass a prompt for a new task or a task_id for an existing one"
-        )),
+        (_, Some(task_id)) => {
+            if global_task_registry().get(&task_id).is_none() {
+                return Err(format!("tasks[{index}] references unknown task: {task_id}"));
+            }
+            Ok(TeamTaskEntry::Existing(task_id))
+        }
         (Some(prompt), None) => {
             if prompt.trim().is_empty() {
                 return Err(format!("tasks[{index}].prompt must not be empty"));
@@ -1658,12 +1663,6 @@ fn parse_team_task_entry(index: usize, entry: &Value) -> Result<TeamTaskEntry, S
                 prompt,
                 description: field("description")?,
             })
-        }
-        (None, Some(task_id)) => {
-            if global_task_registry().get(&task_id).is_none() {
-                return Err(format!("tasks[{index}] references unknown task: {task_id}"));
-            }
-            Ok(TeamTaskEntry::Existing(task_id))
         }
         (None, None) => Err(format!("tasks[{index}] needs a prompt (or a task_id)")),
     }
@@ -8160,14 +8159,50 @@ printf 'pwsh:%s' "$1"
             (json!([{ "task_id": "task_missing" }]), "unknown task"),
             (json!([{ "prompt": 7 }]), "must be a string"),
             (
-                json!([{ "prompt": "a", "task_id": existing_id }]),
-                "both prompt and task_id",
+                json!([{ "prompt": "a", "task_id": "task_missing" }]),
+                "unknown task",
+            ),
+            (
+                json!([{ "prompt": 7, "task_id": existing_id }]),
+                "must be a string",
             ),
         ] {
             let error = execute_tool("TeamCreate", &json!({ "name": "bad", "tasks": tasks }))
                 .expect_err("invalid team entry should fail");
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn team_create_uses_the_task_id_when_an_entry_also_has_a_prompt() {
+        let existing: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskCreate", &json!({ "prompt": "recorded earlier" }))
+                .expect("TaskCreate should succeed"),
+        )
+        .expect("json");
+        let existing_id = existing["task_id"].as_str().expect("task id").to_string();
+
+        let team: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "TeamCreate",
+                &json!({
+                    "name": "mixed",
+                    "tasks": [{ "prompt": "restated prompt", "task_id": existing_id }]
+                }),
+            )
+            .expect("an entry with a task_id and a prompt should be accepted"),
+        )
+        .expect("json");
+        assert_eq!(team["task_count"], 1);
+        assert_eq!(team["task_ids"][0], existing_id.as_str());
+
+        let referenced: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskGet", &json!({ "task_id": existing_id }))
+                .expect("TaskGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(referenced["prompt"], "recorded earlier");
+        assert_eq!(referenced["team_id"], team["team_id"]);
     }
 
     #[test]
