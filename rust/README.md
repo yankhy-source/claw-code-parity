@@ -191,23 +191,42 @@ Tab completion now expands not just slash command names, but also common workflo
 
 ## Cancelling a Turn (Ctrl-C)
 
-Ctrl-C while a turn runs cancels it; a second Ctrl-C quits (exit code 130). A running tool stops
-at once instead of at the next tool boundary:
+Ctrl-C while a turn runs cancels it; a second Ctrl-C quits (exit code 130). These tools stop at
+once instead of at the next tool boundary:
 
-- `bash`, `REPL` and `PowerShell` kill the command's whole process group, so background jobs it
-  started stop too.
-- `WebFetch` and `WebSearch` abort the HTTP request (the connection is closed).
-- MCP tool calls stop waiting for the server. Claw sends the server the MCP
-  `notifications/cancelled` notification with the request id, then a `ping`: a server that
-  answers within a second keeps running for the next call (an answer it still sends for the
-  cancelled call is ignored); a server that does not, for example because it is still busy with
-  the call, is restarted, together with every process it started. MCP servers run in their own
-  process group, so the terminal's Ctrl-C does not kill them.
+- `bash`, `REPL` and `PowerShell` kill the command's process group, so background jobs it started
+  stop too. A process that left the group (`setsid`, `setpgid`) is not reached.
+- `WebFetch` and `WebSearch` abort the HTTP request (the connection is closed), also while the
+  host name is still being looked up.
+- MCP tool calls stop waiting for the server, also while the server is still starting. Claw sends
+  the server the MCP `notifications/cancelled` notification with the request id, then a `ping`:
+  a server that answers within a second keeps running for the next call (an answer it still sends
+  for the cancelled call is ignored); a server that does not, for example because it is still
+  busy with the call, is restarted, and its process group is killed with it.
 
-The interrupted tool returns a `cancelled by user` result, tool calls of the turn that had not
+Every other tool runs to its end first, and the turn stops after it. Most are quick, but `Sleep`
+(up to 5 minutes), `RemoteTrigger` and the MCP resource tools (listing and reading resources) can
+take a while.
+
+The interrupted tool's result says so: `bash` and `PowerShell` report `Command interrupted: the
+turn was cancelled`, the other tools `… cancelled by user`. Tool calls of the turn that had not
 started are answered `tool call cancelled by user before it ran`, and nothing is started once the
-turn is cancelled. Every tool use in the saved session keeps its result, so the session can be
-resumed.
+turn is cancelled (a shell command that arrives just after the cancel reports `Command not run:
+the turn was cancelled`). Every tool use in the saved session keeps its result, so the session
+can be resumed.
+
+### MCP servers and the terminal
+
+MCP servers run in their own process group, so the terminal's Ctrl-C does not reach them. Claw
+kills a server's process group when it stops the server, and also when claw itself ends abruptly
+(the second Ctrl-C, a closed terminal, `kill`): a small `sh` watcher in each server's group does
+that. A process the server moved out of its group (`setsid`, `setpgid`) is not reached.
+
+Since the servers are not in the terminal's foreground process group, the system stops a server
+that reads from the terminal or changes its settings (SIGTTIN, SIGTTOU), and its start then times
+out. This affects, for example, an `ssh` command that asks for a passphrase or to confirm a host
+key, or `sudo` asking for a password. Set such servers up so that they need no terminal input: an
+SSH agent and a known host key, or `sudo -n` with a matching sudoers rule.
 
 ## Workspace Layout
 
