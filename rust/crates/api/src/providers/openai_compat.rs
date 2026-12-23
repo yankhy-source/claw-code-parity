@@ -921,8 +921,12 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     })
 }
 
+/// 529 is Anthropic's `overloaded_error`; like 429 and the 5xx gateway errors it is transient.
 const fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504)
+    matches!(
+        status.as_u16(),
+        408 | 409 | 429 | 500 | 502 | 503 | 504 | 529
+    )
 }
 
 fn normalize_finish_reason(value: &str) -> String {
@@ -1090,6 +1094,17 @@ mod tests {
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::test_env_lock()
+    }
+
+    #[test]
+    fn retryable_statuses_include_overloaded() {
+        assert!(super::is_retryable_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(super::is_retryable_status(
+            reqwest::StatusCode::from_u16(529).expect("529 is a valid status")
+        ));
+        assert!(!super::is_retryable_status(reqwest::StatusCode::BAD_REQUEST));
     }
 
     #[test]

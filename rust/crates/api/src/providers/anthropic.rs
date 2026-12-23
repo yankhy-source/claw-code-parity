@@ -822,8 +822,12 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
     })
 }
 
+/// 529 is Anthropic's `overloaded_error`; like 429 and the 5xx gateway errors it is transient.
 const fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504)
+    matches!(
+        status.as_u16(),
+        408 | 409 | 429 | 500 | 502 | 503 | 504 | 529
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1211,6 +1215,9 @@ mod tests {
         ));
         assert!(super::is_retryable_status(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(super::is_retryable_status(
+            reqwest::StatusCode::from_u16(529).expect("529 is a valid status")
         ));
         assert!(!super::is_retryable_status(
             reqwest::StatusCode::UNAUTHORIZED
