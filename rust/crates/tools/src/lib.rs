@@ -2674,25 +2674,16 @@ struct SearchHit {
 fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
     let started = Instant::now();
     let request_url = normalize_fetch_url(&input.url)?;
-    let (status, final_url, content_type, body) =
-        run_cancellable_http_request("WebFetch request", async {
-            let client = build_http_client()?;
-            let response = client
-                .get(request_url.clone())
-                .send()
-                .await
-                .map_err(|error| error.to_string())?;
-            let status = response.status();
-            let final_url = response.url().to_string();
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_string();
-            let body = response.text().await.map_err(|error| error.to_string())?;
-            Ok((status, final_url, content_type, body))
-        })?;
+    let FetchedPage {
+        status,
+        final_url,
+        content_type,
+        body,
+    } = run_cancellable_http_request(
+        "WebFetch request",
+        fetch_page(&request_url, HTTP_PHASE_TIMEOUT),
+    )?;
+    let final_url = final_url.to_string();
 
     let code = status.as_u16();
     let code_text = status.canonical_reason().unwrap_or("Unknown").to_string();
@@ -2713,17 +2704,14 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
 fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String> {
     let started = Instant::now();
     let search_url = build_search_url(&input.query)?;
-    let (final_url, html) = run_cancellable_http_request("WebSearch request", async {
-        let client = build_http_client()?;
-        let response = client
-            .get(search_url)
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        let final_url = response.url().clone();
-        let html = response.text().await.map_err(|error| error.to_string())?;
-        Ok((final_url, html))
-    })?;
+    let FetchedPage {
+        final_url,
+        body: html,
+        ..
+    } = run_cancellable_http_request(
+        "WebSearch request",
+        fetch_page(search_url.as_str(), HTTP_PHASE_TIMEOUT),
+    )?;
     let mut hits = extract_search_hits(&html);
 
     if hits.is_empty() && final_url.host_str().is_some() {
@@ -2767,9 +2755,55 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String>
     })
 }
 
+/// How long `WebFetch` and `WebSearch` wait for the response headers, and then again for the
+/// whole body. This is the budget of the blocking client the tools used before, whose timeout
+/// applied to sending the request and to reading the body separately.
+const HTTP_PHASE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What the web tools keep of an HTTP response.
+struct FetchedPage {
+    status: reqwest::StatusCode,
+    final_url: reqwest::Url,
+    content_type: String,
+    body: String,
+}
+
+/// GETs `url`, following redirects. Getting the response headers and then reading the body
+/// may each take up to `phase_timeout`. (A client-wide timeout would be one deadline for both.)
+async fn fetch_page(url: &str, phase_timeout: Duration) -> Result<FetchedPage, String> {
+    let client = build_http_client()?;
+    let timed_out = |phase: &str| {
+        format!(
+            "request to {url} timed out after {} ms {phase}",
+            phase_timeout.as_millis()
+        )
+    };
+    let response = tokio::time::timeout(phase_timeout, client.get(url).send())
+        .await
+        .map_err(|_| timed_out("waiting for the response"))?
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let final_url = response.url().clone();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = tokio::time::timeout(phase_timeout, response.text())
+        .await
+        .map_err(|_| timed_out("reading the response body"))?
+        .map_err(|error| error.to_string())?;
+    Ok(FetchedPage {
+        status,
+        final_url,
+        content_type,
+        body,
+    })
+}
+
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::limited(10))
         .user_agent("clawd-rust-tools/0.1")
         .build()
@@ -8523,6 +8557,74 @@ printf 'pwsh:%s' "$1"
                 .is_err(),
             "no connection may be opened for a cancelled turn"
         );
+    }
+
+    /// A local HTTP server for one request that answers slowly: the headers come `delay` after
+    /// the request, the body another `delay` later.
+    fn spawn_slow_http_server(delay: Duration, body: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow server");
+        let addr = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            thread::sleep(delay);
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.flush();
+            thread::sleep(delay);
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        });
+        addr
+    }
+
+    /// Headers and body each get the whole budget, as with the blocking client the web tools
+    /// used before: a page that needs most of it for each still loads.
+    #[test]
+    fn web_requests_get_the_timeout_for_the_headers_and_again_for_the_body() {
+        let addr = spawn_slow_http_server(Duration::from_millis(700), "slow but complete");
+
+        let page = super::run_cancellable_http_request(
+            "WebFetch request",
+            super::fetch_page(&format!("http://{addr}/slow"), Duration::from_secs(1)),
+        )
+        .expect("each phase fits the budget");
+
+        assert_eq!(page.status.as_u16(), 200);
+        assert_eq!(page.content_type, "text/plain");
+        assert_eq!(page.body, "slow but complete");
+    }
+
+    #[test]
+    fn a_web_request_whose_body_stalls_times_out() {
+        let server = StallingHttpServer::spawn();
+        let started = std::time::Instant::now();
+
+        let error = super::run_cancellable_http_request(
+            "WebFetch request",
+            super::fetch_page(
+                &format!("http://{}/stalls", server.addr),
+                Duration::from_millis(500),
+            ),
+        )
+        .err()
+        .expect("a stalled body must time out");
+
+        assert!(
+            error.ends_with("timed out after 500 ms reading the response body"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     /// reqwest resolves host names with getaddrinfo on tokio's blocking pool. A cancel during a
