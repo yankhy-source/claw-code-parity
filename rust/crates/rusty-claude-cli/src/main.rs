@@ -1672,18 +1672,12 @@ impl BuiltRuntime {
     }
 
     /// The plugin and MCP state for the next turn, reused from this runtime when the settings
-    /// that shaped it are unchanged and its MCP servers all came up. Everything else (hooks,
-    /// permission rules, sandbox, model settings, ...) is re-read from the settings files, so
-    /// edits still apply from the next turn on. Returns `None` when a full rebuild is needed.
+    /// that shaped it are unchanged. Everything else (hooks, permission rules, sandbox, model
+    /// settings, ...) is re-read from the settings files, so edits still apply from the next
+    /// turn on. MCP servers that failed to start are retried on their own (see
+    /// [`BuiltRuntime::retry_failed_mcp_servers`]). Returns `None` when a full rebuild is needed.
     fn reusable_state(&self) -> Result<Option<RuntimePluginState>, Box<dyn std::error::Error>> {
-        let mcp_healthy = self.mcp_state.as_ref().is_none_or(|state| {
-            !state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .has_failed_servers
-        });
-        // Servers that failed to start are retried by a rebuild, as before.
-        if !self.plugins_active || !self.mcp_active || !mcp_healthy {
+        if !self.plugins_active || !self.mcp_active {
             return Ok(None);
         }
         let cwd = env::current_dir()?;
@@ -1694,16 +1688,46 @@ impl BuiltRuntime {
         }
         let plugin_hook_config =
             runtime_hook_config_from_plugin_hooks(self.plugin_registry.aggregated_hooks()?);
+        let tool_registry = match self.retry_failed_mcp_servers()? {
+            Some(tool_registry) => tool_registry,
+            None => self.tool_registry.clone(),
+        };
         Ok(Some(RuntimePluginState {
             feature_config: runtime_config
                 .feature_config()
                 .clone()
                 .with_hooks(runtime_config.hooks().merged(&plugin_hook_config)),
-            tool_registry: self.tool_registry.clone(),
+            tool_registry,
             plugin_registry: self.plugin_registry.clone(),
             mcp_state: self.mcp_state.clone(),
             reuse_key: self.reuse_key.clone(),
         }))
+    }
+
+    /// Starts the MCP servers that failed to come up again, on the running manager: servers that
+    /// are up keep their process (they are only asked for their tool list again) and plugins are
+    /// not touched. Returns the tool registry with the rediscovered MCP tools, or `None` when no
+    /// server had failed.
+    fn retry_failed_mcp_servers(
+        &self,
+    ) -> Result<Option<GlobalToolRegistry>, Box<dyn std::error::Error>> {
+        let Some(mcp_state) = &self.mcp_state else {
+            return Ok(None);
+        };
+        let runtime_tools = {
+            let mut mcp_state = mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !mcp_state.has_failed_servers {
+                return Ok(None);
+            }
+            let discovery = mcp_state.rediscover();
+            mcp_runtime_tools(&discovery, &mcp_state)
+        };
+        let tool_registry =
+            GlobalToolRegistry::with_plugin_tools(self.plugin_registry.aggregated_tools()?)?;
+        let runtime_tools = without_shadowing_runtime_tools(&tool_registry, runtime_tools);
+        Ok(Some(tool_registry.with_runtime_tools(runtime_tools)?))
     }
 
     /// Makes `self` the runtime that replaces `previous`. A runtime built on `previous`'s
@@ -1839,19 +1863,7 @@ impl RuntimeMcpState {
         for collision in &discovery.name_collisions {
             warn_once(&collision.to_string());
         }
-        let pending_servers = discovery
-            .failed_servers
-            .iter()
-            .map(|failure| failure.server_name.clone())
-            .chain(
-                discovery
-                    .unsupported_servers
-                    .iter()
-                    .map(|server| server.server_name.clone()),
-            )
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+        let pending_servers = pending_mcp_server_names(&discovery);
         let skipped_servers = discovery
             .skipped_servers
             .iter()
@@ -1868,6 +1880,20 @@ impl RuntimeMcpState {
             },
             discovery,
         )))
+    }
+
+    /// Runs discovery again on the running manager. Servers that are up keep their process;
+    /// servers that failed (or whose process exited) are started anew.
+    fn rediscover(&mut self) -> runtime::McpToolDiscoveryReport {
+        let discovery = self
+            .runtime
+            .block_on(self.manager.discover_tools_best_effort());
+        for collision in &discovery.name_collisions {
+            warn_once(&collision.to_string());
+        }
+        self.pending_servers = pending_mcp_server_names(&discovery);
+        self.has_failed_servers = !discovery.failed_servers.is_empty();
+        discovery
     }
 
     fn shutdown(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -2049,7 +2075,33 @@ fn build_runtime_mcp_state(
     let Some((mcp_state, discovery)) = RuntimeMcpState::new(runtime_config)? else {
         return Ok((None, Vec::new()));
     };
+    let runtime_tools = mcp_runtime_tools(&discovery, &mcp_state);
+    Ok((Some(Arc::new(Mutex::new(mcp_state))), runtime_tools))
+}
 
+/// The servers to report as pending: those that failed to start or use an unsupported transport.
+fn pending_mcp_server_names(discovery: &runtime::McpToolDiscoveryReport) -> Vec<String> {
+    discovery
+        .failed_servers
+        .iter()
+        .map(|failure| failure.server_name.clone())
+        .chain(
+            discovery
+                .unsupported_servers
+                .iter()
+                .map(|server| server.server_name.clone()),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The runtime tool definitions for a discovery: one per discovered MCP tool, plus the MCP
+/// wrapper tools while any server is configured to run.
+fn mcp_runtime_tools(
+    discovery: &runtime::McpToolDiscoveryReport,
+    mcp_state: &RuntimeMcpState,
+) -> Vec<RuntimeToolDefinition> {
     let mut runtime_tools = discovery
         .tools
         .iter()
@@ -2058,8 +2110,7 @@ fn build_runtime_mcp_state(
     if !mcp_state.server_names().is_empty() {
         runtime_tools.extend(mcp_wrapper_tool_definitions());
     }
-
-    Ok((Some(Arc::new(Mutex::new(mcp_state))), runtime_tools))
+    runtime_tools
 }
 
 fn mcp_runtime_tool_definition(tool: &runtime::ManagedMcpTool) -> RuntimeToolDefinition {
@@ -8563,6 +8614,118 @@ UU conflicted.rs",
         drop(current);
         assert_eq!(read_log(&lifecycle_log), "init\nshutdown\n");
 
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn failed_mcp_servers_are_retried_alone_without_respawning_the_others_or_plugins() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        let _env = EnvRestore::set(&[
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-dummy-key-for-mcp-retry"),
+            ),
+        ]);
+        let (lifecycle_log, spawn_log, mut settings) =
+            write_lifecycle_plugin_and_logging_mcp_server(&config_home, &workspace, &source_root);
+        // `flaky` fails to start until `ready.marker` exists; each attempt is logged.
+        let script_path = workspace.join("fixture-mcp.py");
+        let ready = workspace.join("ready.marker");
+        let attempts_log = workspace.join("flaky-attempts.log");
+        settings["mcpServers"]["flaky"] = json!({
+            "command": "sh",
+            "args": ["-c", format!(
+                "echo attempt >> '{}'; [ -f '{}' ] || exit 1; exec python3 '{}'",
+                attempts_log.display(),
+                ready.display(),
+                script_path.display()
+            )]
+        });
+        fs::write(config_home.join("settings.json"), settings.to_string())
+            .expect("write mcp settings");
+        let read_log = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+        let attempts = || read_log(&attempts_log).lines().count();
+
+        let loader = ConfigLoader::default_for(&workspace);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("plugin state should load");
+        assert!(!state.tool_registry.has_runtime_tool("mcp__flaky__echo"));
+        let mut current = build_runtime_with_plugin_state(
+            Session::new(),
+            "mcp-retry",
+            DEFAULT_MODEL.to_string(),
+            vec!["test system prompt".to_string()],
+            true,
+            false,
+            None,
+            PermissionMode::DangerFullAccess,
+            None,
+            state,
+        )
+        .expect("runtime should build");
+        let startup_attempts = attempts();
+        assert!(startup_attempts > 0);
+        let next_turn = |current: &mut super::BuiltRuntime| {
+            let shared = with_current_dir(&workspace, || current.reusable_state())
+                .expect("settings should load")
+                .expect("a failed server must not force a full rebuild");
+            let has_flaky = shared.tool_registry.has_runtime_tool("mcp__flaky__echo");
+            let mut next = super::build_runtime_with_shared_state(
+                Session::new(),
+                "mcp-retry",
+                DEFAULT_MODEL.to_string(),
+                vec!["test system prompt".to_string()],
+                false,
+                None,
+                PermissionMode::DangerFullAccess,
+                shared,
+            )
+            .expect("turn runtime should build");
+            next.take_over_from(current)
+                .expect("handover should succeed");
+            drop(std::mem::replace(current, next));
+            has_flaky
+        };
+
+        // Still failing: retried, and still missing.
+        assert!(!next_turn(&mut current));
+        assert!(
+            attempts() > startup_attempts,
+            "the failed server is retried"
+        );
+        // Now it can start: the next turn picks it up.
+        fs::write(&ready, "").expect("write ready marker");
+        assert!(next_turn(&mut current));
+        let retried_attempts = attempts();
+        // Once everything runs, nothing is retried any more.
+        assert!(next_turn(&mut current));
+        assert_eq!(attempts(), retried_attempts);
+
+        let output = current
+            .mcp_state
+            .as_ref()
+            .expect("mcp state")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .call_tool("mcp__flaky__echo", Some(json!({"text": "back"})))
+            .expect("the recovered server should be callable");
+        assert!(output.contains("back"));
+        // The healthy server and the plugins were never restarted along the way.
+        assert_eq!(read_log(&spawn_log), "spawn\n");
+        assert_eq!(read_log(&lifecycle_log), "init\n");
+
+        drop(current);
+        assert_eq!(read_log(&lifecycle_log), "init\nshutdown\n");
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(source_root);
