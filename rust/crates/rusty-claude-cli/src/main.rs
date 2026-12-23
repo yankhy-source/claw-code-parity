@@ -4001,7 +4001,10 @@ fn build_runtime_plugin_state_with_loader(
     runtime_config: &runtime::RuntimeConfig,
 ) -> Result<RuntimePluginState, Box<dyn std::error::Error>> {
     let plugin_manager = build_plugin_manager(cwd, loader, runtime_config);
-    let plugin_registry = plugin_manager.plugin_registry()?;
+    // One broken plugin (even a disabled one) must not keep the runtime from starting:
+    // run with the plugins that loaded and warn about the rest.
+    let (plugin_registry, plugin_failures) = plugin_manager.plugin_registry_report()?.into_parts();
+    warn_plugin_load_failures(&plugin_failures);
     let plugin_hook_config =
         runtime_hook_config_from_plugin_hooks(plugin_registry.aggregated_hooks()?);
     let feature_config = runtime_config
@@ -4017,6 +4020,22 @@ fn build_runtime_plugin_state_with_loader(
         plugin_registry,
         mcp_state,
     })
+}
+
+/// Prints each plugin load failure once per process; the runtime is rebuilt on many
+/// REPL commands and should not repeat the same warning every time.
+fn warn_plugin_load_failures(failures: &[plugins::PluginLoadFailure]) {
+    static REPORTED: std::sync::OnceLock<Mutex<BTreeSet<String>>> = std::sync::OnceLock::new();
+    let mut reported = REPORTED
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for failure in failures {
+        let message = failure.to_string();
+        if reported.insert(message.clone()) {
+            eprintln!("warning: skipping plugin: {message}");
+        }
+    }
 }
 
 fn build_plugin_manager(
@@ -7587,6 +7606,47 @@ UU conflicted.rs",
             hook_result.messages()
         );
         assert_eq!(hook_result.messages(), ["plugin pre hook".to_string()]);
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn build_runtime_plugin_state_skips_broken_plugins_instead_of_failing() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        write_plugin_fixture(&source_root, "healthy-runtime-demo", true, false);
+
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        // A second, disabled plugin whose hook file has gone missing.
+        let broken_root = manager.install_root().join("broken-runtime-demo");
+        fs::create_dir_all(broken_root.join(".claude-plugin")).expect("broken manifest dir");
+        fs::write(
+            broken_root.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"broken-runtime-demo","version":"1.0.0","description":"broken","hooks":{"PreToolUse":["./hooks/missing.sh"]}}"#,
+        )
+        .expect("write broken manifest");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("a broken plugin must not prevent the runtime from starting");
+
+        assert!(state
+            .plugin_registry
+            .contains("healthy-runtime-demo@external"));
+        assert!(!state
+            .plugin_registry
+            .contains("broken-runtime-demo@external"));
+        assert_eq!(state.feature_config.hooks().pre_tool_use().len(), 1);
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);

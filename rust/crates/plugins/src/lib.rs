@@ -723,12 +723,25 @@ impl Display for PluginLoadFailure {
 pub struct PluginRegistryReport {
     registry: PluginRegistry,
     failures: Vec<PluginLoadFailure>,
+    external_directory_ids: BTreeSet<String>,
 }
 
 impl PluginRegistryReport {
     #[must_use]
     pub fn new(registry: PluginRegistry, failures: Vec<PluginLoadFailure>) -> Self {
-        Self { registry, failures }
+        Self {
+            registry,
+            failures,
+            external_directory_ids: BTreeSet::new(),
+        }
+    }
+
+    /// Whether the plugin was loaded in place from one of the configured
+    /// `external_dirs`. Such plugins can be enabled or disabled, but the manager does
+    /// not own their files, so they cannot be updated or uninstalled through it.
+    #[must_use]
+    pub fn is_external_directory_plugin(&self, plugin_id: &str) -> bool {
+        self.external_directory_ids.contains(plugin_id)
     }
 
     #[must_use]
@@ -757,6 +770,13 @@ impl PluginRegistryReport {
         } else {
             Err(PluginError::LoadFailures(self.failures))
         }
+    }
+
+    /// Splits the report into the registry of plugins that loaded and the failures,
+    /// for callers that keep working with the healthy plugins and report the rest.
+    #[must_use]
+    pub fn into_parts(self) -> (PluginRegistry, Vec<PluginLoadFailure>) {
+        (self.registry, self.failures)
     }
 }
 
@@ -1140,10 +1160,12 @@ impl PluginManager {
         self.plugin_registry_report()?.into_registry()
     }
 
+    /// Discovers every plugin, collecting per-plugin load failures in the report
+    /// instead of failing as a whole. Use [`PluginRegistryReport::into_registry`] for
+    /// the strict behaviour or [`PluginRegistryReport::into_parts`] to degrade.
     pub fn plugin_registry_report(&self) -> Result<PluginRegistryReport, PluginError> {
-        self.sync_bundled_plugins()?;
-
         let mut discovery = PluginDiscovery::default();
+        discovery.failures.extend(self.sync_bundled_plugins()?);
         discovery.plugins.extend(builtin_plugins());
 
         let installed = self.discover_installed_plugins_with_failures()?;
@@ -1151,9 +1173,16 @@ impl PluginManager {
 
         let external =
             self.discover_external_directory_plugins_with_failures(&discovery.plugins)?;
+        let external_directory_ids = external
+            .plugins
+            .iter()
+            .map(|plugin| plugin.metadata().id.clone())
+            .collect();
         discovery.extend(external);
 
-        Ok(self.build_registry_report(discovery))
+        let mut report = self.build_registry_report(discovery);
+        report.external_directory_ids = external_directory_ids;
+        Ok(report)
     }
 
     pub fn list_plugins(&self) -> Result<Vec<PluginSummary>, PluginError> {
@@ -1424,11 +1453,16 @@ impl PluginManager {
     }
 
     pub fn installed_plugin_registry_report(&self) -> Result<PluginRegistryReport, PluginError> {
-        self.sync_bundled_plugins()?;
-        Ok(self.build_registry_report(self.discover_installed_plugins_with_failures()?))
+        let mut discovery = PluginDiscovery::default();
+        discovery.failures.extend(self.sync_bundled_plugins()?);
+        discovery.extend(self.discover_installed_plugins_with_failures()?);
+        Ok(self.build_registry_report(discovery))
     }
 
-    fn sync_bundled_plugins(&self) -> Result<(), PluginError> {
+    /// Copies bundled plugins into the install root. A bundled source that fails to
+    /// load is reported as a failure instead of aborting the sync; its previously
+    /// synced copy (if any) is kept rather than pruned.
+    fn sync_bundled_plugins(&self) -> Result<Vec<PluginLoadFailure>, PluginError> {
         let bundled_root = self
             .config
             .bundled_root
@@ -1439,9 +1473,34 @@ impl PluginManager {
         let mut changed = false;
         let install_root = self.install_root();
         let mut active_bundled_ids = BTreeSet::new();
+        let mut failures = Vec::new();
 
         for source_root in bundled_plugins {
-            let manifest = load_plugin_from_directory(&source_root)?;
+            let manifest = match load_plugin_from_directory(&source_root) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    // Keep (do not prune) the copy synced from this source earlier.
+                    let broken_source = PluginInstallSource::LocalPath {
+                        path: source_root.clone(),
+                    };
+                    active_bundled_ids.extend(
+                        registry
+                            .plugins
+                            .values()
+                            .filter(|record| {
+                                record.kind == PluginKind::Bundled && record.source == broken_source
+                            })
+                            .map(|record| record.id.clone()),
+                    );
+                    failures.push(PluginLoadFailure::new(
+                        source_root.clone(),
+                        PluginKind::Bundled,
+                        source_root.display().to_string(),
+                        error,
+                    ));
+                    continue;
+                }
+            };
             let plugin_id = plugin_id(&manifest.name, BUNDLED_MARKETPLACE);
             active_bundled_ids.insert(plugin_id.clone());
             let install_path = install_root.join(sanitize_plugin_id(&plugin_id));
@@ -1512,7 +1571,7 @@ impl PluginManager {
             self.store_registry(&registry)?;
         }
 
-        Ok(())
+        Ok(failures)
     }
 
     fn is_enabled(&self, metadata: &PluginMetadata) -> bool {
@@ -1527,7 +1586,13 @@ impl PluginManager {
     }
 
     fn ensure_known_plugin(&self, plugin_id: &str) -> Result<(), PluginError> {
-        if self.plugin_registry()?.contains(plugin_id) {
+        // Use the degraded report: a broken plugin elsewhere must not block toggling
+        // a healthy one.
+        if self
+            .plugin_registry_report()?
+            .registry()
+            .contains(plugin_id)
+        {
             Ok(())
         } else {
             Err(PluginError::NotFound(format!(
@@ -3588,6 +3653,34 @@ mod tests {
     }
 
     #[test]
+    fn plugin_registry_report_marks_external_directory_plugins() {
+        // given
+        let config_home = temp_dir("external-marker-home");
+        let external_root = temp_dir("external-marker-dir");
+        let source_root = temp_dir("external-marker-source");
+        write_external_plugin(&external_root.join("in-place"), "in-place", "1.0.0");
+        write_external_plugin(&source_root, "installed", "1.0.0");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_root.clone()];
+        let mut manager = PluginManager::new(config);
+        manager
+            .install(source_root.to_str().expect("utf8 path"))
+            .expect("install should succeed");
+
+        // when
+        let report = manager.plugin_registry_report().expect("report");
+
+        // then
+        assert!(report.is_external_directory_plugin("in-place@external"));
+        assert!(!report.is_external_directory_plugin("installed@external"));
+        assert!(report.registry().contains("installed@external"));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(external_root);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
     fn installed_plugin_registry_report_collects_load_failures_from_install_root() {
         // given
         let config_home = temp_dir("installed-report-home");
@@ -3612,6 +3705,89 @@ mod tests {
         assert!(report.failures()[0]
             .plugin_root
             .ends_with(Path::new("broken")));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(bundled_root);
+    }
+
+    #[test]
+    fn enable_and_disable_ignore_unrelated_broken_plugins() {
+        // given
+        let config_home = temp_dir("toggle-broken-home");
+        let source_root = temp_dir("toggle-broken-source");
+        write_external_plugin(&source_root, "healthy", "1.0.0");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(source_root.to_str().expect("utf8 path"))
+            .expect("install should succeed");
+        write_broken_plugin(
+            &manager.install_root().join("broken-disabled"),
+            "broken-disabled",
+        );
+
+        // when
+        let disabled = manager.disable("healthy@external");
+        let enabled = manager.enable("healthy@external");
+        let report = manager
+            .plugin_registry_report()
+            .expect("report should build");
+
+        // then
+        assert!(disabled.is_ok(), "{disabled:?}");
+        assert!(enabled.is_ok(), "{enabled:?}");
+        assert!(report.registry().contains("healthy@external"));
+        assert_eq!(report.failures().len(), 1);
+        assert!(report.failures()[0]
+            .plugin_root
+            .ends_with(Path::new("broken-disabled")));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn broken_bundled_plugin_sources_are_reported_instead_of_aborting() {
+        // given
+        let config_home = temp_dir("bundled-broken-home");
+        let bundled_root = temp_dir("bundled-broken-root");
+        write_bundled_plugin(&bundled_root.join("starter"), "starter", "0.1.0", false);
+        write_bundled_plugin(&bundled_root.join("helper"), "helper", "0.1.0", false);
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.bundled_root = Some(bundled_root.clone());
+        let manager = PluginManager::new(config);
+        manager
+            .plugin_registry_report()
+            .expect("initial bundled sync should succeed");
+        // A later bundled release ships a broken copy of `helper`.
+        write_broken_plugin(&bundled_root.join("helper"), "helper");
+
+        // when
+        let report = manager
+            .plugin_registry_report()
+            .expect("a broken bundled source must not abort discovery");
+        let installed = manager
+            .installed_plugin_registry_report()
+            .expect("installed report should build");
+
+        // then
+        assert!(report.registry().contains("starter@bundled"));
+        assert!(
+            report.registry().contains("helper@bundled"),
+            "the previously synced copy of helper keeps working"
+        );
+        assert!(report
+            .failures()
+            .iter()
+            .any(|failure| failure.plugin_root == bundled_root.join("helper")));
+        assert!(installed
+            .failures()
+            .iter()
+            .any(|failure| failure.plugin_root == bundled_root.join("helper")));
+        assert!(manager
+            .load_registry()
+            .expect("registry")
+            .plugins
+            .contains_key("helper@bundled"));
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(bundled_root);

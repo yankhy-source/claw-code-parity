@@ -4,7 +4,9 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use plugins::{PluginError, PluginManager, PluginSummary};
+use plugins::{
+    PluginError, PluginKind, PluginLoadFailure, PluginManager, PluginRegistryReport, PluginSummary,
+};
 use runtime::{
     compact_session, CompactionConfig, ConfigLoader, ConfigSource, McpOAuthConfig, McpServerConfig,
     ScopedMcpServerConfig, Session,
@@ -1563,7 +1565,7 @@ pub fn handle_plugins_slash_command(
 ) -> Result<PluginsCommandResult, PluginError> {
     match action {
         None | Some("list") => Ok(PluginsCommandResult {
-            message: render_plugins_report(&manager.list_installed_plugins()?),
+            message: render_plugin_list_report(&manager.plugin_registry_report()?),
             reload_runtime: false,
         }),
         Some("install") => {
@@ -1574,8 +1576,7 @@ pub fn handle_plugins_slash_command(
                 });
             };
             let install = manager.install(target)?;
-            let plugin = manager
-                .list_installed_plugins()?
+            let plugin = listed_plugins(&manager.plugin_registry_report()?)
                 .into_iter()
                 .find(|plugin| plugin.metadata.id == install.plugin_id);
             Ok(PluginsCommandResult {
@@ -1638,8 +1639,7 @@ pub fn handle_plugins_slash_command(
                 });
             };
             let update = manager.update(target)?;
-            let plugin = manager
-                .list_installed_plugins()?
+            let plugin = listed_plugins(&manager.plugin_registry_report()?)
                 .into_iter()
                 .find(|plugin| plugin.metadata.id == update.plugin_id);
             Ok(PluginsCommandResult {
@@ -1745,10 +1745,37 @@ fn render_mcp_report_for(
 
 #[must_use]
 pub fn render_plugins_report(plugins: &[PluginSummary]) -> String {
+    render_plugin_lines(plugins, |_| false, &[])
+}
+
+/// Plugins managed through `/plugin`: installed and bundled plugins plus plugins
+/// loaded in place from configured external directories (builtins are internal).
+fn listed_plugins(report: &PluginRegistryReport) -> Vec<PluginSummary> {
+    report
+        .summaries()
+        .into_iter()
+        .filter(|plugin| plugin.metadata.kind != PluginKind::Builtin)
+        .collect()
+}
+
+/// `/plugin list`: healthy plugins (external-directory ones marked read-only) followed
+/// by the plugins that failed to load, so one broken plugin cannot hide the rest.
+fn render_plugin_list_report(report: &PluginRegistryReport) -> String {
+    render_plugin_lines(
+        &listed_plugins(report),
+        |plugin| report.is_external_directory_plugin(&plugin.metadata.id),
+        report.failures(),
+    )
+}
+
+fn render_plugin_lines(
+    plugins: &[PluginSummary],
+    is_read_only: impl Fn(&PluginSummary) -> bool,
+    failures: &[PluginLoadFailure],
+) -> String {
     let mut lines = vec!["Plugins".to_string()];
     if plugins.is_empty() {
         lines.push("  No plugins installed.".to_string());
-        return lines.join("\n");
     }
     for plugin in plugins {
         let enabled = if plugin.enabled {
@@ -1756,10 +1783,23 @@ pub fn render_plugins_report(plugins: &[PluginSummary]) -> String {
         } else {
             "disabled"
         };
-        lines.push(format!(
+        let line = format!(
             "  {name:<20} v{version:<10} {enabled}",
             name = plugin.metadata.name,
             version = plugin.metadata.version,
+        );
+        lines.push(if is_read_only(plugin) {
+            format!("{line:<44} external dir (read-only)")
+        } else {
+            line
+        });
+    }
+    for failure in failures {
+        lines.push(format!(
+            "  Failed to load   {} plugin at {}: {}",
+            failure.kind,
+            failure.plugin_root.display(),
+            failure.error()
         ));
     }
     lines.join("\n")
@@ -1779,8 +1819,7 @@ fn resolve_plugin_target(
     manager: &PluginManager,
     target: &str,
 ) -> Result<PluginSummary, PluginError> {
-    let mut matches = manager
-        .list_installed_plugins()?
+    let mut matches = listed_plugins(&manager.plugin_registry_report()?)
         .into_iter()
         .filter(|plugin| plugin.metadata.id == target || plugin.metadata.name == target)
         .collect::<Vec<_>>();
@@ -3878,5 +3917,90 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(bundled_root);
+    }
+
+    fn write_broken_plugin(root: &Path, name: &str) {
+        fs::create_dir_all(root.join(".claude-plugin")).expect("manifest dir");
+        fs::write(
+            root.join(".claude-plugin").join("plugin.json"),
+            format!(
+                "{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\",\n  \"description\": \"broken plugin\",\n  \"hooks\": {{\"PreToolUse\": [\"./hooks/missing.sh\"]}}\n}}"
+            ),
+        )
+        .expect("write broken manifest");
+    }
+
+    #[test]
+    fn plugin_commands_keep_working_next_to_a_broken_plugin() {
+        // given
+        let config_home = temp_dir("broken-neighbour-home");
+        let source_root = temp_dir("broken-neighbour-source");
+        write_external_plugin(&source_root, "healthy", "1.0.0");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        handle_plugins_slash_command(
+            Some("install"),
+            Some(source_root.to_str().expect("utf8 path")),
+            &mut manager,
+        )
+        .expect("install command should succeed");
+        let broken_root = manager.install_root().join("broken-plugin");
+        write_broken_plugin(&broken_root, "broken-plugin");
+
+        // when
+        let list = handle_plugins_slash_command(Some("list"), None, &mut manager);
+        let disable = handle_plugins_slash_command(Some("disable"), Some("healthy"), &mut manager);
+        let enable = handle_plugins_slash_command(Some("enable"), Some("healthy"), &mut manager);
+
+        // then
+        let list = list.expect("list should degrade instead of failing");
+        assert!(list.message.contains("healthy"), "{}", list.message);
+        assert!(list.message.contains("Failed to load"), "{}", list.message);
+        assert!(
+            list.message.contains(&broken_root.display().to_string()),
+            "{}",
+            list.message
+        );
+        assert!(list.message.contains("does not exist"), "{}", list.message);
+        assert!(disable
+            .expect("disable should ignore the broken neighbour")
+            .message
+            .contains("disabled healthy@external"));
+        assert!(enable
+            .expect("enable should ignore the broken neighbour")
+            .message
+            .contains("enabled healthy@external"));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn plugin_list_shows_external_directory_plugins_as_read_only() {
+        // given
+        let config_home = temp_dir("external-list-home");
+        let external_root = temp_dir("external-list-dir");
+        write_external_plugin(&external_root.join("in-place"), "in-place", "0.3.0");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_root.clone()];
+        let mut manager = PluginManager::new(config);
+
+        // when
+        let list = handle_plugins_slash_command(Some("list"), None, &mut manager)
+            .expect("list command should succeed");
+        let enable = handle_plugins_slash_command(Some("enable"), Some("in-place"), &mut manager)
+            .expect("external directory plugins can be enabled");
+
+        // then
+        let line = list
+            .message
+            .lines()
+            .find(|line| line.contains("in-place"))
+            .unwrap_or_else(|| panic!("external plugin missing from list:\n{}", list.message));
+        assert!(line.contains("v0.3.0"), "{line}");
+        assert!(line.contains("read-only"), "{line}");
+        assert!(enable.message.contains("enabled in-place@external"));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(external_root);
     }
 }
