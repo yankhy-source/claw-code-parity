@@ -959,6 +959,72 @@ fn turns_that_run_too_long_are_stopped_and_recorded_as_timeouts() {
         .starts_with("timeout"));
 }
 
+/// The turn is inside a `bash` call when the timeout fires. That command leads a process group
+/// of its own, so killing the child `claw` alone would leave it running, unsupervised, while the
+/// run lock is released for the next `run-due`. The turn must be cancelled the way Ctrl-C
+/// cancels it, which stops the command's process group.
+#[cfg(unix)]
+#[test]
+fn a_timeout_also_stops_the_tool_commands_of_the_turn() {
+    let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let server = runtime
+        .block_on(MockAnthropicService::spawn())
+        .expect("mock service");
+    let base_url = server.base_url();
+    let workspace = Workspace::new("timeout-tools");
+    let started_marker = workspace.project.join("tool-started");
+    let leaked_marker = workspace.project.join("tool-outlived-the-timeout");
+    // The user lets their own entries run bash, without the sandbox.
+    fs::write(
+        workspace.config_home.join("settings.json"),
+        r#"{"permissions": {"allow": ["bash"]}, "sandbox": {"enabled": false}}"#,
+    )
+    .expect("user settings");
+    let prompt = format!(
+        "{SCENARIO_PREFIX}bash_command_from_prompt\necho started > {}; sleep 5; echo leaked > {}",
+        started_marker.display(),
+        leaked_marker.display()
+    );
+    workspace.write_store(&[entry("slow-tool", "@yearly", &prompt, 0)]);
+    workspace.approve(&["slow-tool"]);
+    workspace.make_due("slow-tool");
+
+    let started = Instant::now();
+    let output = workspace.claw(
+        &workspace.project,
+        Some(&base_url),
+        &[
+            "--output-format",
+            "json",
+            "cron",
+            "run-due",
+            "--timeout",
+            "2",
+        ],
+    );
+    let returned_after = started.elapsed();
+    let report = stdout_json(&output);
+    let slow = report_entry(&report, "slow-tool");
+    assert!(
+        slow["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("timeout: the turn was stopped after 2s"),
+        "{report}"
+    );
+    assert!(started_marker.exists(), "the bash command ran: {report}");
+    assert!(
+        returned_after < Duration::from_secs(5),
+        "run-due returned after {returned_after:?}"
+    );
+    // Wait past the moment the command would have written its marker.
+    std::thread::sleep(Duration::from_secs(8).saturating_sub(started.elapsed()));
+    assert!(
+        !leaked_marker.exists(),
+        "the bash command of the timed-out turn kept running"
+    );
+}
+
 #[test]
 fn entries_locked_by_another_run_due_are_skipped() {
     let workspace = Workspace::new("locked");

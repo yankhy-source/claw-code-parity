@@ -7,7 +7,7 @@
 use std::env;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,11 +24,16 @@ use crate::{env_permission_mode, permission_mode_from_resolved, CliOutputFormat}
 
 /// How long one cron turn may run before it is stopped, unless `--timeout` says otherwise.
 pub(crate) const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_mins(30);
+/// The longest `--timeout` accepted.
+const MAX_TURN_TIMEOUT: Duration = Duration::from_hours(7 * 24);
 /// How often a running turn is checked for having finished or run out of time.
 const TURN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How long to keep reading a turn's output after it exited: a process it started in the
 /// background may hold the pipe open.
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+/// How long a turn that ran out of time gets to cancel itself (Ctrl-C) before it is killed.
+#[cfg_attr(not(unix), allow(dead_code))]
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 const CRON_USAGE: &str = "Usage:
   claw cron [list]
@@ -40,7 +45,8 @@ const CRON_USAGE: &str = "Usage:
       Run every due, approved entry once, as one non-interactive turn each.
       --dry-run           Show what would run without running or changing anything
       --now TIME          With --dry-run: evaluate at TIME (YYYY-MM-DDTHH:MM[:SS]Z or Unix seconds)
-      --timeout DURATION  Stop a turn that runs longer (seconds, or with s/m/h; default 30m)
+      --timeout DURATION  Stop a turn that runs longer (seconds, or with s/m/h; default 30m,
+                          at most 168h)
 
 Schedules are evaluated in UTC. Drive `claw cron run-due` from system cron, launchd or a
 systemd timer (see the README); claw has no background daemon.";
@@ -157,10 +163,11 @@ fn parse_run_due_args(args: &[String]) -> Result<CronCommand, String> {
     })
 }
 
-/// Seconds, or a number with an `s`, `m` or `h` suffix; must be positive.
+/// Seconds, or a number with an `s`, `m` or `h` suffix; must be positive and at most
+/// [`MAX_TURN_TIMEOUT`].
 fn parse_timeout(value: &str) -> Result<Duration, String> {
     let invalid = || {
-        format!("invalid --timeout {value:?}: expected a positive number of seconds, or e.g. 90s, 30m, 2h")
+        format!("invalid --timeout {value:?}: expected a positive number of seconds up to 7 days, or e.g. 90s, 30m, 2h")
     };
     let value = value.trim();
     let (digits, unit) = match value.char_indices().last() {
@@ -176,7 +183,7 @@ fn parse_timeout(value: &str) -> Result<Duration, String> {
         .parse::<u64>()
         .ok()
         .and_then(|number| number.checked_mul(unit))
-        .filter(|seconds| *seconds > 0)
+        .filter(|seconds| (1..=MAX_TURN_TIMEOUT.as_secs()).contains(seconds))
         .ok_or_else(invalid)?;
     Ok(Duration::from_secs(seconds))
 }
@@ -404,13 +411,14 @@ impl CronTurn {
             .map_err(|error| format!("could not start {}: {error}", self.exe.display()))?;
         let stdout = CapturedOutput::start(child.stdout.take());
         let stderr = CapturedOutput::start(child.stderr.take());
-        let deadline = Instant::now() + self.timeout;
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .unwrap_or_else(|| Instant::now() + MAX_TURN_TIMEOUT);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_turn(&mut child);
                     break None;
                 }
                 Ok(None) => thread::sleep(TURN_POLL_INTERVAL),
@@ -443,6 +451,33 @@ impl CronTurn {
             reason.to_string()
         })
     }
+}
+
+/// Stops a turn that ran out of time. Killing the child `claw` alone would leave the commands of
+/// its running tools behind: every `bash`, `REPL` and `PowerShell` command leads a process group
+/// of its own and would keep running, unsupervised. So on Unix the turn is first cancelled the
+/// way Ctrl-C cancels it (SIGINT), which kills those process groups, and only killed if it has
+/// not ended [`CANCEL_GRACE`] later.
+fn stop_turn(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        let interrupted = i32::try_from(child.id())
+            .is_ok_and(|pid| kill(Pid::from_raw(pid), Signal::SIGINT).is_ok());
+        if interrupted {
+            let deadline = Instant::now() + CANCEL_GRACE;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => thread::sleep(TURN_POLL_INTERVAL),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// The final assistant message from the output of `claw --output-format json -p`. A denied
@@ -906,7 +941,13 @@ mod tests {
             parse_cron_args(&args(&["run-due", "--now=86400", "--dry-run"])),
             Ok(run_due(true, Some(86_400), DEFAULT_TURN_TIMEOUT))
         );
-        for (value, seconds) in [("90", 90), ("90s", 90), ("30m", 1_800), ("2h", 7_200)] {
+        for (value, seconds) in [
+            ("90", 90),
+            ("90s", 90),
+            ("30m", 1_800),
+            ("2h", 7_200),
+            ("168h", 604_800),
+        ] {
             assert_eq!(
                 parse_cron_args(&args(&["run-due", "--timeout", value])),
                 Ok(run_due(false, None, Duration::from_secs(seconds))),
@@ -953,6 +994,12 @@ mod tests {
             (&["run-due", "--timeout", "-5"][..], "invalid --timeout"),
             (&["run-due", "--timeout", "1d"][..], "invalid --timeout"),
             (&["run-due", "--timeout", "m"][..], "invalid --timeout"),
+            (
+                &["run-due", "--timeout", "9223372036854775807"][..],
+                "invalid --timeout",
+            ),
+            (&["run-due", "--timeout", "169h"][..], "invalid --timeout"),
+            (&["run-due", "--timeout", "604801"][..], "invalid --timeout"),
             (&["approve"][..], "needs the ids"),
             (&["approve", "--all", "cron_a"][..], "takes no ids"),
             (&["approve", "--force"][..], "unknown option"),

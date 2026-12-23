@@ -95,6 +95,9 @@ enum Scenario {
     WriteFileDenied,
     MultiToolTurnRoundtrip,
     BashStdoutRoundtrip,
+    /// Runs the prompt's text after its first line as a bash command (for tests that need a
+    /// particular command, such as one that outlives a timeout).
+    BashCommandFromPrompt,
     BashPermissionPromptApproved,
     BashPermissionPromptDenied,
     PluginToolRoundtrip,
@@ -112,6 +115,7 @@ impl Scenario {
             "write_file_denied" => Some(Self::WriteFileDenied),
             "multi_tool_turn_roundtrip" => Some(Self::MultiToolTurnRoundtrip),
             "bash_stdout_roundtrip" => Some(Self::BashStdoutRoundtrip),
+            "bash_command_from_prompt" => Some(Self::BashCommandFromPrompt),
             "bash_permission_prompt_approved" => Some(Self::BashPermissionPromptApproved),
             "bash_permission_prompt_denied" => Some(Self::BashPermissionPromptDenied),
             "plugin_tool_roundtrip" => Some(Self::PluginToolRoundtrip),
@@ -130,6 +134,7 @@ impl Scenario {
             Self::WriteFileDenied => "write_file_denied",
             Self::MultiToolTurnRoundtrip => "multi_tool_turn_roundtrip",
             Self::BashStdoutRoundtrip => "bash_stdout_roundtrip",
+            Self::BashCommandFromPrompt => "bash_command_from_prompt",
             Self::BashPermissionPromptApproved => "bash_permission_prompt_approved",
             Self::BashPermissionPromptDenied => "bash_permission_prompt_denied",
             Self::PluginToolRoundtrip => "plugin_tool_roundtrip",
@@ -251,6 +256,24 @@ fn detect_scenario(request: &MessageRequest) -> Option<Scenario> {
             _ => None,
         })
     })
+}
+
+/// The `bash` input of [`Scenario::BashCommandFromPrompt`]: the text after the first line of the
+/// prompt that names the scenario, run without the sandbox and with a two-minute timeout.
+fn prompt_command_input(request: &MessageRequest) -> Value {
+    let command = request
+        .messages
+        .iter()
+        .find_map(|message| {
+            message.content.iter().find_map(|block| match block {
+                InputContentBlock::Text { text } if text.contains(SCENARIO_PREFIX) => text
+                    .split_once('\n')
+                    .map(|(_, rest)| rest.trim().to_string()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default();
+    json!({"command": command, "timeout": 120_000, "dangerouslyDisableSandbox": true})
 }
 
 fn latest_tool_result(request: &MessageRequest) -> Option<(String, bool)> {
@@ -420,6 +443,17 @@ fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
                 &[r#"{"command":"printf 'alpha from bash'","timeout":1000}"#],
             ),
         },
+        Scenario::BashCommandFromPrompt => match latest_tool_result(request) {
+            Some((tool_output, _)) => final_text_sse(&format!(
+                "bash completed: {}",
+                extract_bash_stdout(&tool_output)
+            )),
+            None => tool_use_sse(
+                "toolu_bash_from_prompt",
+                "bash",
+                &[prompt_command_input(request).to_string().as_str()],
+            ),
+        },
         Scenario::BashPermissionPromptApproved => match latest_tool_result(request) {
             Some((tool_output, is_error)) => {
                 if is_error {
@@ -571,6 +605,18 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
                 json!({"command": "printf 'alpha from bash'", "timeout": 1000}),
             ),
         },
+        Scenario::BashCommandFromPrompt => match latest_tool_result(request) {
+            Some((tool_output, _)) => text_message_response(
+                "msg_bash_from_prompt_final",
+                &format!("bash completed: {}", extract_bash_stdout(&tool_output)),
+            ),
+            None => tool_message_response(
+                "msg_bash_from_prompt_tool",
+                "toolu_bash_from_prompt",
+                "bash",
+                prompt_command_input(request),
+            ),
+        },
         Scenario::BashPermissionPromptApproved => match latest_tool_result(request) {
             Some((tool_output, is_error)) => {
                 if is_error {
@@ -646,6 +692,7 @@ fn request_id_for(scenario: Scenario) -> &'static str {
         Scenario::WriteFileDenied => "req_write_file_denied",
         Scenario::MultiToolTurnRoundtrip => "req_multi_tool_turn_roundtrip",
         Scenario::BashStdoutRoundtrip => "req_bash_stdout_roundtrip",
+        Scenario::BashCommandFromPrompt => "req_bash_command_from_prompt",
         Scenario::BashPermissionPromptApproved => "req_bash_permission_prompt_approved",
         Scenario::BashPermissionPromptDenied => "req_bash_permission_prompt_denied",
         Scenario::PluginToolRoundtrip => "req_plugin_tool_roundtrip",
