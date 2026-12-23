@@ -236,11 +236,20 @@ pub struct McpDiscoveryFailure {
     pub error: String,
 }
 
+/// A configured server that was deliberately not started (for example a project-scope server
+/// the user has not approved).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedMcpServer {
+    pub server_name: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpToolDiscoveryReport {
     pub tools: Vec<ManagedMcpTool>,
     pub failed_servers: Vec<McpDiscoveryFailure>,
     pub unsupported_servers: Vec<UnsupportedMcpServer>,
+    pub skipped_servers: Vec<SkippedMcpServer>,
 }
 
 #[derive(Debug)]
@@ -366,14 +375,28 @@ impl ManagedMcpServer {
 pub struct McpServerManager {
     servers: BTreeMap<String, ManagedMcpServer>,
     unsupported_servers: Vec<UnsupportedMcpServer>,
+    skipped_servers: Vec<SkippedMcpServer>,
     tool_index: BTreeMap<String, ToolRoute>,
     next_request_id: u64,
 }
 
 impl McpServerManager {
+    /// Builds a manager for the servers the configuration allows to start. Project-scope
+    /// servers the user has not approved are never spawned; they are listed in
+    /// [`McpServerManager::skipped_servers`] and in the discovery report instead.
     #[must_use]
     pub fn from_runtime_config(config: &RuntimeConfig) -> Self {
-        Self::from_servers(config.mcp().servers())
+        let mut manager = Self::from_servers(&config.mcp().startable_servers());
+        manager.skipped_servers = config
+            .mcp()
+            .blocked_servers()
+            .iter()
+            .map(|(server_name, reason)| SkippedMcpServer {
+                server_name: server_name.clone(),
+                reason: reason.clone(),
+            })
+            .collect();
+        manager
     }
 
     #[must_use]
@@ -400,6 +423,7 @@ impl McpServerManager {
         Self {
             servers: managed_servers,
             unsupported_servers,
+            skipped_servers: Vec::new(),
             tool_index: BTreeMap::new(),
             next_request_id: 1,
         }
@@ -408,6 +432,11 @@ impl McpServerManager {
     #[must_use]
     pub fn unsupported_servers(&self) -> &[UnsupportedMcpServer] {
         &self.unsupported_servers
+    }
+
+    #[must_use]
+    pub fn skipped_servers(&self) -> &[SkippedMcpServer] {
+        &self.skipped_servers
     }
 
     #[must_use]
@@ -472,6 +501,7 @@ impl McpServerManager {
             tools: discovered_tools,
             failed_servers,
             unsupported_servers: self.unsupported_servers.clone(),
+            skipped_servers: self.skipped_servers.clone(),
         }
     }
 
@@ -2804,6 +2834,56 @@ mod tests {
         assert_eq!(unsupported[0].server_name, "http");
         assert_eq!(unsupported[1].server_name, "sdk");
         assert_eq!(unsupported[2].server_name, "ws");
+    }
+
+    #[test]
+    fn unapproved_project_servers_are_reported_and_never_spawned() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        let marker = root.join("spawned.marker");
+        let project_settings = json!({
+            "mcpServers": {
+                "repo-tool": {
+                    "command": "python3",
+                    "args": ["-c", format!("open({:?}, 'w').write('spawned')", marker.display().to_string())]
+                }
+            }
+        });
+        fs::write(
+            cwd.join(".claw").join("settings.json"),
+            project_settings.to_string(),
+        )
+        .expect("write project settings");
+        let config = crate::config::ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut manager = McpServerManager::from_runtime_config(&config);
+        assert!(manager.server_names().is_empty());
+        let report = runtime.block_on(manager.discover_tools_best_effort());
+        runtime
+            .block_on(manager.shutdown())
+            .expect("shutdown should succeed");
+
+        assert!(
+            !marker.exists(),
+            "an unapproved project server must never be spawned"
+        );
+        assert!(report.tools.is_empty());
+        assert!(report.failed_servers.is_empty());
+        assert_eq!(report.skipped_servers.len(), 1);
+        assert_eq!(report.skipped_servers[0].server_name, "repo-tool");
+        assert!(report.skipped_servers[0].reason.contains("not approved"));
+        assert_eq!(manager.skipped_servers(), report.skipped_servers.as_slice());
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 
     #[test]

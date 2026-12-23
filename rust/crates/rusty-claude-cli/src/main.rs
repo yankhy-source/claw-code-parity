@@ -1717,12 +1717,16 @@ impl RuntimeMcpState {
         runtime_config: &runtime::RuntimeConfig,
     ) -> Result<Option<(Self, runtime::McpToolDiscoveryReport)>, Box<dyn std::error::Error>> {
         let mut manager = McpServerManager::from_runtime_config(runtime_config);
-        if manager.server_names().is_empty() && manager.unsupported_servers().is_empty() {
+        if manager.server_names().is_empty()
+            && manager.unsupported_servers().is_empty()
+            && manager.skipped_servers().is_empty()
+        {
             return Ok(None);
         }
 
         let runtime = tokio::runtime::Runtime::new()?;
         let discovery = runtime.block_on(manager.discover_tools_best_effort());
+        warn_skipped_mcp_servers(&discovery.skipped_servers);
         let pending_servers = discovery
             .failed_servers
             .iter()
@@ -1730,6 +1734,12 @@ impl RuntimeMcpState {
             .chain(
                 discovery
                     .unsupported_servers
+                    .iter()
+                    .map(|server| server.server_name.clone()),
+            )
+            .chain(
+                discovery
+                    .skipped_servers
                     .iter()
                     .map(|server| server.server_name.clone()),
             )
@@ -1842,6 +1852,19 @@ impl RuntimeMcpState {
             "contents": result.contents,
         }))
         .map_err(|error| ToolError::new(error.to_string()))
+    }
+}
+
+/// Tells the user, once per process and server, why a configured MCP server was not started.
+fn warn_skipped_mcp_servers(skipped: &[runtime::SkippedMcpServer]) {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut warned = WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for server in skipped {
+        if warned.insert(server.server_name.clone()) {
+            eprintln!("warning: {}", server.reason);
+        }
     }
 }
 
@@ -7676,6 +7699,71 @@ UU conflicted.rs",
             "contents for file://guide.txt"
         );
 
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn build_runtime_plugin_state_skips_unapproved_project_mcp_servers() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        fs::write(
+            workspace.join(".claw").join("settings.json"),
+            format!(
+                r#"{{"mcpServers": {{"alpha": {{"command": "python3", "args": ["{}"]}}}}}}"#,
+                script_path.to_string_lossy()
+            ),
+        )
+        .expect("write project mcp settings");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+
+        assert!(!state.tool_registry.has_runtime_tool("mcp__alpha__echo"));
+        let mcp_state = state
+            .mcp_state
+            .clone()
+            .expect("skipped servers should still be reported");
+        assert_eq!(
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending_servers(),
+            Some(vec!["alpha".to_string()])
+        );
+        let mut executor =
+            CliToolExecutor::new(None, false, state.tool_registry.clone(), state.mcp_state);
+        let search_output = executor
+            .execute("ToolSearch", r#"{"query":"alpha echo","max_results":5}"#)
+            .expect("tool search should execute");
+        let search_json: serde_json::Value =
+            serde_json::from_str(&search_output).expect("search output should be json");
+        assert_eq!(search_json["pending_mcp_servers"][0], "alpha");
+
+        // Once the user approves it in machine-local settings, the server starts.
+        fs::write(
+            workspace.join(".claw").join("settings.local.json"),
+            r#"{"enabledMcpjsonServers": ["alpha"]}"#,
+        )
+        .expect("write local approval");
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        assert!(state.tool_registry.has_runtime_tool("mcp__alpha__echo"));
         if let Some(mcp_state) = state.mcp_state {
             mcp_state
                 .lock()

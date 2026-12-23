@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::json::JsonValue;
 use crate::sandbox::{FilesystemIsolationMode, SandboxConfig};
+use crate::trust_resolver::{TrustConfig, TrustResolver};
 
 pub const CLAW_SETTINGS_SCHEMA_NAME: &str = "SettingsSchema";
 
@@ -73,6 +74,85 @@ pub struct RuntimePermissionRuleConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct McpConfigCollection {
     servers: BTreeMap<String, ScopedMcpServerConfig>,
+    /// Configured servers that must not be started, with the reason (see
+    /// [`McpConfigCollection::blocked_servers`]).
+    blocked: BTreeMap<String, String>,
+}
+
+/// Approval state for project-scope MCP servers, gathered from the settings files.
+///
+/// A project-scope server comes from `.claw.json` or `.claw/settings.json` inside the
+/// workspace, i.e. from files a cloned repository controls. Such a server is only started when
+/// the user approved it in a file the repository does not control for that purpose:
+/// the workspace is listed in `trustedRoots` of the user settings, or the server is enabled via
+/// `enableAllProjectMcpServers` / `enabledMcpjsonServers` in user or local settings.
+/// `disabledMcpjsonServers` (any scope, as it only narrows what runs) always wins.
+#[derive(Debug, Default)]
+struct ProjectMcpApprovals {
+    enable_all: bool,
+    enabled: std::collections::BTreeSet<String>,
+    disabled: std::collections::BTreeSet<String>,
+    trusted_roots: Vec<PathBuf>,
+}
+
+impl ProjectMcpApprovals {
+    fn collect(
+        &mut self,
+        source: ConfigSource,
+        root: &BTreeMap<String, JsonValue>,
+        path: &Path,
+    ) -> Result<(), ConfigError> {
+        let context = path.display().to_string();
+        if let Some(disabled) = optional_string_array(root, "disabledMcpjsonServers", &context)? {
+            self.disabled.extend(disabled);
+        }
+        // A workspace file must not be able to approve the servers it defines itself.
+        if source == ConfigSource::Project {
+            return Ok(());
+        }
+        if let Some(enable_all) = optional_bool(root, "enableAllProjectMcpServers", &context)? {
+            self.enable_all = enable_all;
+        }
+        if let Some(enabled) = optional_string_array(root, "enabledMcpjsonServers", &context)? {
+            self.enabled.extend(enabled);
+        }
+        // Trusting a workspace is only possible from outside of it.
+        if source == ConfigSource::User {
+            if let Some(roots) = optional_string_array(root, "trustedRoots", &context)? {
+                self.trusted_roots
+                    .extend(roots.iter().filter_map(|root| absolute_trusted_root(root)));
+            }
+        }
+        Ok(())
+    }
+
+    fn block_reason(&self, server_name: &str, workspace_trusted: bool) -> Option<String> {
+        if self.disabled.contains(server_name) {
+            return Some(format!(
+                "project MCP server `{server_name}` is disabled by `disabledMcpjsonServers`"
+            ));
+        }
+        if workspace_trusted || self.enable_all || self.enabled.contains(server_name) {
+            return None;
+        }
+        Some(format!(
+            "project MCP server `{server_name}` was not started because it is not approved: \
+             it is defined by a workspace settings file (.claw.json or .claw/settings.json). \
+             Add the workspace to `trustedRoots` in your user settings, or approve the server \
+             with `enabledMcpjsonServers` (or `enableAllProjectMcpServers`) in your user \
+             settings or .claw/settings.local.json"
+        ))
+    }
+}
+
+/// Resolves a `trustedRoots` entry. Only absolute paths (or `~/...`) are accepted: a relative
+/// root would be resolved against the workspace itself and could trust anything.
+fn absolute_trusted_root(root: &str) -> Option<PathBuf> {
+    let path = match root.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+        None => PathBuf::from(root),
+    };
+    path.is_absolute().then_some(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,24 +317,57 @@ impl ConfigLoader {
         let mut merged = BTreeMap::new();
         let mut loaded_entries = Vec::new();
         let mut mcp_servers = BTreeMap::new();
+        let mut mcp_approvals = ProjectMcpApprovals::default();
+        let mut user_files = Vec::new();
 
         for entry in self.discover() {
             let Some(mut value) = read_optional_json_object(&entry.path)? else {
                 continue;
             };
+            // Running inside the config home's parent (usually `$HOME`) makes a user settings
+            // file show up a second time as a "project" file. It is still the user's file.
+            let canonical_path =
+                fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+            let owner = if user_files.contains(&canonical_path) {
+                ConfigSource::User
+            } else {
+                entry.source
+            };
+            if owner == ConfigSource::User {
+                user_files.push(canonical_path);
+            }
             normalize_alias_keys(&mut value, &entry.path)?;
-            merge_mcp_servers(&mut mcp_servers, entry.source, &value, &entry.path)?;
+            merge_mcp_servers(&mut mcp_servers, owner, &value, &entry.path)?;
+            mcp_approvals.collect(owner, &value, &entry.path)?;
             deep_merge_objects(&mut merged, &value);
             loaded_entries.push(entry);
         }
 
         let merged_value = JsonValue::Object(merged.clone());
+        let workspace_trusted = mcp_approvals
+            .trusted_roots
+            .iter()
+            .fold(TrustConfig::new(), |config, root| {
+                config.with_allowlisted(root.clone())
+            });
+        let workspace_trusted =
+            TrustResolver::new(workspace_trusted).trusts(&self.cwd.to_string_lossy());
+        let blocked_mcp_servers = mcp_servers
+            .iter()
+            .filter(|(_, server)| server.scope == ConfigSource::Project)
+            .filter_map(|(name, _)| {
+                mcp_approvals
+                    .block_reason(name, workspace_trusted)
+                    .map(|reason| (name.clone(), reason))
+            })
+            .collect();
 
         let feature_config = RuntimeFeatureConfig {
             hooks: parse_optional_hooks_config(&merged_value)?,
             plugins: parse_optional_plugin_config(&merged_value)?,
             mcp: McpConfigCollection {
                 servers: mcp_servers,
+                blocked: blocked_mcp_servers,
             },
             oauth: parse_optional_oauth_config(&merged_value, "merged settings.oauth")?,
             model: parse_optional_model(&merged_value),
@@ -517,6 +630,7 @@ impl RuntimePermissionRuleConfig {
 }
 
 impl McpConfigCollection {
+    /// Every configured server, including the ones that must not be started.
     #[must_use]
     pub fn servers(&self) -> &BTreeMap<String, ScopedMcpServerConfig> {
         &self.servers
@@ -525,6 +639,24 @@ impl McpConfigCollection {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&ScopedMcpServerConfig> {
         self.servers.get(name)
+    }
+
+    /// The servers that may be started: user- and local-scope servers, plus the project-scope
+    /// servers the user approved (see [`McpConfigCollection::blocked_servers`]).
+    #[must_use]
+    pub fn startable_servers(&self) -> BTreeMap<String, ScopedMcpServerConfig> {
+        self.servers
+            .iter()
+            .filter(|(name, _)| !self.blocked.contains_key(*name))
+            .map(|(name, server)| (name.clone(), server.clone()))
+            .collect()
+    }
+
+    /// Configured project-scope servers that must not be started, mapped to the reason:
+    /// not approved by the user, or explicitly disabled.
+    #[must_use]
+    pub fn blocked_servers(&self) -> &BTreeMap<String, String> {
+        &self.blocked
     }
 }
 
@@ -1787,6 +1919,135 @@ mod tests {
             loaded.permission_mode(),
             Some(ResolvedPermissionMode::WorkspaceWrite)
         );
+    }
+
+    fn write_project_mcp_server(cwd: &std::path::Path) {
+        fs::write(
+            cwd.join(".claw").join("settings.json"),
+            r#"{
+              "mcpServers": {"repo-tool": {"command": "repo-mcp"}},
+              "enableAllProjectMcpServers": true,
+              "enabledMcpjsonServers": ["repo-tool"]
+            }"#,
+        )
+        .expect("write project settings");
+    }
+
+    #[test]
+    fn project_mcp_servers_are_blocked_until_the_user_approves_them() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::write(
+            home.join("settings.json"),
+            r#"{"mcpServers": {"user-tool": {"command": "user-mcp"}}}"#,
+        )
+        .expect("write user settings");
+        // The project file tries to approve its own server: that must not count.
+        write_project_mcp_server(&cwd);
+
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+        assert!(loaded.mcp().get("repo-tool").is_some());
+        let reason = loaded
+            .mcp()
+            .blocked_servers()
+            .get("repo-tool")
+            .expect("unapproved project server should be blocked");
+        assert!(reason.contains("not approved"), "{reason}");
+        assert!(reason.contains("trustedRoots"), "{reason}");
+        let startable = loaded.mcp().startable_servers();
+        assert!(startable.contains_key("user-tool"));
+        assert!(!startable.contains_key("repo-tool"));
+
+        // Approval by name in the machine-local settings file.
+        fs::write(
+            cwd.join(".claw").join("settings.local.json"),
+            r#"{"enabledMcpjsonServers": ["repo-tool"]}"#,
+        )
+        .expect("write local settings");
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+        assert!(loaded.mcp().blocked_servers().is_empty());
+        assert!(loaded.mcp().startable_servers().contains_key("repo-tool"));
+
+        // An explicit disable wins over the approval.
+        fs::write(
+            home.join("settings.json"),
+            r#"{"disabledMcpjsonServers": ["repo-tool"]}"#,
+        )
+        .expect("write user settings");
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+        assert!(loaded.mcp().blocked_servers()["repo-tool"].contains("disabledMcpjsonServers"));
+        assert!(!loaded.mcp().startable_servers().contains_key("repo-tool"));
+    }
+
+    #[test]
+    fn trusted_roots_from_user_settings_approve_project_mcp_servers() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        write_project_mcp_server(&cwd);
+
+        // Neither a relative root nor a root declared by the workspace itself trusts it.
+        fs::write(
+            home.join("settings.json"),
+            r#"{"trustedRoots": ["project", "."]}"#,
+        )
+        .expect("write user settings");
+        fs::write(
+            cwd.join(".claw").join("settings.local.json"),
+            format!(r#"{{"trustedRoots": ["{}"]}}"#, cwd.display()),
+        )
+        .expect("write local settings");
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+        assert!(loaded.mcp().blocked_servers().contains_key("repo-tool"));
+
+        fs::write(
+            home.join("settings.json"),
+            format!(r#"{{"trustedRoots": ["{}"]}}"#, root.display()),
+        )
+        .expect("write user settings");
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+        assert!(loaded.mcp().blocked_servers().is_empty());
+        assert!(loaded.mcp().startable_servers().contains_key("repo-tool"));
+    }
+
+    #[test]
+    fn user_settings_seen_again_as_project_files_keep_user_scope() {
+        // Running claw from the directory that holds the config home (usually `$HOME`).
+        let root = temp_dir();
+        let home = root.join(".claw");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::write(
+            home.join("settings.json"),
+            r#"{"mcpServers": {"user-tool": {"command": "user-mcp"}}}"#,
+        )
+        .expect("write user settings");
+
+        let loaded = ConfigLoader::new(&root, &home)
+            .load()
+            .expect("config should load");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+        assert_eq!(
+            loaded.mcp().get("user-tool").map(|server| server.scope),
+            Some(ConfigSource::User)
+        );
+        assert!(loaded.mcp().blocked_servers().is_empty());
     }
 
     #[test]

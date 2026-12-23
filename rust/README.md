@@ -35,6 +35,24 @@ Or authenticate via OAuth:
 claw login
 ```
 
+### Settings files
+
+Settings are merged in this order, later files winning: `~/.claw.json`, `~/.claw/settings.json`
+(user), `.claw.json`, `.claw/settings.json` (project), `.claw/settings.local.json` (local).
+Objects merge key by key. The rule and hook lists `permissions.allow`, `permissions.deny`,
+`permissions.ask` and `hooks.<Event>` are additive: later files append to them (duplicates
+removed) and cannot drop earlier entries. All other values, including other arrays, are replaced
+by the later file. The aliases `permissionMode` / `permissions.defaultMode` and `enabledPlugins` /
+`plugins.enabled` are resolved per file, so the file with the higher precedence wins whichever
+spelling it uses.
+
+MCP servers defined in project files (`.claw.json`, `.claw/settings.json`) come from the
+repository and are not started until you approve them, either by trusting the workspace in your
+user settings (`"trustedRoots": ["/abs/path/to/workspace-or-parent"]`) or by enabling them in user
+or local settings (`"enabledMcpjsonServers": ["name"]` or `"enableAllProjectMcpServers": true`).
+`"disabledMcpjsonServers": ["name"]` always wins. Skipped servers are reported with the reason on
+stderr and listed as pending MCP servers.
+
 ## Mock parity harness
 
 The workspace now includes a deterministic Anthropic-compatible mock service and a clean-environment CLI harness for end-to-end parity checks.
