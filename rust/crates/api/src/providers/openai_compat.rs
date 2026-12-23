@@ -653,10 +653,17 @@ fn build_chat_completion_request(request: &MessageRequest, config: OpenAiCompatC
 
     let mut payload = json!({
         "model": request.model,
-        "max_tokens": request.max_tokens,
         "messages": messages,
         "stream": request.stream,
     });
+    // OpenAI's reasoning models reject the deprecated `max_tokens`; other OpenAI-compatible
+    // servers (xAI, local gateways) keep receiving the field they have always accepted.
+    let max_tokens_field = if uses_max_completion_tokens(&request.model, config) {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    payload[max_tokens_field] = json!(request.max_tokens);
 
     if request.stream && should_request_stream_usage(config) {
         payload["stream_options"] = json!({ "include_usage": true });
@@ -695,11 +702,15 @@ fn translate_message(message: &InputMessage) -> Vec<Value> {
             if text.is_empty() && tool_calls.is_empty() {
                 Vec::new()
             } else {
-                vec![json!({
+                let mut message = json!({
                     "role": "assistant",
                     "content": (!text.is_empty()).then_some(text),
-                    "tool_calls": tool_calls,
-                })]
+                });
+                // An empty `tool_calls` array is rejected; the field must be absent instead.
+                if !tool_calls.is_empty() {
+                    message["tool_calls"] = Value::Array(tool_calls);
+                }
+                vec![message]
             }
         }
         _ => message
@@ -710,15 +721,15 @@ fn translate_message(message: &InputMessage) -> Vec<Value> {
                     "role": "user",
                     "content": text,
                 })),
+                // Chat Completions tool messages have no error flag; the error text is the content.
                 InputContentBlock::ToolResult {
                     tool_use_id,
                     content,
-                    is_error,
+                    ..
                 } => Some(json!({
                     "role": "tool",
                     "tool_call_id": tool_use_id,
                     "content": flatten_tool_result_content(content),
-                    "is_error": is_error,
                 })),
                 InputContentBlock::ToolUse { .. } => None,
             })
@@ -738,13 +749,17 @@ fn flatten_tool_result_content(content: &[ToolResultContentBlock]) -> String {
 }
 
 fn openai_tool_definition(tool: &ToolDefinition) -> Value {
+    let mut function = json!({
+        "name": tool.name,
+        "parameters": tool.input_schema,
+    });
+    // `description` is an optional string; `null` is not accepted.
+    if let Some(description) = &tool.description {
+        function["description"] = Value::String(description.clone());
+    }
     json!({
         "type": "function",
-        "function": {
-            "name": tool.name,
-            "description": tool.description,
-            "parameters": tool.input_schema,
-        }
+        "function": function,
     })
 }
 
@@ -761,6 +776,19 @@ fn openai_tool_choice(tool_choice: &ToolChoice) -> Value {
 
 fn should_request_stream_usage(config: OpenAiCompatConfig) -> bool {
     matches!(config.provider_name, "OpenAI")
+}
+
+/// OpenAI's o-series and GPT-5 models only accept `max_completion_tokens`.
+fn uses_max_completion_tokens(model: &str, config: OpenAiCompatConfig) -> bool {
+    if config.provider_name != "OpenAI" {
+        return false;
+    }
+    let model = model.trim().to_ascii_lowercase();
+    let model = model.rsplit('/').next().unwrap_or(&model);
+    ["o1", "o3", "o4"]
+        .iter()
+        .any(|family| model == *family || model.starts_with(&format!("{family}-")))
+        || model.starts_with("gpt-5")
 }
 
 fn normalize_response(
@@ -1014,8 +1042,116 @@ mod tests {
         assert_eq!(payload["messages"][0]["role"], json!("system"));
         assert_eq!(payload["messages"][1]["role"], json!("user"));
         assert_eq!(payload["messages"][2]["role"], json!("tool"));
+        assert_eq!(payload["max_tokens"], json!(64));
         assert_eq!(payload["tools"][0]["type"], json!("function"));
         assert_eq!(payload["tool_choice"], json!("auto"));
+    }
+
+    fn request_with_messages(model: &str, messages: Vec<InputMessage>) -> MessageRequest {
+        MessageRequest {
+            model: model.to_string(),
+            max_tokens: 64,
+            messages,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        }
+    }
+
+    #[test]
+    fn assistant_messages_omit_empty_tool_calls() {
+        let payload = build_chat_completion_request(
+            &request_with_messages(
+                "gpt-4o",
+                vec![
+                    InputMessage::user_text("hi"),
+                    InputMessage {
+                        role: "assistant".to_string(),
+                        content: vec![InputContentBlock::Text {
+                            text: "hello there".to_string(),
+                        }],
+                    },
+                    InputMessage {
+                        role: "assistant".to_string(),
+                        content: vec![InputContentBlock::ToolUse {
+                            id: "call_1".to_string(),
+                            name: "weather".to_string(),
+                            input: json!({"city": "Paris"}),
+                        }],
+                    },
+                ],
+            ),
+            OpenAiCompatConfig::openai(),
+        );
+
+        let text_only = &payload["messages"][1];
+        assert_eq!(text_only["content"], json!("hello there"));
+        assert!(text_only.get("tool_calls").is_none());
+
+        let tool_call = &payload["messages"][2];
+        assert_eq!(tool_call["content"], json!(null));
+        assert_eq!(tool_call["tool_calls"][0]["id"], json!("call_1"));
+        assert_eq!(
+            tool_call["tool_calls"][0]["function"]["arguments"],
+            json!("{\"city\":\"Paris\"}")
+        );
+    }
+
+    #[test]
+    fn tool_results_use_the_documented_tool_message_shape() {
+        let payload = build_chat_completion_request(
+            &request_with_messages(
+                "gpt-4o",
+                vec![InputMessage::user_tool_result("call_1", "boom", true)],
+            ),
+            OpenAiCompatConfig::openai(),
+        );
+
+        assert_eq!(
+            payload["messages"][0],
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "boom"})
+        );
+    }
+
+    #[test]
+    fn tool_definitions_omit_missing_descriptions() {
+        let mut request = request_with_messages("gpt-4o", vec![InputMessage::user_text("hi")]);
+        request.tools = Some(vec![ToolDefinition {
+            name: "clock".to_string(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+        }]);
+
+        let payload = build_chat_completion_request(&request, OpenAiCompatConfig::openai());
+
+        assert_eq!(payload["tools"][0]["function"]["name"], json!("clock"));
+        assert!(payload["tools"][0]["function"].get("description").is_none());
+    }
+
+    #[test]
+    fn openai_reasoning_models_use_max_completion_tokens() {
+        for model in ["o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "openai/o3"] {
+            let payload = build_chat_completion_request(
+                &request_with_messages(model, vec![InputMessage::user_text("hi")]),
+                OpenAiCompatConfig::openai(),
+            );
+            assert_eq!(payload["max_completion_tokens"], json!(64), "{model}");
+            assert!(payload.get("max_tokens").is_none(), "{model}");
+        }
+
+        for (model, config) in [
+            ("gpt-4o", OpenAiCompatConfig::openai()),
+            ("gpt-4.1-mini", OpenAiCompatConfig::openai()),
+            ("grok-3-mini", OpenAiCompatConfig::xai()),
+        ] {
+            let payload = build_chat_completion_request(
+                &request_with_messages(model, vec![InputMessage::user_text("hi")]),
+                config,
+            );
+            assert_eq!(payload["max_tokens"], json!(64), "{model}");
+            assert!(payload.get("max_completion_tokens").is_none(), "{model}");
+        }
     }
 
     #[test]
