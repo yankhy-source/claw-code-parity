@@ -832,24 +832,38 @@ impl PluginRegistry {
         Ok(tools)
     }
 
+    /// Runs the init lifecycle of every enabled plugin in id order. If one fails, the
+    /// plugins that were already initialized are shut down again (in reverse order)
+    /// before the error is returned, so a failed start never leaks running plugins.
     pub fn initialize(&self) -> Result<(), PluginError> {
+        let mut initialized = Vec::new();
         for plugin in self.plugins.iter().filter(|plugin| plugin.is_enabled()) {
-            plugin.validate()?;
-            plugin.initialize()?;
+            if let Err(error) = plugin.validate().and_then(|()| plugin.initialize()) {
+                let mut errors = vec![error];
+                errors.extend(
+                    initialized
+                        .iter()
+                        .rev()
+                        .filter_map(|plugin: &&RegisteredPlugin| plugin.shutdown().err()),
+                );
+                return PluginError::aggregate(errors);
+            }
+            initialized.push(plugin);
         }
         Ok(())
     }
 
+    /// Runs the shutdown lifecycle of every enabled plugin in reverse id order. A
+    /// failing plugin does not stop the others; all failures are reported together.
     pub fn shutdown(&self) -> Result<(), PluginError> {
-        for plugin in self
-            .plugins
-            .iter()
-            .rev()
-            .filter(|plugin| plugin.is_enabled())
-        {
-            plugin.shutdown()?;
-        }
-        Ok(())
+        PluginError::aggregate(
+            self.plugins
+                .iter()
+                .rev()
+                .filter(|plugin| plugin.is_enabled())
+                .filter_map(|plugin| plugin.shutdown().err())
+                .collect(),
+        )
     }
 }
 
@@ -990,6 +1004,18 @@ pub enum PluginError {
     InvalidManifest(String),
     NotFound(String),
     CommandFailed(String),
+    /// Several independent failures, e.g. more than one plugin failing its lifecycle.
+    Multiple(Vec<PluginError>),
+}
+
+impl PluginError {
+    fn aggregate(mut errors: Vec<Self>) -> Result<(), Self> {
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.remove(0)),
+            _ => Err(Self::Multiple(errors)),
+        }
+    }
 }
 
 impl Display for PluginError {
@@ -1012,6 +1038,15 @@ impl Display for PluginError {
                         write!(f, "; ")?;
                     }
                     write!(f, "{failure}")?;
+                }
+                Ok(())
+            }
+            Self::Multiple(errors) => {
+                for (index, error) in errors.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, "; ")?;
+                    }
+                    write!(f, "{error}")?;
                 }
                 Ok(())
             }
@@ -3279,6 +3314,89 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    fn lifecycle_registry(root: &Path, log: &Path, failing: &[(&str, &str)]) -> PluginRegistry {
+        let plugins = ["alpha", "bravo", "charlie"]
+            .into_iter()
+            .map(|name| {
+                let plugin_root = root.join(name);
+                for phase in ["init", "shutdown"] {
+                    let exit = if failing.contains(&(name, phase)) {
+                        "exit 1"
+                    } else {
+                        "exit 0"
+                    };
+                    write_file(
+                        &plugin_root.join("lifecycle").join(format!("{phase}.sh")),
+                        &format!(
+                            "#!/bin/sh\nprintf '{phase} {name}\\n' >> '{}'\n{exit}\n",
+                            log.display()
+                        ),
+                    );
+                }
+                write_file(
+                    &plugin_root.join(MANIFEST_FILE_NAME),
+                    &format!(
+                        r#"{{"name":"{name}","version":"1.0.0","description":"lifecycle order","lifecycle":{{"Init":["./lifecycle/init.sh"],"Shutdown":["./lifecycle/shutdown.sh"]}}}}"#
+                    ),
+                );
+                let definition = load_plugin_definition(
+                    &plugin_root,
+                    PluginKind::External,
+                    plugin_root.display().to_string(),
+                    EXTERNAL_MARKETPLACE,
+                )
+                .expect("lifecycle plugin should load");
+                RegisteredPlugin::new(definition, true)
+            })
+            .collect();
+        PluginRegistry::new(plugins)
+    }
+
+    #[test]
+    fn plugin_registry_shutdown_runs_every_plugin_and_aggregates_failures() {
+        // given
+        let root = temp_dir("lifecycle-shutdown-all");
+        let log = root.join("lifecycle.log");
+        let registry = lifecycle_registry(&root, &log, &[("bravo", "shutdown")]);
+
+        // when
+        let error = registry
+            .shutdown()
+            .expect_err("failing shutdown should be reported");
+
+        // then
+        assert!(error.to_string().contains("bravo@external"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&log).expect("log"),
+            "shutdown charlie\nshutdown bravo\nshutdown alpha\n"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_registry_initialize_failure_shuts_down_already_initialized_plugins() {
+        // given
+        let root = temp_dir("lifecycle-init-rollback");
+        let log = root.join("lifecycle.log");
+        let registry = lifecycle_registry(&root, &log, &[("bravo", "init")]);
+
+        // when
+        let error = registry
+            .initialize()
+            .expect_err("failing init should be reported");
+
+        // then
+        assert!(error.to_string().contains("bravo@external"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&log).expect("log"),
+            "init alpha\ninit bravo\nshutdown alpha\n",
+            "alpha was initialized and must be shut down; charlie never started"
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
