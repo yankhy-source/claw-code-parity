@@ -8367,6 +8367,33 @@ UU conflicted.rs",
             !marker.exists(),
             "argument parsing must not spawn MCP servers"
         );
+
+        // Plugins are not loaded either: a plugin directory that cannot be loaded would fail
+        // the parse (as it does once `--allowedTools` needs the registry).
+        let external_root = workspace.join("external-plugins");
+        let broken_plugin = external_root.join("broken").join(".claude-plugin");
+        fs::create_dir_all(&broken_plugin).expect("broken plugin dir");
+        fs::write(broken_plugin.join("plugin.json"), "{ not json").expect("write manifest");
+        fs::write(
+            config_home.join("settings.json"),
+            json!({"plugins": {"externalDirectories": [external_root.display().to_string()]}})
+                .to_string(),
+        )
+        .expect("write plugin settings");
+        let allowed = with_current_dir(&workspace, || super::normalize_allowed_tools(&[]));
+        assert_eq!(
+            allowed,
+            Ok(None),
+            "no plugin may be loaded to parse arguments"
+        );
+        let needs_registry = with_current_dir(&workspace, || {
+            super::normalize_allowed_tools(&["read_file".to_string()])
+        });
+        assert!(
+            needs_registry.is_err(),
+            "the broken plugin is only noticed once plugins are loaded: {needs_registry:?}"
+        );
+
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
     }
@@ -8406,6 +8433,40 @@ UU conflicted.rs",
             spawn_log,
             settings,
         )
+    }
+
+    /// Builds the permission policy a turn gets from `shared` (as `assemble_runtime` does) and
+    /// checks that it applies the `Bash(turn-<turn>)` deny rule written for that turn and no
+    /// longer the previous turn's rule.
+    fn assert_turn_policy_denies_only_its_own_rule(
+        workspace: &Path,
+        shared: &super::RuntimePluginState,
+        turn: usize,
+    ) {
+        let policy = with_current_dir(workspace, || {
+            super::permission_policy(
+                PermissionMode::DangerFullAccess,
+                &shared.feature_config,
+                &shared.tool_registry,
+            )
+        })
+        .expect("policy should build");
+        let bash = |command: &str| json!({ "command": command }).to_string();
+        assert!(
+            matches!(
+                policy.authorize("bash", &bash(&format!("turn-{turn}")), None),
+                runtime::PermissionOutcome::Deny { ref reason }
+                    if reason.contains(&format!("Bash(turn-{turn})"))
+            ),
+            "turn {turn} must apply the deny rule written for it"
+        );
+        if turn > 0 {
+            assert_eq!(
+                policy.authorize("bash", &bash(&format!("turn-{}", turn - 1)), None),
+                runtime::PermissionOutcome::Allow,
+                "the previous turn's rule was replaced in the settings"
+            );
+        }
     }
 
     #[test]
@@ -8470,6 +8531,7 @@ UU conflicted.rs",
             let shared = with_current_dir(&workspace, || current.reusable_state())
                 .expect("settings should load")
                 .expect("unchanged plugin and MCP settings should be reusable");
+            assert_turn_policy_denies_only_its_own_rule(&workspace, &shared, turn);
             let mut next = build_turn(shared);
             next.take_over_from(&mut current)
                 .expect("handover should succeed");
