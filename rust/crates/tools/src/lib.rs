@@ -2673,24 +2673,29 @@ struct SearchHit {
 
 fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
     let started = Instant::now();
-    let client = build_http_client()?;
     let request_url = normalize_fetch_url(&input.url)?;
-    let response = client
-        .get(request_url.clone())
-        .send()
-        .map_err(|error| error.to_string())?;
+    let (status, final_url, content_type, body) =
+        run_cancellable_http_request("WebFetch request", async {
+            let client = build_http_client()?;
+            let response = client
+                .get(request_url.clone())
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            let status = response.status();
+            let final_url = response.url().to_string();
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let body = response.text().await.map_err(|error| error.to_string())?;
+            Ok((status, final_url, content_type, body))
+        })?;
 
-    let status = response.status();
-    let final_url = response.url().to_string();
     let code = status.as_u16();
     let code_text = status.canonical_reason().unwrap_or("Unknown").to_string();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let body = response.text().map_err(|error| error.to_string())?;
     let bytes = body.len();
     let normalized = normalize_fetched_content(&body, &content_type);
     let result = summarize_web_fetch(&final_url, &input.prompt, &normalized, &body, &content_type);
@@ -2707,15 +2712,18 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
 
 fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String> {
     let started = Instant::now();
-    let client = build_http_client()?;
     let search_url = build_search_url(&input.query)?;
-    let response = client
-        .get(search_url)
-        .send()
-        .map_err(|error| error.to_string())?;
-
-    let final_url = response.url().clone();
-    let html = response.text().map_err(|error| error.to_string())?;
+    let (final_url, html) = run_cancellable_http_request("WebSearch request", async {
+        let client = build_http_client()?;
+        let response = client
+            .get(search_url)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let final_url = response.url().clone();
+        let html = response.text().await.map_err(|error| error.to_string())?;
+        Ok((final_url, html))
+    })?;
     let mut hits = extract_search_hits(&html);
 
     if hits.is_empty() && final_url.host_str().is_some() {
@@ -2759,13 +2767,45 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String>
     })
 }
 
-fn build_http_client() -> Result<Client, String> {
-    Client::builder()
+fn build_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::limited(10))
         .user_agent("clawd-rust-tools/0.1")
         .build()
         .map_err(|error| error.to_string())
+}
+
+/// Runs `request` (an HTTP exchange of the `WebFetch` or `WebSearch` tool) to completion
+/// unless the turn's abort signal (Ctrl-C) fires first. Cancelling drops the request future,
+/// which closes the connection: the request is aborted, not left running in the background. A
+/// request of an already cancelled turn is never sent.
+fn run_cancellable_http_request<T>(
+    action: &str,
+    request: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let cancelled = || format!("{action} cancelled by user");
+    let abort_signal = runtime::current_tool_abort_signal();
+    if abort_signal
+        .as_ref()
+        .is_some_and(runtime::HookAbortSignal::is_aborted)
+    {
+        return Err(cancelled());
+    }
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to start the HTTP runtime: {error}"))?;
+    executor.block_on(async {
+        match abort_signal {
+            Some(signal) => tokio::select! {
+                biased;
+                result = request => result,
+                () = signal.aborted() => Err(cancelled()),
+            },
+            None => request.await,
+        }
+    })
 }
 
 fn normalize_fetch_url(url: &str) -> Result<String, String> {
@@ -8238,6 +8278,180 @@ printf 'pwsh:%s' "$1"
             )
             .into_bytes()
         }
+    }
+
+    /// A local HTTP server for one request: it answers with the headers and the start of a
+    /// 1 MB body, then stalls. It reports when the client hangs up, so a test can tell an
+    /// aborted request from one that is merely no longer waited for.
+    struct StallingHttpServer {
+        addr: SocketAddr,
+        accepted: std::sync::mpsc::Receiver<()>,
+        hung_up: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl StallingHttpServer {
+        fn spawn() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling server");
+            listener
+                .set_nonblocking(true)
+                .expect("set nonblocking listener");
+            let addr = listener.local_addr().expect("local addr");
+            let (accepted_tx, accepted) = std::sync::mpsc::channel();
+            let (hung_up_tx, hung_up) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = accepted_tx.send(());
+                            break stream;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("stalling server accept failed: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).expect("blocking stream");
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .expect("read timeout");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => return,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        Err(_) if std::time::Instant::now() < deadline => {}
+                        Err(_) => return,
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1000000\r\n\r\n<html><body>partial",
+                );
+                let _ = stream.flush();
+                while std::time::Instant::now() < deadline {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => {
+                            let _ = hung_up_tx.send(());
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => {
+                            let _ = hung_up_tx.send(());
+                            return;
+                        }
+                    }
+                }
+            });
+            Self {
+                addr,
+                accepted,
+                hung_up,
+            }
+        }
+    }
+
+    /// Aborts `signal` after `delay`, like a Ctrl-C arriving while a tool runs.
+    fn abort_after(signal: &runtime::HookAbortSignal, delay: Duration) -> thread::JoinHandle<()> {
+        let signal = signal.clone();
+        thread::spawn(move || {
+            thread::sleep(delay);
+            signal.abort();
+        })
+    }
+
+    #[test]
+    fn web_fetch_cancelled_mid_request_aborts_the_connection() {
+        let server = StallingHttpServer::spawn();
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let result = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool(
+                "WebFetch",
+                &json!({ "url": format!("http://{}/slow", server.addr), "prompt": "Summarize" }),
+            )
+        });
+        aborter.join().expect("aborter thread");
+
+        let error = result.expect_err("a cancelled WebFetch must fail");
+        assert_eq!(error, "WebFetch request cancelled by user");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "WebFetch took {:?} to stop",
+            started.elapsed()
+        );
+        server
+            .hung_up
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelling must close the connection, not leave the request running");
+    }
+
+    #[test]
+    fn web_search_cancelled_mid_request_aborts_the_connection() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = StallingHttpServer::spawn();
+        std::env::set_var(
+            "CLAWD_WEB_SEARCH_BASE_URL",
+            format!("http://{}/search", server.addr),
+        );
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let result = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool("WebSearch", &json!({ "query": "slow search" }))
+        });
+        std::env::remove_var("CLAWD_WEB_SEARCH_BASE_URL");
+        aborter.join().expect("aborter thread");
+
+        let error = result.expect_err("a cancelled WebSearch must fail");
+        assert_eq!(error, "WebSearch request cancelled by user");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "WebSearch took {:?} to stop",
+            started.elapsed()
+        );
+        server
+            .hung_up
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelling must close the connection, not leave the request running");
+    }
+
+    #[test]
+    fn web_fetch_of_an_already_cancelled_turn_never_connects() {
+        let server = StallingHttpServer::spawn();
+        let signal = runtime::HookAbortSignal::new();
+        signal.abort();
+
+        let error = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool(
+                "WebFetch",
+                &json!({ "url": format!("http://{}/never", server.addr), "prompt": "x" }),
+            )
+        })
+        .expect_err("a WebFetch of a cancelled turn must fail");
+
+        assert_eq!(error, "WebFetch request cancelled by user");
+        assert!(
+            server
+                .accepted
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "no connection may be opened for a cancelled turn"
+        );
     }
 
     #[test]
