@@ -227,10 +227,29 @@ pub fn metadata_for_model(model: &str) -> Option<ProviderMetadata> {
     None
 }
 
+/// Model families that only OpenAI serves: `gpt-*`, `chatgpt-*` and the o-series reasoning
+/// models (`o1`, `o3`, `o4` and their `-mini`/dated variants).
+fn is_openai_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model.starts_with("gpt-")
+        || model.starts_with("chatgpt-")
+        || ["o1", "o3", "o4"]
+            .iter()
+            .any(|family| model == *family || model.starts_with(&format!("{family}-")))
+}
+
+/// Picks the provider for `model`. Explicit families win first (`claude*` and the Anthropic
+/// aliases go to Anthropic, `grok*` to xAI). Known OpenAI models go to the OpenAI-compatible
+/// client when `OPENAI_API_KEY` is set, even if Anthropic credentials exist too. Anything else
+/// keeps the credential-based fallback order: Anthropic, OpenAI, xAI.
 #[must_use]
 pub fn detect_provider_kind(model: &str) -> ProviderKind {
     if let Some(metadata) = metadata_for_model(model) {
         return metadata.provider;
+    }
+    if is_openai_model(&resolve_model_alias(model)) && openai_compat::has_api_key("OPENAI_API_KEY")
+    {
+        return ProviderKind::OpenAi;
     }
     if anthropic::has_auth_from_env_or_saved().unwrap_or(false) {
         return ProviderKind::Anthropic;
@@ -362,6 +381,103 @@ mod tests {
             detect_provider_kind("claude-sonnet-4-6"),
             ProviderKind::Anthropic
         );
+    }
+
+    /// Sets or clears provider credentials for one test and restores them on drop. Points
+    /// `CLAW_CONFIG_HOME` at an empty directory so saved OAuth tokens are never consulted.
+    /// Hold `crate::test_env_lock()` while it is alive.
+    struct ProviderEnv {
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        config_home: std::path::PathBuf,
+    }
+
+    impl ProviderEnv {
+        fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let config_home = std::env::temp_dir().join(format!(
+                "api-provider-detect-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("time")
+                    .as_nanos()
+            ));
+            let mut previous = Vec::new();
+            let mut set = |key: &'static str, value: Option<&std::ffi::OsStr>| {
+                previous.push((key, std::env::var_os(key)));
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            };
+            set("CLAW_CONFIG_HOME", Some(config_home.as_os_str()));
+            for key in [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "OPENAI_API_KEY",
+                "XAI_API_KEY",
+            ] {
+                let value = vars
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .and_then(|(_, value)| *value);
+                set(key, value.map(std::ffi::OsStr::new));
+            }
+            Self {
+                previous,
+                config_home,
+            }
+        }
+    }
+
+    impl Drop for ProviderEnv {
+        fn drop(&mut self) {
+            for (key, value) in self.previous.drain(..).rev() {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.config_home);
+        }
+    }
+
+    #[test]
+    fn known_openai_models_route_to_openai_when_its_key_is_present() {
+        let _lock = crate::test_env_lock();
+        let _env = ProviderEnv::new(&[
+            ("ANTHROPIC_API_KEY", Some("anthropic-key")),
+            ("OPENAI_API_KEY", Some("openai-key")),
+        ]);
+
+        for model in [
+            "gpt-4o",
+            "gpt-4.1-mini",
+            "gpt-5",
+            "chatgpt-4o-latest",
+            "o1",
+            "o3-mini",
+            "o4-mini-2025-04-16",
+        ] {
+            assert_eq!(detect_provider_kind(model), ProviderKind::OpenAi, "{model}");
+        }
+        // Explicit families keep their provider, and unknown names keep the
+        // credential-based fallback.
+        assert_eq!(
+            detect_provider_kind("claude-sonnet-4-6"),
+            ProviderKind::Anthropic
+        );
+        assert_eq!(detect_provider_kind("sonnet"), ProviderKind::Anthropic);
+        assert_eq!(detect_provider_kind("grok-3"), ProviderKind::Xai);
+        assert_eq!(detect_provider_kind("llama-3.3-70b"), ProviderKind::Anthropic);
+        assert_eq!(detect_provider_kind("omni-model"), ProviderKind::Anthropic);
+    }
+
+    #[test]
+    fn openai_models_without_openai_key_keep_the_fallback_order() {
+        let _lock = crate::test_env_lock();
+        let _env = ProviderEnv::new(&[("ANTHROPIC_API_KEY", Some("anthropic-key"))]);
+
+        assert_eq!(detect_provider_kind("gpt-4o"), ProviderKind::Anthropic);
     }
 
     #[test]
