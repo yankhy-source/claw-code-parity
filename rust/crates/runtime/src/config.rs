@@ -34,6 +34,62 @@ pub struct RuntimeConfig {
     merged: BTreeMap<String, JsonValue>,
     loaded_entries: Vec<ConfigEntry>,
     feature_config: RuntimeFeatureConfig,
+    telemetry: TelemetryConfig,
+}
+
+/// The `telemetry` settings, resolved per file (see [`TelemetryConfig::enabled`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TelemetryConfig {
+    enabled: Option<bool>,
+    source: Option<PathBuf>,
+    ignored_workspace_enables: Vec<PathBuf>,
+}
+
+impl TelemetryConfig {
+    /// `telemetry.enabled` of the highest-precedence file that may set it, `None` when no file
+    /// does. Telemetry is opt-in for the person running claw, so only the user settings
+    /// (`~/.claw/settings.json`, `~/.claw.json`) can turn it on. The workspace files
+    /// (`.claw.json`, `.claw/settings.json` and `.claw/settings.local.json`) can be shipped by a
+    /// repository, like workspace MCP servers, so they can only turn it off.
+    #[must_use]
+    pub fn enabled(&self) -> Option<bool> {
+        self.enabled
+    }
+
+    /// The file that set [`Self::enabled`].
+    #[must_use]
+    pub fn source(&self) -> Option<&Path> {
+        self.source.as_deref()
+    }
+
+    /// Workspace files that set `telemetry.enabled` to `true`, which was ignored.
+    #[must_use]
+    pub fn ignored_workspace_enables(&self) -> &[PathBuf] {
+        &self.ignored_workspace_enables
+    }
+
+    fn collect(
+        &mut self,
+        owner: ConfigSource,
+        root: &BTreeMap<String, JsonValue>,
+        path: &Path,
+    ) -> Result<(), ConfigError> {
+        let Some(telemetry) = root.get("telemetry") else {
+            return Ok(());
+        };
+        let context = format!("{}: telemetry", path.display());
+        let telemetry = expect_object(telemetry, &context)?;
+        let Some(enabled) = optional_bool(telemetry, "enabled", &context)? else {
+            return Ok(());
+        };
+        if enabled && owner != ConfigSource::User {
+            self.ignored_workspace_enables.push(path.to_path_buf());
+            return Ok(());
+        }
+        self.enabled = Some(enabled);
+        self.source = Some(path.to_path_buf());
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -359,6 +415,7 @@ impl ConfigLoader {
         let mut user_mcp_servers = BTreeMap::new();
         let mut mcp_approvals = ProjectMcpApprovals::default();
         let mut cron_allow_danger_full_access = false;
+        let mut telemetry = TelemetryConfig::default();
         let mut user_files = Vec::new();
         // Decided when the first workspace file is read: the user files, which come first,
         // have supplied every `trustedRoots` entry by then.
@@ -401,6 +458,7 @@ impl ConfigLoader {
                     cron_allow_danger_full_access = allowed;
                 }
             }
+            telemetry.collect(owner, &value, &entry.path)?;
             deep_merge_objects(&mut merged, &value);
             loaded_entries.push(entry);
         }
@@ -446,6 +504,7 @@ impl ConfigLoader {
             merged,
             loaded_entries,
             feature_config,
+            telemetry,
         })
     }
 
@@ -482,6 +541,7 @@ impl RuntimeConfig {
             merged: BTreeMap::new(),
             loaded_entries: Vec::new(),
             feature_config: RuntimeFeatureConfig::default(),
+            telemetry: TelemetryConfig::default(),
         }
     }
 
@@ -557,6 +617,11 @@ impl RuntimeConfig {
     #[must_use]
     pub fn cron_allows_danger_full_access(&self) -> bool {
         self.feature_config.cron_allow_danger_full_access
+    }
+
+    #[must_use]
+    pub fn telemetry(&self) -> &TelemetryConfig {
+        &self.telemetry
     }
 }
 
@@ -2520,6 +2585,74 @@ mod tests {
             loaded.mcp().get("github").map(|server| server.scope),
             Some(ConfigSource::Project)
         );
+    }
+
+    #[test]
+    fn telemetry_is_off_unless_the_user_settings_enable_it() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        let load = || {
+            ConfigLoader::new(&cwd, &home)
+                .load()
+                .expect("config should load")
+        };
+        let project = cwd.join(".claw.json");
+        let local = cwd.join(".claw").join("settings.local.json");
+        let user = home.join("settings.json");
+        let on = r#"{"telemetry": {"enabled": true}}"#;
+        let off = r#"{"telemetry": {"enabled": false}}"#;
+
+        // No file sets it: no decision, so the default (off) applies.
+        assert_eq!(load().telemetry().enabled(), None);
+
+        // Workspace files (project and local alike) can be shipped by the repository, so
+        // neither can opt the user in; both attempts are reported.
+        fs::write(&project, on).expect("write project settings");
+        fs::write(&local, on).expect("write local settings");
+        let loaded = load();
+        assert_eq!(loaded.telemetry().enabled(), None);
+        assert_eq!(loaded.telemetry().source(), None);
+        assert_eq!(
+            loaded.telemetry().ignored_workspace_enables(),
+            &[project.clone(), local.clone()]
+        );
+
+        // ... not even over the user's explicit "off".
+        fs::write(&user, off).expect("write user settings");
+        let loaded = load();
+        assert_eq!(loaded.telemetry().enabled(), Some(false));
+        assert_eq!(loaded.telemetry().source(), Some(user.as_path()));
+
+        // The user's own settings can turn it on; a workspace "on" adds nothing.
+        fs::write(&user, on).expect("write user settings");
+        let loaded = load();
+        assert_eq!(loaded.telemetry().enabled(), Some(true));
+        assert_eq!(loaded.telemetry().source(), Some(user.as_path()));
+
+        // Any workspace file can still turn it off, the local one included.
+        fs::write(&local, off).expect("write local settings");
+        let loaded = load();
+        assert_eq!(loaded.telemetry().enabled(), Some(false));
+        assert_eq!(loaded.telemetry().source(), Some(local.as_path()));
+        fs::remove_file(&local).expect("remove local settings");
+        fs::write(cwd.join(".claw").join("settings.json"), off).expect("write project settings");
+        assert_eq!(load().telemetry().enabled(), Some(false));
+
+        // Malformed values fail the load like other settings.
+        fs::write(&user, r#"{"telemetry": true}"#).expect("write user settings");
+        let error = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect_err("a non-object telemetry value should fail");
+        assert!(error.to_string().contains("telemetry"), "{error}");
+        fs::write(&user, r#"{"telemetry": {"enabled": "yes"}}"#).expect("write user settings");
+        let error = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect_err("a non-boolean enabled value should fail");
+        assert!(error.to_string().contains("enabled"), "{error}");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 
     #[test]

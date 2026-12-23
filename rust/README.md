@@ -115,6 +115,7 @@ Primary artifacts:
 | CLAUDE.md / project memory | ✅ |
 | Durable cross-session memory (MemoryRecall / MemoryWrite, `/memory`) | ✅ |
 | Scheduled prompts (CronCreate / CronList / CronDelete, `claw cron run-due`) | ✅ (driven by system cron, launchd or systemd) |
+| Opt-in local session telemetry (`/telemetry`, `claw telemetry status`) | ✅ |
 | Config file hierarchy (`.claw.json`, `.claw/settings.json`, `.claw/settings.local.json`) | ✅ |
 | Permission system | ✅ |
 | MCP server lifecycle | ✅ |
@@ -223,6 +224,66 @@ Persistent=true
 WantedBy=timers.target
 ```
 
+## Session Telemetry
+
+Claw can record a local, metadata-only trace of each session. It is **off by default** and nothing
+is sent anywhere: the trace is a file on your machine.
+
+- **Turn it on** with `"telemetry": {"enabled": true}` in your user settings
+  (`~/.claw/settings.json`, `~/.claw.json`), or with `CLAW_TELEMETRY=1` (`1`/`true`/`yes`/`on`;
+  `0`/`false`/`no`/`off` turns it off and overrides the settings; other values are ignored). The
+  workspace files (`.claw.json`, `.claw/settings.json` and `.claw/settings.local.json`) can come
+  from the repository, so they can turn telemetry off but not on; such an attempt is shown in
+  `/telemetry`. Settings that fail to load keep it off (unless `CLAW_TELEMETRY` turns it on), and
+  `/telemetry` shows the error.
+- **`CLAW_DISABLE_TELEMETRY=1` always turns it off** (any non-empty value except
+  `0`/`false`/`no`/`off`), whatever the settings and `CLAW_TELEMETRY` say.
+- **Where:** `$CLAW_CONFIG_HOME/telemetry/<session-id>.jsonl` (default
+  `~/.claw/telemetry/`), one file per session. The directory is kept at mode `0700` and the files
+  at `0600`; an existing directory or file that others can read is tightened. A file is rotated when the next line would take it past 4 MiB: the active
+  file becomes `<session-id>.jsonl.1`, older ones shift to `.2`, and only 2 rotated files are kept.
+- **Never blocks or fails a turn:** lines are handed to a background writer through a bounded
+  queue; if it falls behind, events are dropped (and counted in `/telemetry`). If the file cannot
+  be written, one `warning: telemetry: could not write …` line goes to stderr and later errors are
+  silent. Quitting with a second Ctrl-C during a turn exits at once, so that session's file may
+  lack its last events and `session_ended`.
+- **`/telemetry`** in the REPL (or `/telemetry` with `--resume`), and `claw telemetry status`
+  outside it, show whether telemetry is on and why, the directory, this session's file and its
+  size, and how to turn it on or off. Settings changes apply from the next turn: turning
+  telemetry off ends the recording (`session_ended`), turning it on starts a new one.
+- **What is recorded:** the turns of the REPL and of `claw prompt`, plus `/compact` and session
+  switches (`/clear`, `/resume`, `/session`) in the REPL. Commands run with `--resume` are not
+  recorded (a `/compact` there leaves no `session_compacted` event), and neither are HTTP-level
+  events.
+
+Each line is one JSON object:
+`{"type":"session_trace","session_id":"…","sequence":N,"name":"…","timestamp_ms":N,"attributes":{…}}`
+(`attributes` is left out when empty). Each recording of a session starts with `session_started`
+and numbers its events from `sequence` 0, and it is appended to the session's file. A session
+recorded again later (resumed, or telemetry turned off and on) therefore holds several
+recordings, each numbered from 0: order events by their position in the files (`.2`, then `.1`,
+then the active file), not by `sequence` alone. These are the only events and the only
+attributes written; anything else is dropped before it reaches the file:
+
+| Event | Attributes |
+|-------|------------|
+| `session_started` | `model`, `cli_version`, `message_count` |
+| `session_ended` | `duration_ms`, `turns` |
+| `turn_started` | none |
+| `assistant_iteration_completed` | `iteration`, `duration_ms` (model request), `assistant_blocks`, `pending_tool_use_count`, `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` |
+| `tool_execution_started` | `iteration`, `tool_name` |
+| `tool_execution_finished` | `iteration`, `tool_name`, `outcome` (`success`, `error`, `denied`, `cancelled`), `is_error`, `duration_ms` (only for tools that ran) |
+| `turn_completed` | `iterations`, `duration_ms`, `assistant_messages`, `tool_results`, `prompt_cache_events`, and this turn's `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` |
+| `turn_failed` | `iteration`, `duration_ms`, `error_kind` (`api_request`, `invalid_response`, `max_iterations`, `cancelled`, `session_write`), `cancelled` |
+| `session_compacted` | `trigger` (`auto` or `manual`), `removed_message_count`, `context_input_tokens` (auto only) |
+
+Text attributes (`model`, `cli_version`, `tool_name`, `outcome`, `error_kind`, `trigger`) are kept
+only if they look like a label (letters, digits and `_-.:/@`, at most 128 characters) and are
+written as `invalid` otherwise. The model chooses the tool name of each tool call, so `tool_name`
+is written only for a tool claw has (built-in, plugin or MCP); any other name, which could be a
+path or a token, is written as `unknown`. Telemetry **never** records prompts, assistant text, tool
+inputs or outputs, file names or contents, error messages, secrets, or environment values.
+
 ## Model Aliases
 
 Short names resolve to the latest model versions:
@@ -254,6 +315,7 @@ Commands:
   cron [list]        List this project's cron entries
   cron approve       Approve cron entries to run on this machine (<id>... or --all)
   cron run-due       Run due, approved cron entries once (--dry-run, --now TIME, --timeout)
+  telemetry [status] Show whether local session telemetry is on and where it is written
   doctor             Check environment health
   self-update        Update to latest version
 ```
@@ -273,6 +335,7 @@ Tab completion now expands not just slash command names, but also common workflo
 | `/permissions` | Show or switch permission mode |
 | `/config [section]` | Show config (env, hooks, model) |
 | `/memory [list\|search <q>\|add <note>\|forget <id>]` | Show instruction files and durable memory; add, search, or forget notes |
+| `/telemetry [status]` | Show whether local session telemetry is on, why, and where this session's file is |
 | `/diff` | Show git diff |
 | `/export [path]` | Export conversation |
 | `/session [id]` | Resume a previous session |

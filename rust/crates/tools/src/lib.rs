@@ -302,6 +302,17 @@ impl GlobalToolRegistry {
         self.runtime_tools.iter().any(|tool| tool.name == name)
     }
 
+    /// Whether `name` is a built-in, plugin or runtime (MCP) tool of this registry.
+    #[must_use]
+    pub fn has_tool(&self, name: &str) -> bool {
+        mvp_tool_specs().iter().any(|spec| spec.name == name)
+            || self
+                .plugin_tools
+                .iter()
+                .any(|tool| tool.definition().name == name)
+            || self.has_runtime_tool(name)
+    }
+
     #[must_use]
     pub fn search(
         &self,
@@ -3873,6 +3884,10 @@ impl ToolExecutor for SubagentToolExecutor {
         execute_tool_with_enforcer(self.enforcer.as_ref(), tool_name, &value)
             .map_err(ToolError::new)
     }
+
+    fn is_known_tool(&self, tool_name: &str) -> bool {
+        self.allowed_tools.contains(tool_name)
+    }
 }
 
 fn tool_specs_for_allowed_tools(allowed_tools: Option<&BTreeSet<String>>) -> Vec<ToolSpec> {
@@ -6020,6 +6035,14 @@ mod tests {
         let output = serde_json::to_value(search).expect("search output should serialize");
         assert_eq!(output["matches"][0], "mcp__demo__echo");
         assert_eq!(output["pending_mcp_servers"][0], "pending-server");
+
+        // Built-in and runtime tools are known; a name the model made up is not.
+        for known in ["read_file", "ToolSearch", "MCP", "mcp__demo__echo"] {
+            assert!(registry.has_tool(known), "{known}");
+        }
+        for unknown in ["mcp__demo__other", "/home/alice/secret.txt", ""] {
+            assert!(!registry.has_tool(unknown), "{unknown}");
+        }
     }
 
     #[test]

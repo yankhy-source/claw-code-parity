@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use telemetry::SessionTracer;
@@ -54,7 +55,17 @@ pub trait ApiClient {
 
 pub trait ToolExecutor {
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError>;
+
+    /// Whether `tool_name` names a tool this executor has. The name in a tool use comes from the
+    /// model and can be anything (a path, a token), so the session trace records it only when
+    /// this is `true` and writes [`UNKNOWN_TOOL_NAME`] otherwise. The default knows no tool.
+    fn is_known_tool(&self, _tool_name: &str) -> bool {
+        false
+    }
 }
+
+/// Recorded in the session trace in place of a tool name the executor does not know.
+pub const UNKNOWN_TOOL_NAME: &str = "unknown";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError {
@@ -316,16 +327,20 @@ where
         mut prompter: Option<&mut dyn PermissionPrompter>,
     ) -> Result<TurnSummary, RuntimeError> {
         let user_input = user_input.into();
-        self.record_turn_started(&user_input);
-        self.session
-            .push_user_text(user_input)
-            .map_err(|error| RuntimeError::new(error.to_string()))?;
+        let turn_started = Instant::now();
+        self.record_turn_started();
+        if let Err(error) = self.session.push_user_text(user_input) {
+            let error = RuntimeError::new(error.to_string());
+            self.record_turn_failed(0, "session_write", &error, turn_started);
+            return Err(error);
+        }
 
         let mut assistant_messages = Vec::new();
         let mut tool_results = Vec::new();
         let mut prompt_cache_events = Vec::new();
         let mut iterations = 0;
         let mut auto_compaction = None;
+        let mut turn_usage = TokenUsage::default();
 
         loop {
             iterations += 1;
@@ -333,14 +348,14 @@ where
             // session is consistent, every tool use already has its result.
             if self.hook_abort_signal.is_aborted() {
                 let error = RuntimeError::cancelled();
-                self.record_turn_failed(iterations, &error);
+                self.record_turn_failed(iterations, "cancelled", &error, turn_started);
                 return Err(error);
             }
             if iterations > self.max_iterations {
                 let error = RuntimeError::new(
                     "conversation loop exceeded the maximum number of iterations",
                 );
-                self.record_turn_failed(iterations, &error);
+                self.record_turn_failed(iterations, "max_iterations", &error, turn_started);
                 return Err(error);
             }
 
@@ -350,10 +365,16 @@ where
                 system_prompt: self.system_prompt.clone(),
                 messages: self.session.messages.clone(),
             };
+            let request_started = Instant::now();
             let events = match self.api_client.stream(request) {
                 Ok(events) => events,
                 Err(error) => {
-                    self.record_turn_failed(iterations, &error);
+                    let error_kind = if error.is_cancelled() {
+                        "cancelled"
+                    } else {
+                        "api_request"
+                    };
+                    self.record_turn_failed(iterations, error_kind, &error, turn_started);
                     return Err(error);
                 }
             };
@@ -361,12 +382,19 @@ where
                 match build_assistant_message(events) {
                     Ok(result) => result,
                     Err(error) => {
-                        self.record_turn_failed(iterations, &error);
+                        self.record_turn_failed(
+                            iterations,
+                            "invalid_response",
+                            &error,
+                            turn_started,
+                        );
                         return Err(error);
                     }
                 };
+            let request_duration = request_started.elapsed();
             if let Some(usage) = usage {
                 self.usage_tracker.record(usage);
+                turn_usage = turn_usage.saturating_add(usage);
             }
             prompt_cache_events.extend(turn_prompt_cache_events);
             let pending_tool_uses = assistant_message
@@ -383,11 +411,15 @@ where
                 iterations,
                 &assistant_message,
                 pending_tool_uses.len(),
+                usage,
+                request_duration,
             );
 
-            self.session
-                .push_message(assistant_message.clone())
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+            if let Err(error) = self.session.push_message(assistant_message.clone()) {
+                let error = RuntimeError::new(error.to_string());
+                self.record_turn_failed(iterations, "session_write", &error, turn_started);
+                return Err(error);
+            }
             assistant_messages.push(assistant_message);
 
             if pending_tool_uses.is_empty() {
@@ -404,9 +436,14 @@ where
                         true,
                     );
                     if let Err(error) = self.session.push_message(result_message.clone()) {
-                        return Err(self.fail_tool_loop(iterations, result_message, &error));
+                        return Err(self.fail_tool_loop(
+                            iterations,
+                            result_message,
+                            &error,
+                            turn_started,
+                        ));
                     }
-                    self.record_tool_finished(iterations, &result_message);
+                    self.record_tool_finished(iterations, &result_message, "cancelled", None);
                     tool_results.push(result_message);
                     continue;
                 }
@@ -456,19 +493,22 @@ where
                     )
                 };
 
-                let result_message = match permission_outcome {
+                let (result_message, outcome, tool_duration) = match permission_outcome {
                     // Ctrl-C while the hook or the permission prompt waited: a later "yes" must
                     // not start the tool.
-                    PermissionOutcome::Allow if self.hook_abort_signal.is_aborted() => {
+                    PermissionOutcome::Allow if self.hook_abort_signal.is_aborted() => (
                         ConversationMessage::tool_result(
                             tool_use_id,
                             tool_name,
                             TOOL_CANCELLED_MESSAGE.to_string(),
                             true,
-                        )
-                    }
+                        ),
+                        "cancelled",
+                        None,
+                    ),
                     PermissionOutcome::Allow => {
                         self.record_tool_started(iterations, &tool_name);
+                        let tool_started = Instant::now();
                         let tool_executor = &mut self.tool_executor;
                         let (mut output, mut is_error) =
                             match with_tool_abort_signal(&self.hook_abort_signal, || {
@@ -477,6 +517,7 @@ where
                                 Ok(output) => (output, false),
                                 Err(error) => (error.to_string(), true),
                             };
+                        let tool_duration = tool_started.elapsed();
                         output = merge_hook_feedback(pre_hook_result.messages(), output, false);
 
                         let post_hook_result = if is_error {
@@ -507,19 +548,37 @@ where
                                 || post_hook_result.is_cancelled(),
                         );
 
-                        ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
+                        (
+                            ConversationMessage::tool_result(
+                                tool_use_id,
+                                tool_name,
+                                output,
+                                is_error,
+                            ),
+                            if is_error { "error" } else { "success" },
+                            Some(tool_duration),
+                        )
                     }
-                    PermissionOutcome::Deny { reason } => ConversationMessage::tool_result(
-                        tool_use_id,
-                        tool_name,
-                        merge_hook_feedback(pre_hook_result.messages(), reason, true),
-                        true,
+                    PermissionOutcome::Deny { reason } => (
+                        ConversationMessage::tool_result(
+                            tool_use_id,
+                            tool_name,
+                            merge_hook_feedback(pre_hook_result.messages(), reason, true),
+                            true,
+                        ),
+                        "denied",
+                        None,
                     ),
                 };
                 if let Err(error) = self.session.push_message(result_message.clone()) {
-                    return Err(self.fail_tool_loop(iterations, result_message, &error));
+                    return Err(self.fail_tool_loop(
+                        iterations,
+                        result_message,
+                        &error,
+                        turn_started,
+                    ));
                 }
-                self.record_tool_finished(iterations, &result_message);
+                self.record_tool_finished(iterations, &result_message, outcome, tool_duration);
                 tool_results.push(result_message);
             }
         }
@@ -534,7 +593,7 @@ where
             usage: self.usage_tracker.cumulative_usage(),
             auto_compaction,
         };
-        self.record_turn_completed(&summary);
+        self.record_turn_completed(&summary, turn_usage, turn_started.elapsed());
 
         Ok(summary)
     }
@@ -548,11 +607,12 @@ where
         iterations: usize,
         result_message: ConversationMessage,
         error: &SessionError,
+        turn_started: Instant,
     ) -> RuntimeError {
         self.session.messages.push(result_message);
         answer_unanswered_tool_uses(&mut self.session.messages, TOOL_NOT_RUN_MESSAGE);
         let error = RuntimeError::new(error.to_string());
-        self.record_turn_failed(iterations, &error);
+        self.record_turn_failed(iterations, "session_write", &error, turn_started);
         error
     }
 
@@ -589,12 +649,12 @@ where
     fn maybe_auto_compact(&mut self) -> Option<AutoCompactionEvent> {
         // Every request resends the whole conversation, so the latest request's prompt size is
         // the current context size; the sum over all requests grows quadratically instead.
+        let context_input_tokens = self
+            .usage_tracker
+            .current_turn_usage()
+            .context_input_tokens();
         if self.usage_tracker.turns() == self.auto_compaction_usage_mark
-            || self
-                .usage_tracker
-                .current_turn_usage()
-                .context_input_tokens()
-                < self.auto_compaction_input_tokens_threshold
+            || context_input_tokens < self.auto_compaction_input_tokens_threshold
         {
             return None;
         }
@@ -613,22 +673,21 @@ where
 
         self.session = result.compacted_session;
         self.auto_compaction_usage_mark = self.usage_tracker.turns();
+        self.record_auto_compaction(result.removed_message_count, context_input_tokens);
         Some(AutoCompactionEvent {
             removed_message_count: result.removed_message_count,
         })
     }
 
-    fn record_turn_started(&self, user_input: &str) {
+    // The session trace carries metadata only: never the prompt, the assistant's text, tool
+    // inputs or outputs, or error messages, which can all hold file contents or secrets. Errors
+    // are recorded as a fixed `error_kind` label instead.
+
+    fn record_turn_started(&self) {
         let Some(session_tracer) = &self.session_tracer else {
             return;
         };
-
-        let mut attributes = Map::new();
-        attributes.insert(
-            "user_input".to_string(),
-            Value::String(user_input.to_string()),
-        );
-        session_tracer.record("turn_started", attributes);
+        session_tracer.record("turn_started", Map::new());
     }
 
     fn record_assistant_iteration(
@@ -636,6 +695,8 @@ where
         iteration: usize,
         assistant_message: &ConversationMessage,
         pending_tool_use_count: usize,
+        usage: Option<TokenUsage>,
+        request_duration: Duration,
     ) {
         let Some(session_tracer) = &self.session_tracer else {
             return;
@@ -644,6 +705,10 @@ where
         let mut attributes = Map::new();
         attributes.insert("iteration".to_string(), Value::from(iteration as u64));
         attributes.insert(
+            "duration_ms".to_string(),
+            duration_ms_value(request_duration),
+        );
+        attributes.insert(
             "assistant_blocks".to_string(),
             Value::from(assistant_message.blocks.len() as u64),
         );
@@ -651,7 +716,20 @@ where
             "pending_tool_use_count".to_string(),
             Value::from(pending_tool_use_count as u64),
         );
+        if let Some(usage) = usage {
+            insert_token_usage(&mut attributes, usage);
+        }
         session_tracer.record("assistant_iteration_completed", attributes);
+    }
+
+    /// The name the trace records for `tool_name`: itself for a tool the executor has,
+    /// [`UNKNOWN_TOOL_NAME`] for a name the model made up.
+    fn traced_tool_name(&self, tool_name: &str) -> Value {
+        Value::from(if self.tool_executor.is_known_tool(tool_name) {
+            tool_name
+        } else {
+            UNKNOWN_TOOL_NAME
+        })
     }
 
     fn record_tool_started(&self, iteration: usize, tool_name: &str) {
@@ -661,14 +739,19 @@ where
 
         let mut attributes = Map::new();
         attributes.insert("iteration".to_string(), Value::from(iteration as u64));
-        attributes.insert(
-            "tool_name".to_string(),
-            Value::String(tool_name.to_string()),
-        );
+        attributes.insert("tool_name".to_string(), self.traced_tool_name(tool_name));
         session_tracer.record("tool_execution_started", attributes);
     }
 
-    fn record_tool_finished(&self, iteration: usize, result_message: &ConversationMessage) {
+    /// `outcome` is `success`, `error`, `denied` or `cancelled`; `duration` is the tool call's
+    /// own run time (hooks excluded) and only set when the tool ran.
+    fn record_tool_finished(
+        &self,
+        iteration: usize,
+        result_message: &ConversationMessage,
+        outcome: &'static str,
+        duration: Option<Duration>,
+    ) {
         let Some(session_tracer) = &self.session_tracer else {
             return;
         };
@@ -684,12 +767,21 @@ where
 
         let mut attributes = Map::new();
         attributes.insert("iteration".to_string(), Value::from(iteration as u64));
-        attributes.insert("tool_name".to_string(), Value::String(tool_name.clone()));
+        attributes.insert("tool_name".to_string(), self.traced_tool_name(tool_name));
+        attributes.insert("outcome".to_string(), Value::from(outcome));
         attributes.insert("is_error".to_string(), Value::Bool(*is_error));
+        if let Some(duration) = duration {
+            attributes.insert("duration_ms".to_string(), duration_ms_value(duration));
+        }
         session_tracer.record("tool_execution_finished", attributes);
     }
 
-    fn record_turn_completed(&self, summary: &TurnSummary) {
+    fn record_turn_completed(
+        &self,
+        summary: &TurnSummary,
+        turn_usage: TokenUsage,
+        duration: Duration,
+    ) {
         let Some(session_tracer) = &self.session_tracer else {
             return;
         };
@@ -699,6 +791,7 @@ where
             "iterations".to_string(),
             Value::from(summary.iterations as u64),
         );
+        attributes.insert("duration_ms".to_string(), duration_ms_value(duration));
         attributes.insert(
             "assistant_messages".to_string(),
             Value::from(summary.assistant_messages.len() as u64),
@@ -711,19 +804,71 @@ where
             "prompt_cache_events".to_string(),
             Value::from(summary.prompt_cache_events.len() as u64),
         );
+        insert_token_usage(&mut attributes, turn_usage);
         session_tracer.record("turn_completed", attributes);
     }
 
-    fn record_turn_failed(&self, iteration: usize, error: &RuntimeError) {
+    /// `error_kind` is one of `cancelled`, `max_iterations`, `api_request`, `invalid_response`
+    /// or `session_write`; the error's message is not recorded.
+    fn record_turn_failed(
+        &self,
+        iteration: usize,
+        error_kind: &'static str,
+        error: &RuntimeError,
+        turn_started: Instant,
+    ) {
         let Some(session_tracer) = &self.session_tracer else {
             return;
         };
 
         let mut attributes = Map::new();
         attributes.insert("iteration".to_string(), Value::from(iteration as u64));
-        attributes.insert("error".to_string(), Value::String(error.to_string()));
+        attributes.insert(
+            "duration_ms".to_string(),
+            duration_ms_value(turn_started.elapsed()),
+        );
+        attributes.insert("error_kind".to_string(), Value::from(error_kind));
+        attributes.insert("cancelled".to_string(), Value::Bool(error.is_cancelled()));
         session_tracer.record("turn_failed", attributes);
     }
+
+    fn record_auto_compaction(&self, removed_message_count: usize, context_input_tokens: u32) {
+        let Some(session_tracer) = &self.session_tracer else {
+            return;
+        };
+
+        let mut attributes = Map::new();
+        attributes.insert("trigger".to_string(), Value::from("auto"));
+        attributes.insert(
+            "removed_message_count".to_string(),
+            Value::from(removed_message_count as u64),
+        );
+        attributes.insert(
+            "context_input_tokens".to_string(),
+            Value::from(context_input_tokens),
+        );
+        session_tracer.record("session_compacted", attributes);
+    }
+}
+
+fn duration_ms_value(duration: Duration) -> Value {
+    Value::from(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn insert_token_usage(attributes: &mut Map<String, Value>, usage: TokenUsage) {
+    attributes.insert("input_tokens".to_string(), Value::from(usage.input_tokens));
+    attributes.insert(
+        "output_tokens".to_string(),
+        Value::from(usage.output_tokens),
+    );
+    attributes.insert(
+        "cache_creation_input_tokens".to_string(),
+        Value::from(usage.cache_creation_input_tokens),
+    );
+    attributes.insert(
+        "cache_read_input_tokens".to_string(),
+        Value::from(usage.cache_read_input_tokens),
+    );
 }
 
 fn merge_auto_compaction(
@@ -897,6 +1042,10 @@ impl ToolExecutor for StaticToolExecutor {
             .get_mut(tool_name)
             .ok_or_else(|| ToolError::new(format!("unknown tool: {tool_name}")))?(input)
     }
+
+    fn is_known_tool(&self, tool_name: &str) -> bool {
+        self.handlers.contains_key(tool_name)
+    }
 }
 
 #[cfg(test)]
@@ -920,7 +1069,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use telemetry::{MemoryTelemetrySink, SessionTracer, TelemetryEvent};
+    use telemetry::{
+        FileSinkLimits, FileTelemetrySink, MemoryTelemetrySink, SessionTraceRecord, SessionTracer,
+        TelemetryEvent,
+    };
 
     struct ScriptedApiClient {
         call_count: usize,
@@ -1234,6 +1386,23 @@ mod tests {
         ));
     }
 
+    fn trace_records(sink: &MemoryTelemetrySink) -> Vec<SessionTraceRecord> {
+        sink.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                TelemetryEvent::SessionTrace(trace) => Some(trace),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn trace_named<'a>(records: &'a [SessionTraceRecord], name: &str) -> &'a SessionTraceRecord {
+        records
+            .iter()
+            .find(|record| record.name == name)
+            .unwrap_or_else(|| panic!("no {name} record in {records:#?}"))
+    }
+
     #[test]
     fn records_runtime_session_trace_events() {
         let sink = Arc::new(MemoryTelemetrySink::default());
@@ -1251,20 +1420,389 @@ mod tests {
             .run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce))
             .expect("conversation loop should succeed");
 
-        let events = sink.events();
-        let trace_names = events
+        let records = trace_records(&sink);
+        let trace_names = records
             .iter()
-            .filter_map(|event| match event {
-                TelemetryEvent::SessionTrace(trace) => Some(trace.name.as_str()),
-                _ => None,
-            })
+            .map(|trace| trace.name.as_str())
             .collect::<Vec<_>>();
+        assert_eq!(
+            trace_names,
+            [
+                "turn_started",
+                "assistant_iteration_completed",
+                "tool_execution_started",
+                "tool_execution_finished",
+                "assistant_iteration_completed",
+                "turn_completed",
+            ]
+        );
+    }
 
-        assert!(trace_names.contains(&"turn_started"));
-        assert!(trace_names.contains(&"assistant_iteration_completed"));
-        assert!(trace_names.contains(&"tool_execution_started"));
-        assert!(trace_names.contains(&"tool_execution_finished"));
-        assert!(trace_names.contains(&"turn_completed"));
+    #[test]
+    fn session_trace_records_timings_tool_outcomes_and_token_usage() {
+        let sink = Arc::new(MemoryTelemetrySink::default());
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ScriptedApiClient { call_count: 0 },
+            StaticToolExecutor::new().register("add", |_input| Ok("4".to_string())),
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+        )
+        .with_session_tracer(SessionTracer::new("session-fields", sink.clone()));
+
+        runtime
+            .run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce))
+            .expect("conversation loop should succeed");
+
+        let records = trace_records(&sink);
+        // The prompt is not part of the trace.
+        assert!(trace_named(&records, "turn_started").attributes.is_empty());
+
+        let first_request = trace_named(&records, "assistant_iteration_completed");
+        assert_eq!(first_request.attributes["iteration"], 1);
+        assert_eq!(first_request.attributes["input_tokens"], 20);
+        assert_eq!(first_request.attributes["output_tokens"], 6);
+        assert_eq!(first_request.attributes["cache_creation_input_tokens"], 1);
+        assert_eq!(first_request.attributes["cache_read_input_tokens"], 2);
+        assert!(first_request.attributes["duration_ms"].is_u64());
+
+        let tool = trace_named(&records, "tool_execution_finished");
+        assert_eq!(tool.attributes["tool_name"], "add");
+        assert_eq!(tool.attributes["outcome"], "success");
+        assert_eq!(tool.attributes["is_error"], false);
+        assert!(tool.attributes["duration_ms"].is_u64());
+
+        let turn = trace_named(&records, "turn_completed");
+        assert_eq!(turn.attributes["iterations"], 2);
+        assert!(turn.attributes["duration_ms"].is_u64());
+        // This turn's usage: the sum of its two requests.
+        assert_eq!(turn.attributes["input_tokens"], 44);
+        assert_eq!(turn.attributes["output_tokens"], 10);
+        assert_eq!(turn.attributes["cache_creation_input_tokens"], 2);
+        assert_eq!(turn.attributes["cache_read_input_tokens"], 5);
+    }
+
+    #[test]
+    fn session_trace_records_denied_tools_and_failure_kinds_without_messages() {
+        struct RejectPrompter;
+        impl PermissionPrompter for RejectPrompter {
+            fn decide(&mut self, _request: &PermissionRequest) -> PermissionPromptDecision {
+                PermissionPromptDecision::Deny {
+                    reason: "not now".to_string(),
+                }
+            }
+        }
+        /// Asks for a tool, then fails the follow-up request.
+        struct ToolThenFailure {
+            calls: usize,
+        }
+        impl ApiClient for ToolThenFailure {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    return Ok(vec![
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "blocked".to_string(),
+                            input: "{}".to_string(),
+                        },
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                Err(RuntimeError::new(
+                    "api returned 401: invalid x-api-key sk-ant-leaked-key",
+                ))
+            }
+        }
+
+        let sink = Arc::new(MemoryTelemetrySink::default());
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ToolThenFailure { calls: 0 },
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+        )
+        .with_session_tracer(SessionTracer::new("session-failure", sink.clone()));
+
+        runtime
+            .run_turn("use the tool", Some(&mut RejectPrompter))
+            .expect_err("the second request fails");
+
+        let records = trace_records(&sink);
+        let tool = trace_named(&records, "tool_execution_finished");
+        assert_eq!(tool.attributes["outcome"], "denied");
+        assert_eq!(tool.attributes["is_error"], true);
+        assert!(tool.attributes.get("duration_ms").is_none());
+        let failed = trace_named(&records, "turn_failed");
+        assert_eq!(failed.attributes["error_kind"], "api_request");
+        assert_eq!(failed.attributes["cancelled"], false);
+        assert_eq!(failed.attributes["iteration"], 2);
+        assert!(failed.attributes.get("error").is_none());
+        assert!(!format!("{records:?}").contains("sk-ant-leaked-key"));
+    }
+
+    #[test]
+    fn session_trace_records_auto_compaction() {
+        struct LargeContextApi;
+        impl ApiClient for LargeContextApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                Ok(vec![
+                    AssistantEvent::TextDelta("done".to_string()),
+                    AssistantEvent::Usage(input_usage(120_000)),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let sink = Arc::new(MemoryTelemetrySink::default());
+        let mut runtime = ConversationRuntime::new(
+            seeded_session(),
+            LargeContextApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(100_000)
+        .with_session_tracer(SessionTracer::new("session-compact", sink.clone()));
+
+        runtime
+            .run_turn("trigger", None)
+            .expect("turn should succeed");
+
+        let records = trace_records(&sink);
+        let compacted = trace_named(&records, "session_compacted");
+        assert_eq!(compacted.attributes["trigger"], "auto");
+        assert_eq!(compacted.attributes["removed_message_count"], 2);
+        assert_eq!(compacted.attributes["context_input_tokens"], 120_000);
+    }
+
+    /// Secrets in the prompt, a tool's input and output, the assistant's text and an error
+    /// message go through two real turns; none of them may reach the telemetry file.
+    #[test]
+    fn telemetry_file_never_receives_prompt_tool_or_error_text() {
+        const SECRETS: &[&str] = &[
+            "PROMPT-SECRET-sk-ant-api03-prompt",
+            "TOOL-INPUT-SECRET-/home/me/.ssh/id_ed25519",
+            "TOOL-OUTPUT-SECRET-AKIAIOSFODNN7EXAMPLE",
+            "ASSISTANT-SECRET-hunter2",
+            "ERROR-SECRET-sk-ant-api03-error",
+        ];
+        struct SecretApi {
+            calls: usize,
+        }
+        impl ApiClient for SecretApi {
+            fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                match self.calls {
+                    1 => Ok(vec![
+                        AssistantEvent::TextDelta(format!("Reading {}", SECRETS[3])),
+                        AssistantEvent::ToolUse {
+                            id: "tool-1".to_string(),
+                            name: "read_secret".to_string(),
+                            input: format!("{{\"path\":\"{}\"}}", SECRETS[1]),
+                        },
+                        AssistantEvent::Usage(input_usage(10)),
+                        AssistantEvent::MessageStop,
+                    ]),
+                    2 => {
+                        assert_eq!(
+                            request.messages.last().map(|m| m.role),
+                            Some(MessageRole::Tool)
+                        );
+                        Ok(vec![
+                            AssistantEvent::TextDelta(format!("It says {}", SECRETS[2])),
+                            AssistantEvent::Usage(input_usage(20)),
+                            AssistantEvent::MessageStop,
+                        ])
+                    }
+                    _ => Err(RuntimeError::new(format!("request failed: {}", SECRETS[4]))),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "runtime-telemetry-redaction-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let path = dir.join("session-redaction.jsonl");
+        let sink = Arc::new(FileTelemetrySink::new(&path));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            SecretApi { calls: 0 },
+            StaticToolExecutor::new().register("read_secret", |_input| {
+                Ok(format!("contents: {}", SECRETS[2]))
+            }),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_session_tracer(SessionTracer::new("session-redaction", sink.clone()));
+
+        runtime
+            .run_turn(format!("my key is {}", SECRETS[0]), None)
+            .expect("first turn succeeds");
+        runtime
+            .run_turn(format!("again {}", SECRETS[0]), None)
+            .expect_err("second turn fails");
+        drop(runtime);
+        assert!(sink.flush(std::time::Duration::from_secs(5)));
+
+        let text = fs::read_to_string(&path).expect("telemetry file should be written");
+        let _ = fs::remove_dir_all(&dir);
+        for secret in SECRETS {
+            assert!(!text.contains(secret), "{secret} reached the file:\n{text}");
+        }
+        for fragment in ["hunter2", "AKIA", "id_ed25519", "sk-ant", "my key is"] {
+            assert!(
+                !text.contains(fragment),
+                "{fragment} reached the file:\n{text}"
+            );
+        }
+        // The metadata itself is there.
+        for expected in [
+            "\"name\":\"turn_started\"",
+            "\"name\":\"tool_execution_finished\"",
+            "\"tool_name\":\"read_secret\"",
+            "\"name\":\"turn_completed\"",
+            "\"input_tokens\":30",
+            "\"name\":\"turn_failed\"",
+            "\"error_kind\":\"api_request\"",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+    }
+
+    /// The tool names in a response come from the model, which may make one up (or be led to,
+    /// by a prompt injection): only names of tools the executor has reach the trace.
+    #[test]
+    fn made_up_tool_names_are_traced_as_unknown() {
+        const MADE_UP: &[&str] = &[
+            "ghp_abcdefghijklmnop0123456789",
+            "AKIAIOSFODNN7EXAMPLE",
+            "/home/alice/acme/secret.txt",
+        ];
+        struct MadeUpToolsApi {
+            calls: usize,
+        }
+        impl ApiClient for MadeUpToolsApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                if self.calls > 1 {
+                    return Ok(vec![
+                        AssistantEvent::TextDelta("done".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                let mut events = MADE_UP
+                    .iter()
+                    .chain(std::iter::once(&"add"))
+                    .enumerate()
+                    .map(|(index, name)| AssistantEvent::ToolUse {
+                        id: format!("tool-{index}"),
+                        name: (*name).to_string(),
+                        input: "{}".to_string(),
+                    })
+                    .collect::<Vec<_>>();
+                events.push(AssistantEvent::MessageStop);
+                Ok(events)
+            }
+        }
+
+        for mode in [PermissionMode::DangerFullAccess, PermissionMode::ReadOnly] {
+            let sink = Arc::new(MemoryTelemetrySink::default());
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                MadeUpToolsApi { calls: 0 },
+                StaticToolExecutor::new().register("add", |_input| Ok("4".to_string())),
+                PermissionPolicy::new(mode).with_tool_requirement("add", PermissionMode::ReadOnly),
+                vec!["system".to_string()],
+            )
+            .with_session_tracer(SessionTracer::new("session-made-up", sink.clone()));
+
+            runtime
+                .run_turn("hi", None)
+                .expect("the turn should finish");
+
+            let records = trace_records(&sink);
+            let traced = |event: &str| {
+                records
+                    .iter()
+                    .filter(|record| record.name == event)
+                    .map(|record| record.attributes["tool_name"].as_str().expect("name"))
+                    .collect::<Vec<_>>()
+            };
+            // Allowed, the made-up tools run (and fail as unknown); denied, they do not start.
+            let started = match mode {
+                PermissionMode::ReadOnly => vec!["add"],
+                _ => vec!["unknown", "unknown", "unknown", "add"],
+            };
+            assert_eq!(traced("tool_execution_started"), started, "{mode:?}");
+            assert_eq!(
+                traced("tool_execution_finished"),
+                ["unknown", "unknown", "unknown", "add"],
+                "{mode:?}"
+            );
+            let trace = format!("{records:?}");
+            for name in MADE_UP {
+                assert!(!trace.contains(name), "{name} reached the trace: {trace}");
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_write_failures_never_fail_the_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "runtime-telemetry-blocked-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        // A directory where the telemetry file should be: every write fails.
+        let path = dir.join("session-blocked.jsonl");
+        fs::create_dir_all(&path).expect("blocking dir");
+        let warnings = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let collected = warnings.clone();
+        let sink = Arc::new(FileTelemetrySink::with_options(
+            &path,
+            FileSinkLimits::default(),
+            Arc::new(move |message: &str| {
+                collected
+                    .lock()
+                    .expect("warnings")
+                    .push(message.to_string());
+            }),
+        ));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ScriptedApiClient { call_count: 0 },
+            StaticToolExecutor::new().register("add", |_input| Ok("4".to_string())),
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+        )
+        .with_session_tracer(SessionTracer::new("session-blocked", sink.clone()));
+
+        let summary = runtime
+            .run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce))
+            .expect("a broken telemetry file must not fail the turn");
+        assert!(sink.flush(std::time::Duration::from_secs(5)));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(summary.iterations, 2);
+        let warnings = warnings.lock().expect("warnings");
+        assert_eq!(warnings.len(), 1, "one warning, then silence: {warnings:?}");
     }
 
     #[test]

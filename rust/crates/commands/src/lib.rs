@@ -75,6 +75,13 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         resume_supported: true,
     },
     SlashCommandSpec {
+        name: "telemetry",
+        aliases: &[],
+        summary: "Show whether local session telemetry is on and where it is written",
+        argument_hint: Some("[status]"),
+        resume_supported: true,
+    },
+    SlashCommandSpec {
         name: "compact",
         aliases: &[],
         summary: "Compact local session history",
@@ -531,6 +538,7 @@ pub enum SlashCommand {
     Help,
     Status,
     Sandbox,
+    Telemetry,
     Compact,
     Bughunter {
         scope: Option<String>,
@@ -732,6 +740,12 @@ pub fn validate_slash_command_input(
             validate_no_args(command, &args)?;
             SlashCommand::Sandbox
         }
+        "telemetry" => {
+            if !matches!(args.as_slice(), [] | ["status"]) {
+                return Err(telemetry_args_error(&args));
+            }
+            SlashCommand::Telemetry
+        }
         "compact" => {
             validate_no_args(command, &args)?;
             SlashCommand::Compact
@@ -912,6 +926,17 @@ fn validate_no_args(command: &str, args: &[&str]) -> Result<(), SlashCommandPars
         command,
         &format!("/{command}"),
     ))
+}
+
+fn telemetry_args_error(args: &[&str]) -> SlashCommandParseError {
+    command_error(
+        &format!(
+            "Unexpected arguments for /telemetry: {}. Use /telemetry or /telemetry status.",
+            args.join(" ")
+        ),
+        "telemetry",
+        "/telemetry [status]",
+    )
 }
 
 fn optional_single_arg(
@@ -1314,10 +1339,9 @@ pub fn resume_supported_slash_commands() -> Vec<&'static SlashCommandSpec> {
 
 fn slash_command_category(name: &str) -> &'static str {
     match name {
-        "help" | "status" | "sandbox" | "model" | "permissions" | "cost" | "resume" | "session"
-        | "version" | "login" | "logout" | "usage" | "stats" | "rename" | "privacy-settings" => {
-            "Session & visibility"
-        }
+        "help" | "status" | "sandbox" | "telemetry" | "model" | "permissions" | "cost"
+        | "resume" | "session" | "version" | "login" | "logout" | "usage" | "stats" | "rename"
+        | "privacy-settings" => "Session & visibility",
         "compact" | "clear" | "config" | "memory" | "init" | "diff" | "commit" | "pr" | "issue"
         | "export" | "plugin" | "branch" | "add-dir" | "files" | "hooks" | "release-notes" => {
             "Workspace & git"
@@ -2893,6 +2917,7 @@ pub fn handle_slash_command(
         | SlashCommand::Teleport { .. }
         | SlashCommand::DebugToolCall
         | SlashCommand::Sandbox
+        | SlashCommand::Telemetry
         | SlashCommand::Model { .. }
         | SlashCommand::Permissions { .. }
         | SlashCommand::Clear { .. }
@@ -3035,6 +3060,28 @@ mod tests {
         SlashCommand::parse(input)
             .expect_err("slash command should be rejected")
             .to_string()
+    }
+
+    #[test]
+    fn parses_telemetry_status_command() {
+        assert_eq!(
+            SlashCommand::parse("/telemetry"),
+            Ok(Some(SlashCommand::Telemetry))
+        );
+        assert_eq!(
+            SlashCommand::parse("/telemetry status"),
+            Ok(Some(SlashCommand::Telemetry))
+        );
+        let error = parse_error_message("/telemetry enable");
+        assert!(error.contains(
+            "Unexpected arguments for /telemetry: enable. Use /telemetry or /telemetry status."
+        ));
+        assert!(error.contains("  Usage            /telemetry [status]"));
+        let spec = slash_command_specs()
+            .iter()
+            .find(|spec| spec.name == "telemetry")
+            .expect("telemetry spec");
+        assert!(spec.resume_supported);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3448,10 +3495,11 @@ mod tests {
         assert!(help.contains("aliases: /plugins, /marketplace"));
         assert!(help.contains("/agents [list|help]"));
         assert!(help.contains("/skills [list|install <path>|help]"));
-        // 141 upstream entries exist, but only the 67 with a parser are advertised;
-        // the other 74 used to show up in /help and completion and then failed to
-        // parse as "Unknown slash command".
-        assert_eq!(slash_command_specs().len(), 67);
+        assert!(help.contains("/telemetry [status]"));
+        // 141 upstream entries exist, but only the 67 with a parser are advertised (plus the
+        // claw-only /telemetry); the other 74 used to show up in /help and completion and then
+        // failed to parse as "Unknown slash command".
+        assert_eq!(slash_command_specs().len(), 68);
         assert!(resume_supported_slash_commands().len() >= 39);
     }
 
