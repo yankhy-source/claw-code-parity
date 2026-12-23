@@ -2271,28 +2271,23 @@ fn run_lifecycle_commands(
     }
 
     for command in commands {
-        let path = Path::new(command);
-        let mut process = if is_executable_file(path) {
-            // Run executables (python scripts, binaries, ...) directly instead of
-            // feeding them to `sh`, which only understands shell scripts.
-            Command::new(path)
-        } else if path.exists() {
-            if cfg!(windows) {
-                let mut process = Command::new("cmd");
-                process.arg("/C").arg(command);
-                process
-            } else {
-                let mut process = Command::new("sh");
-                process.arg(command);
-                process
-            }
-        } else if cfg!(windows) {
+        let mut process = if cfg!(windows) {
             let mut process = Command::new("cmd");
             process.arg("/C").arg(command);
             process
         } else {
+            // A path runs through the same quoted command line as hooks: executables
+            // (python scripts, binaries, ...) are exec'd by the shell, which also runs
+            // an executable file without a shebang as a shell script (ENOEXEC), and
+            // other files are handed to `sh`.
+            let path = Path::new(command);
+            let command_line = if path.exists() {
+                path_command_line(path)
+            } else {
+                command.clone()
+            };
             let mut process = Command::new("sh");
-            process.arg("-c").arg(command);
+            process.arg("-c").arg(command_line);
             process
         };
         if let Some(root) = &metadata.root {
@@ -4332,13 +4327,19 @@ mod tests {
             &root.join("lifecycle").join("init.py"),
             "#!/usr/bin/env python3\nwith open('lifecycle.log', 'a') as log:\n    log.write('init python\\n')\n",
         );
+        // Executable but without a shebang: exec(2) refuses it (ENOEXEC); a shell
+        // runs such a file as a shell script, as `sh <path>` did before.
+        write_executable(
+            &root.join("lifecycle").join("init no shebang.sh"),
+            "printf 'init no shebang\\n' >> lifecycle.log\n",
+        );
         write_file(
             &root.join("lifecycle").join("shutdown.sh"),
             "printf 'shutdown sh\\n' >> lifecycle.log\n",
         );
         write_file(
             &root.join(MANIFEST_FILE_NAME),
-            r#"{"name":"direct","version":"1.0.0","description":"direct exec","lifecycle":{"Init":["./lifecycle/init.py"],"Shutdown":["./lifecycle/shutdown.sh"]}}"#,
+            r#"{"name":"direct","version":"1.0.0","description":"direct exec","lifecycle":{"Init":["./lifecycle/init.py","./lifecycle/init no shebang.sh"],"Shutdown":["./lifecycle/shutdown.sh"]}}"#,
         );
         let definition = load_plugin_definition(
             &root,
@@ -4358,7 +4359,7 @@ mod tests {
         assert!(shutdown.is_ok(), "{shutdown:?}");
         assert_eq!(
             fs::read_to_string(root.join("lifecycle.log")).expect("log"),
-            "init python\nshutdown sh\n"
+            "init python\ninit no shebang\nshutdown sh\n"
         );
 
         let _ = fs::remove_dir_all(root);
