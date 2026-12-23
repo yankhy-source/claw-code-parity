@@ -1286,7 +1286,7 @@ pub fn validate_slash_command_input(
             section: parse_config_section(&args)?,
         },
         "mcp" => parse_mcp_command(&args)?,
-        "memory" => parse_memory_command(&args)?,
+        "memory" => parse_memory_command(&args, remainder.as_deref())?,
         "init" => {
             validate_no_args(command, &args)?;
             SlashCommand::Init
@@ -1580,7 +1580,19 @@ fn parse_mcp_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParseErr
     }
 }
 
-fn parse_memory_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParseError> {
+fn parse_memory_command(
+    args: &[&str],
+    remainder: Option<&str>,
+) -> Result<SlashCommand, SlashCommandParseError> {
+    // A note is free text: keep its spacing and line breaks instead of rebuilding it
+    // from whitespace-split tokens. `remainder` starts with the action token itself.
+    let raw_note = |action: &str, tokens: &[&str]| {
+        remainder
+            .and_then(|text| text.strip_prefix(action))
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .map_or_else(|| tokens.join(" "), ToOwned::to_owned)
+    };
     let memory = |action: &str, target: Option<String>| SlashCommand::Memory {
         action: Some(action.to_string()),
         target,
@@ -1596,7 +1608,9 @@ fn parse_memory_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParse
         ["search" | "recall"] => Err(usage_error("memory search", "<query>")),
         ["search" | "recall", query @ ..] => Ok(memory("search", Some(query.join(" ")))),
         ["add" | "remember"] => Err(usage_error("memory add", "<note>")),
-        ["add" | "remember", note @ ..] => Ok(memory("add", Some(note.join(" ")))),
+        [action @ ("add" | "remember"), note @ ..] => {
+            Ok(memory("add", Some(raw_note(action, note))))
+        }
         ["forget", id] => Ok(memory("forget", Some((*id).to_string()))),
         ["forget", ..] => Err(usage_error("memory forget", "<id>")),
         ["help" | "-h" | "--help"] => Ok(memory("help", None)),
@@ -3618,6 +3632,33 @@ mod tests {
             Ok(Some(SlashCommand::Session {
                 action: Some("fork".to_string()),
                 target: Some("incident-review".to_string())
+            }))
+        );
+    }
+
+    #[test]
+    fn memory_add_keeps_the_raw_note_text() {
+        // given
+        let input = "/memory add Deploys  run via\n  deploy.sh --prod\n\n- then smoke-test";
+
+        // when
+        let parsed = SlashCommand::parse(input);
+
+        // then
+        assert_eq!(
+            parsed,
+            Ok(Some(SlashCommand::Memory {
+                action: Some("add".to_string()),
+                target: Some(
+                    "Deploys  run via\n  deploy.sh --prod\n\n- then smoke-test".to_string()
+                )
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/memory remember\tkeep\ttabs  "),
+            Ok(Some(SlashCommand::Memory {
+                action: Some("add".to_string()),
+                target: Some("keep\ttabs".to_string())
             }))
         );
     }
