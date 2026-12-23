@@ -675,6 +675,12 @@ impl McpServerManager {
             return Err(cancelled("initialize"));
         };
         ready?;
+        // The start can finish just after the Ctrl-C (the `select!` above prefers it, and the
+        // signal is only polled every few milliseconds): the call must still not be sent. The
+        // server is fully initialized, so it is kept for the next call.
+        if abort_signal.is_some_and(HookAbortSignal::is_aborted) {
+            return Err(cancelled("tools/call"));
+        }
 
         let request_id = self.take_request_id();
         let response =
@@ -3051,6 +3057,8 @@ mod tests {
             "LOG_PATH = os.environ['MCP_LOG_PATH']",
             "ANSWER_AFTER_CANCEL = os.environ.get('MCP_ANSWER_AFTER_CANCEL') == '1'",
             "STALL_MARKER = os.path.join(os.path.dirname(LOG_PATH), 'stall-initialize')",
+            "HOLD_MARKER = os.path.join(os.path.dirname(LOG_PATH), 'hold-initialize')",
+            "RELEASE_MARKER = os.path.join(os.path.dirname(LOG_PATH), 'release-initialize')",
             "",
             "def log(entry):",
             "    with open(LOG_PATH, 'a', encoding='utf-8') as handle:",
@@ -3085,6 +3093,10 @@ mod tests {
             "    request_id = message['id']",
             "    if method == 'initialize':",
             "        log('initialize')",
+            "        if os.path.exists(HOLD_MARKER):",
+            "            while not os.path.exists(RELEASE_MARKER):",
+            "                time.sleep(0.001)",
+            "            os.remove(RELEASE_MARKER)",
             "        if os.path.exists(STALL_MARKER):",
             "            continue",
             "        send({'jsonrpc': '2.0', 'id': request_id, 'result': {",
@@ -3292,6 +3304,69 @@ mod tests {
             let lines = read_log_lines(&log_path);
             assert_eq!(logged_values(&lines, "start:").len(), 3, "{lines:?}");
 
+            manager.shutdown().await.expect("shutdown");
+            cleanup_script(&script_path);
+        });
+    }
+
+    /// Ctrl-C lands while the call waits for a slow server's `initialize`, and the answer
+    /// arrives a moment later, before the signal is polled again. The start then completes
+    /// first, but the call of the cancelled turn must still not be sent: the server would run
+    /// the tool while claw reports that nothing ran. Repeated, since the race is timing-based.
+    #[test]
+    fn a_call_cancelled_just_before_its_server_finishes_starting_is_never_sent() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let script_path = write_cancellable_mcp_server_script();
+            let root = script_path.parent().expect("script parent").to_path_buf();
+            let log_path = root.join("log");
+            let mut manager = cancellable_server_manager(&script_path, &log_path, false);
+            manager.discover_tools().await.expect("discover tools");
+            fs::write(root.join("hold-initialize"), "").expect("hold marker");
+            for attempt in 1..=5 {
+                manager.reset_server("cancellable").await.expect("reset");
+                // When the previous attempt saw the Ctrl-C while still waiting, it stopped its
+                // server before that server took the release marker; a leftover marker would
+                // let this attempt's server answer before the Ctrl-C.
+                let _ = fs::remove_file(root.join("release-initialize"));
+                let signal = crate::HookAbortSignal::new();
+                let releaser = {
+                    let signal = signal.clone();
+                    let log_path = log_path.clone();
+                    let release = root.join("release-initialize");
+                    std::thread::spawn(move || {
+                        // The first start was `discover_tools`; then one per attempt.
+                        let started = |lines: &[String]| {
+                            lines.iter().filter(|line| *line == "initialize").count() > attempt
+                        };
+                        while !started(&read_log_lines(&log_path)) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        signal.abort();
+                        fs::write(release, "").expect("release marker");
+                    })
+                };
+
+                let error = manager
+                    .call_tool_with_abort_signal(
+                        &mcp_tool_name("cancellable", "echo"),
+                        Some(json!({"text": "never"})),
+                        Some(&signal),
+                    )
+                    .await
+                    .expect_err("a call of a cancelled turn must fail");
+                releaser.join().expect("releaser thread");
+                assert!(error.is_cancelled(), "attempt {attempt}: {error:?}");
+            }
+
+            let lines = read_log_lines(&log_path);
+            assert!(
+                logged_values(&lines, "tools/call:").is_empty(),
+                "a call of a cancelled turn reached the server: {lines:?}"
+            );
             manager.shutdown().await.expect("shutdown");
             cleanup_script(&script_path);
         });

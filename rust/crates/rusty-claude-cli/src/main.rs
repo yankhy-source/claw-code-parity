@@ -9498,8 +9498,9 @@ UU conflicted.rs",
         let _ = fs::remove_dir_all(workspace);
     }
 
-    /// Ctrl-C while an MCP tool call waits: the executor stops waiting at once and the server
-    /// answers the next call. (`"hang": true` makes the fixture never answer a call.)
+    /// Ctrl-C while an MCP tool call waits: the executor stops waiting at once and the same
+    /// server process answers the next call (it answers the `ping` after the cancel, so it is
+    /// not restarted). (`"hang": true` makes the fixture never answer a call.)
     #[test]
     fn ctrl_c_stops_waiting_for_an_mcp_tool_call_and_the_server_stays_usable() {
         let config_home = temp_dir();
@@ -9508,11 +9509,13 @@ UU conflicted.rs",
         fs::create_dir_all(&workspace).expect("workspace");
         let script_path = workspace.join("fixture-mcp.py");
         write_mcp_server_fixture(&script_path);
+        let start_log = workspace.join("starts.log");
         fs::write(
             config_home.join("settings.json"),
             json!({"mcpServers": {"alpha": {
                 "command": "python3",
                 "args": [script_path.to_string_lossy()],
+                "env": {"MCP_START_LOG": start_log.to_string_lossy()},
                 "toolCallTimeoutMs": 10_000
             }}})
             .to_string(),
@@ -9552,6 +9555,12 @@ UU conflicted.rs",
             .execute("mcp__alpha__echo", r#"{"text":"after"}"#)
             .expect("the server answers the next call");
         assert!(output.contains("echo:after"), "{output}");
+        let starts = fs::read_to_string(&start_log).expect("start log");
+        assert_eq!(
+            starts.lines().count(),
+            1,
+            "the server must be kept, not restarted: {starts:?}"
+        );
 
         if let Some(mcp_state) = state.mcp_state {
             mcp_state
@@ -10234,7 +10243,12 @@ UU conflicted.rs",
 fn write_mcp_server_fixture(script_path: &Path) {
     let script = [
             "#!/usr/bin/env python3",
-            "import json, sys",
+            "import json, os, sys",
+            "",
+            "# Opt-in: tests that check how often the server was started set MCP_START_LOG.",
+            "if os.environ.get('MCP_START_LOG'):",
+            "    with open(os.environ['MCP_START_LOG'], 'a', encoding='utf-8') as handle:",
+            "        handle.write(f'{os.getpid()}\\n')",
             "",
             "def read_message():",
             "    while True:",

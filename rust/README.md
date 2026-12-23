@@ -363,7 +363,11 @@ Ctrl-C while a turn runs cancels it; a second Ctrl-C quits (exit code 130). Thes
 once instead of at the next tool boundary:
 
 - `bash`, `REPL` and `PowerShell` kill the command's process group, so background jobs it started
-  stop too. A process that left the group (`setsid`, `setpgid`) is not reached.
+  stop too. A process that left the group (`setsid`, `setpgid`) is not reached, and neither is
+  one that runs as another user (`sudo`, a setuid program): the system does not let claw signal
+  it. Claw kills these groups only when it cancels the turn: if claw itself ends abruptly while a
+  command runs (`kill`, a closed terminal, a crash), the command keeps running (each command
+  leads its own process group, so neither the terminal's signals nor claw's exit reach it).
 - `WebFetch` and `WebSearch` abort the HTTP request (the connection is closed), also while the
   host name is still being looked up.
 - MCP tool calls stop waiting for the server, also while the server is still starting. Claw sends
@@ -373,7 +377,8 @@ once instead of at the next tool boundary:
   busy with the call, is restarted, and its process group is killed with it.
 
 Every other tool runs to its end first, and the turn stops after it. Most are quick, but `Sleep`
-(up to 5 minutes), `RemoteTrigger` and the MCP resource tools (listing and reading resources) can
+(up to 5 minutes), `RemoteTrigger`, the MCP resource tools (listing and reading resources) and
+`AskUserQuestion` (which waits for your answer: answer it, or press Ctrl-C again to quit) can
 take a while.
 
 The interrupted tool's result says so: `bash` and `PowerShell` report `Command interrupted: the
