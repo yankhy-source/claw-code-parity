@@ -1,10 +1,12 @@
 //! In-memory registries for Team and Cron lifecycle management.
 //!
-//! Provides TeamCreate/Delete and CronCreate/Delete/List runtime backing
-//! to replace the stub implementations in the tools crate.
+//! Provides the TeamCreate/Delete runtime backing for the tools crate.
 //!
-//! These registries only record entries. Nothing here schedules or runs a
-//! cron entry or a team's tasks.
+//! These registries only record entries in memory. Nothing here schedules or
+//! runs a cron entry or a team's tasks: the `CronCreate`/`CronDelete`/
+//! `CronList` tools and `claw cron` persist and run cron entries through
+//! [`crate::cron::CronStore`] instead. [`CronRegistry`] remains for embedders
+//! that only want an in-process record.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -245,108 +247,14 @@ impl CronRegistry {
     }
 }
 
-const CRON_MONTHS: &[&str] = &[
-    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-];
-const CRON_WEEKDAYS: &[&str] = &["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-
 /// Check a cron schedule: five whitespace-separated fields (minute, hour,
 /// day of month, month, day of week), each a `*`, a number, a range `a-b` or
 /// a comma-separated list of those, optionally stepped with `/n`. Months and
 /// weekdays also accept three-letter English names. The shorthand macros
 /// `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and
-/// `@hourly` are accepted too.
+/// `@hourly` are accepted too. See [`crate::cron::CronSchedule::parse`].
 pub fn validate_cron_expression(expression: &str) -> Result<(), String> {
-    let trimmed = expression.trim();
-    if trimmed.starts_with('@') {
-        return match trimmed.to_ascii_lowercase().as_str() {
-            "@yearly" | "@annually" | "@monthly" | "@weekly" | "@daily" | "@midnight"
-            | "@hourly" => Ok(()),
-            _ => Err(format!(
-                "invalid cron expression {expression:?}: unknown macro"
-            )),
-        };
-    }
-
-    let fields = trimmed.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 5 {
-        return Err(format!(
-            "invalid cron expression {expression:?}: expected 5 fields (minute hour day-of-month month day-of-week), got {}",
-            fields.len()
-        ));
-    }
-
-    let specs: [(&str, u32, u32, &[&str], u32); 5] = [
-        ("minute", 0, 59, &[], 0),
-        ("hour", 0, 23, &[], 0),
-        ("day-of-month", 1, 31, &[], 0),
-        ("month", 1, 12, CRON_MONTHS, 1),
-        ("day-of-week", 0, 7, CRON_WEEKDAYS, 0),
-    ];
-    for (field, (name, min, max, names, name_base)) in fields.iter().zip(specs) {
-        validate_cron_field(field, min, max, names, name_base).map_err(|reason| {
-            format!("invalid cron expression {expression:?}: {name} field {field:?} {reason}")
-        })?;
-    }
-    Ok(())
-}
-
-/// A cron number is plain ASCII digits; `u32::from_str` alone would also
-/// take a leading `+`, which cron does not.
-fn parse_cron_number(raw: &str) -> Option<u32> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse().ok()
-}
-
-fn validate_cron_field(
-    field: &str,
-    min: u32,
-    max: u32,
-    names: &[&str],
-    name_base: u32,
-) -> Result<(), String> {
-    let parse_value = |raw: &str| -> Result<u32, String> {
-        if let Some(position) = names.iter().position(|name| name.eq_ignore_ascii_case(raw)) {
-            return Ok(u32::try_from(position).unwrap_or(u32::MAX) + name_base);
-        }
-        let value =
-            parse_cron_number(raw).ok_or_else(|| format!("has an invalid value {raw:?}"))?;
-        if value < min || value > max {
-            return Err(format!("has {value} outside {min}-{max}"));
-        }
-        Ok(value)
-    };
-
-    for item in field.split(',') {
-        let (range, step) = match item.split_once('/') {
-            Some((range, step)) => (range, Some(step)),
-            None => (item, None),
-        };
-        if let Some(step) = step {
-            match parse_cron_number(step) {
-                Some(step) if step >= 1 => {}
-                _ => return Err(format!("has an invalid step {step:?}")),
-            }
-        }
-        if range == "*" {
-            continue;
-        }
-        match range.split_once('-') {
-            Some((start, end)) => {
-                let start = parse_value(start)?;
-                let end = parse_value(end)?;
-                if start > end {
-                    return Err(format!("has a reversed range {start}-{end}"));
-                }
-            }
-            None => {
-                parse_value(range)?;
-            }
-        }
-    }
-    Ok(())
+    crate::cron::CronSchedule::parse(expression).map(|_| ())
 }
 
 #[cfg(test)]

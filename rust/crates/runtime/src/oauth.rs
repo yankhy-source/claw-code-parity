@@ -367,7 +367,7 @@ fn write_credentials_root(path: &Path, root: &Map<String, Value>) -> io::Result<
 /// crash never leaves a torn file: the bytes go to a fresh temp file next to `path`, created
 /// exclusively (`O_EXCL`, so a planted file or symlink is never followed) with mode 0600, synced,
 /// and then atomically renamed over `path`.
-fn write_private_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};

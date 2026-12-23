@@ -4,6 +4,7 @@ mod bootstrap;
 mod compact;
 mod config;
 mod conversation;
+pub mod cron;
 mod file_ops;
 pub mod green_contract;
 mod hooks;

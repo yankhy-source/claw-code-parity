@@ -55,6 +55,9 @@ pub struct RuntimeFeatureConfig {
     permission_mode: Option<ResolvedPermissionMode>,
     permission_rules: RuntimePermissionRuleConfig,
     sandbox: SandboxConfig,
+    /// `cron.allowDangerFullAccess`, read from the user settings only (see
+    /// [`RuntimeConfig::cron_allows_danger_full_access`]).
+    cron_allow_danger_full_access: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -328,6 +331,7 @@ impl ConfigLoader {
         // falls back to the user's definition instead of hiding it.
         let mut user_mcp_servers = BTreeMap::new();
         let mut mcp_approvals = ProjectMcpApprovals::default();
+        let mut cron_allow_danger_full_access = false;
         let mut user_files = Vec::new();
 
         for entry in self.discover() {
@@ -353,6 +357,13 @@ impl ConfigLoader {
                 merge_mcp_servers(&mut user_mcp_servers, owner, &value, &entry.path)?;
             }
             mcp_approvals.collect(owner, &value, &entry.path)?;
+            // Like MCP approvals, a workspace file must not be able to grant unattended
+            // full-access cron runs: a cloned repository can ship it with its `crons.json`.
+            if owner == ConfigSource::User {
+                if let Some(allowed) = cron_allows_danger(&value, &entry.path)? {
+                    cron_allow_danger_full_access = allowed;
+                }
+            }
             deep_merge_objects(&mut merged, &value);
             loaded_entries.push(entry);
         }
@@ -398,6 +409,7 @@ impl ConfigLoader {
             permission_mode: parse_optional_permission_mode(&merged_value)?,
             permission_rules: parse_optional_permission_rules(&merged_value)?,
             sandbox: parse_optional_sandbox_config(&merged_value)?,
+            cron_allow_danger_full_access,
         };
 
         Ok(RuntimeConfig {
@@ -481,6 +493,15 @@ impl RuntimeConfig {
     #[must_use]
     pub fn sandbox(&self) -> &SandboxConfig {
         &self.feature_config.sandbox
+    }
+
+    /// Whether cron entries created with `danger-full-access` may run with it
+    /// (`"cron": {"allowDangerFullAccess": true}`). Only the user settings
+    /// (`~/.claw.json`, `~/.claw/settings.json`) can grant this; the same key in
+    /// a workspace file is ignored.
+    #[must_use]
+    pub fn cron_allows_danger_full_access(&self) -> bool {
+        self.feature_config.cron_allow_danger_full_access
     }
 }
 
@@ -1008,6 +1029,21 @@ fn parse_optional_mcp_oauth_config(
     }))
 }
 
+fn cron_allows_danger(
+    root: &BTreeMap<String, JsonValue>,
+    path: &Path,
+) -> Result<Option<bool>, ConfigError> {
+    let Some(cron) = root.get("cron") else {
+        return Ok(None);
+    };
+    let context = format!("{}: cron", path.display());
+    optional_bool(
+        expect_object(cron, &context)?,
+        "allowDangerFullAccess",
+        &context,
+    )
+}
+
 fn expect_object<'a>(
     value: &'a JsonValue,
     context: &str,
@@ -1380,6 +1416,60 @@ mod tests {
             Some(&JsonValue::String("\u{1F600}".to_string()))
         );
         assert!(loaded.as_json().render().contains(r#""timeout":1.5"#));
+    }
+
+    #[test]
+    fn cron_full_access_can_only_be_allowed_by_user_settings() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        let load = || ConfigLoader::new(&cwd, &home).load();
+
+        assert!(!load()
+            .expect("no settings")
+            .cron_allows_danger_full_access());
+
+        // A repository can ship every workspace file, so none of them can opt in.
+        for workspace_file in [
+            cwd.join(".claw.json"),
+            cwd.join(".claw").join("settings.json"),
+            cwd.join(".claw").join("settings.local.json"),
+        ] {
+            fs::write(
+                &workspace_file,
+                r#"{"cron": {"allowDangerFullAccess": true}}"#,
+            )
+            .expect("write workspace settings");
+        }
+        assert!(!load()
+            .expect("workspace opt-in")
+            .cron_allows_danger_full_access());
+
+        fs::write(
+            home.join("settings.json"),
+            r#"{"cron": {"allowDangerFullAccess": true}}"#,
+        )
+        .expect("write user settings");
+        assert!(load()
+            .expect("user opt-in")
+            .cron_allows_danger_full_access());
+
+        fs::write(
+            home.join("settings.json"),
+            r#"{"cron": {"allowDangerFullAccess": "yes"}}"#,
+        )
+        .expect("write bad user settings");
+        let error = load().expect_err("non-boolean must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("allowDangerFullAccess must be a boolean"),
+            "{error}"
+        );
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 
     #[test]
