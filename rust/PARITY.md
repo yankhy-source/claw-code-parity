@@ -67,9 +67,9 @@ Hashes below come from `git log --oneline`. Merge line counts come from `git sho
 | **TaskOutput** | `runtime::task_registry` + `tools` | output capture retrieval — **good parity** |
 | **TeamCreate** | `runtime::team_cron_registry` + `tools` | team record; each `{prompt, description}` entry becomes a recorded task — **partial parity** (nothing runs them) |
 | **TeamDelete** | `runtime::team_cron_registry` + `tools` | team delete lifecycle — **good parity** |
-| **CronCreate** | `runtime::team_cron_registry` + `tools` | validated cron entry record; no scheduler runs it — **partial parity** |
-| **CronDelete** | `runtime::team_cron_registry` + `tools` | cron entry removal — **good parity** |
-| **CronList** | `runtime::team_cron_registry` + `tools` | registry-backed cron listing — **good parity** |
+| **CronCreate** | `runtime::cron` + `tools` | validated entry persisted in `<repo>/.claw/crons.json`; runs when `claw cron run-due` is invoked by an external scheduler (no in-session scheduler) — **partial parity** |
+| **CronDelete** | `runtime::cron` + `tools` | removal from the persistent store — **good parity** |
+| **CronList** | `runtime::cron` + `tools` | persistent listing with last run, status and next run — **good parity** |
 | **LSP** | `runtime::lsp_client` + `tools` | registry + dispatch for diagnostics, hover, definition, references, completion, symbols, formatting — **good parity** |
 | **ListMcpResources** | `runtime::mcp_tool_bridge` + `tools` | connected-server resource listing — **good parity** |
 | **ReadMcpResource** | `runtime::mcp_tool_bridge` + `tools` | connected-server resource reads — **good parity** |
