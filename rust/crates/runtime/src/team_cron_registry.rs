@@ -2,6 +2,9 @@
 //!
 //! Provides TeamCreate/Delete and CronCreate/Delete/List runtime backing
 //! to replace the stub implementations in the tools crate.
+//!
+//! These registries only record entries. Nothing here schedules or runs a
+//! cron entry or a team's tasks.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -152,7 +155,15 @@ impl CronRegistry {
         Self::default()
     }
 
-    pub fn create(&self, schedule: &str, prompt: &str, description: Option<&str>) -> CronEntry {
+    /// Record a cron entry. Rejects schedules that are not a valid cron
+    /// expression (see [`validate_cron_expression`]).
+    pub fn create(
+        &self,
+        schedule: &str,
+        prompt: &str,
+        description: Option<&str>,
+    ) -> Result<CronEntry, String> {
+        validate_cron_expression(schedule)?;
         let mut inner = self.inner.lock().expect("cron registry lock poisoned");
         inner.counter += 1;
         let ts = now_secs();
@@ -169,7 +180,7 @@ impl CronRegistry {
             run_count: 0,
         };
         inner.entries.insert(cron_id, entry.clone());
-        entry
+        Ok(entry)
     }
 
     #[must_use]
@@ -234,6 +245,102 @@ impl CronRegistry {
     }
 }
 
+const CRON_MONTHS: &[&str] = &[
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+const CRON_WEEKDAYS: &[&str] = &["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+/// Check a cron schedule: five whitespace-separated fields (minute, hour,
+/// day of month, month, day of week), each a `*`, a number, a range `a-b` or
+/// a comma-separated list of those, optionally stepped with `/n`. Months and
+/// weekdays also accept three-letter English names. The shorthand macros
+/// `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and
+/// `@hourly` are accepted too.
+pub fn validate_cron_expression(expression: &str) -> Result<(), String> {
+    let trimmed = expression.trim();
+    if trimmed.starts_with('@') {
+        return match trimmed.to_ascii_lowercase().as_str() {
+            "@yearly" | "@annually" | "@monthly" | "@weekly" | "@daily" | "@midnight"
+            | "@hourly" => Ok(()),
+            _ => Err(format!(
+                "invalid cron expression {expression:?}: unknown macro"
+            )),
+        };
+    }
+
+    let fields = trimmed.split_whitespace().collect::<Vec<_>>();
+    if fields.len() != 5 {
+        return Err(format!(
+            "invalid cron expression {expression:?}: expected 5 fields (minute hour day-of-month month day-of-week), got {}",
+            fields.len()
+        ));
+    }
+
+    let specs: [(&str, u32, u32, &[&str], u32); 5] = [
+        ("minute", 0, 59, &[], 0),
+        ("hour", 0, 23, &[], 0),
+        ("day-of-month", 1, 31, &[], 0),
+        ("month", 1, 12, CRON_MONTHS, 1),
+        ("day-of-week", 0, 7, CRON_WEEKDAYS, 0),
+    ];
+    for (field, (name, min, max, names, name_base)) in fields.iter().zip(specs) {
+        validate_cron_field(field, min, max, names, name_base).map_err(|reason| {
+            format!("invalid cron expression {expression:?}: {name} field {field:?} {reason}")
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_cron_field(
+    field: &str,
+    min: u32,
+    max: u32,
+    names: &[&str],
+    name_base: u32,
+) -> Result<(), String> {
+    let parse_value = |raw: &str| -> Result<u32, String> {
+        if let Some(position) = names.iter().position(|name| name.eq_ignore_ascii_case(raw)) {
+            return Ok(u32::try_from(position).unwrap_or(u32::MAX) + name_base);
+        }
+        let value = raw
+            .parse::<u32>()
+            .map_err(|_| format!("has an invalid value {raw:?}"))?;
+        if value < min || value > max {
+            return Err(format!("has {value} outside {min}-{max}"));
+        }
+        Ok(value)
+    };
+
+    for item in field.split(',') {
+        let (range, step) = match item.split_once('/') {
+            Some((range, step)) => (range, Some(step)),
+            None => (item, None),
+        };
+        if let Some(step) = step {
+            match step.parse::<u32>() {
+                Ok(step) if step >= 1 => {}
+                _ => return Err(format!("has an invalid step {step:?}")),
+            }
+        }
+        if range == "*" {
+            continue;
+        }
+        match range.split_once('-') {
+            Some((start, end)) => {
+                let start = parse_value(start)?;
+                let end = parse_value(end)?;
+                if start > end {
+                    return Err(format!("has a reversed range {start}-{end}"));
+                }
+            }
+            None => {
+                parse_value(range)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,7 +392,9 @@ mod tests {
     #[test]
     fn creates_and_retrieves_cron() {
         let registry = CronRegistry::new();
-        let entry = registry.create("0 * * * *", "Check status", Some("hourly check"));
+        let entry = registry
+            .create("0 * * * *", "Check status", Some("hourly check"))
+            .expect("valid cron schedule");
         assert_eq!(entry.schedule, "0 * * * *");
         assert_eq!(entry.prompt, "Check status");
         assert!(entry.enabled);
@@ -299,8 +408,12 @@ mod tests {
     #[test]
     fn lists_with_enabled_filter() {
         let registry = CronRegistry::new();
-        let c1 = registry.create("* * * * *", "Task 1", None);
-        let c2 = registry.create("0 * * * *", "Task 2", None);
+        let c1 = registry
+            .create("* * * * *", "Task 1", None)
+            .expect("valid cron schedule");
+        let c2 = registry
+            .create("0 * * * *", "Task 2", None)
+            .expect("valid cron schedule");
         registry
             .disable(&c1.cron_id)
             .expect("disable should succeed");
@@ -316,7 +429,9 @@ mod tests {
     #[test]
     fn deletes_cron_entry() {
         let registry = CronRegistry::new();
-        let entry = registry.create("* * * * *", "To delete", None);
+        let entry = registry
+            .create("* * * * *", "To delete", None)
+            .expect("valid cron schedule");
         let deleted = registry
             .delete(&entry.cron_id)
             .expect("delete should succeed");
@@ -328,7 +443,9 @@ mod tests {
     #[test]
     fn records_cron_runs() {
         let registry = CronRegistry::new();
-        let entry = registry.create("*/5 * * * *", "Recurring", None);
+        let entry = registry
+            .create("*/5 * * * *", "Recurring", None)
+            .expect("valid cron schedule");
         registry.record_run(&entry.cron_id).unwrap();
         registry.record_run(&entry.cron_id).unwrap();
 
@@ -424,8 +541,12 @@ mod tests {
     fn cron_list_all_disabled_returns_empty_for_enabled_only() {
         // given
         let registry = CronRegistry::new();
-        let first = registry.create("* * * * *", "Task 1", None);
-        let second = registry.create("0 * * * *", "Task 2", None);
+        let first = registry
+            .create("* * * * *", "Task 1", None)
+            .expect("valid cron schedule");
+        let second = registry
+            .create("0 * * * *", "Task 2", None)
+            .expect("valid cron schedule");
         registry
             .disable(&first.cron_id)
             .expect("disable should succeed");
@@ -448,7 +569,9 @@ mod tests {
         let registry = CronRegistry::new();
 
         // when
-        let entry = registry.create("*/15 * * * *", "Check health", None);
+        let entry = registry
+            .create("*/15 * * * *", "Check health", None)
+            .expect("valid cron schedule");
 
         // then
         assert!(entry.cron_id.starts_with("cron_"));
@@ -478,7 +601,9 @@ mod tests {
     fn cron_record_run_updates_timestamp_and_counter() {
         // given
         let registry = CronRegistry::new();
-        let entry = registry.create("*/5 * * * *", "Recurring", None);
+        let entry = registry
+            .create("*/5 * * * *", "Recurring", None)
+            .expect("valid cron schedule");
 
         // when
         registry
@@ -499,7 +624,9 @@ mod tests {
     fn cron_disable_updates_timestamp() {
         // given
         let registry = CronRegistry::new();
-        let entry = registry.create("0 0 * * *", "Nightly", None);
+        let entry = registry
+            .create("0 0 * * *", "Nightly", None)
+            .expect("valid cron schedule");
 
         // when
         registry
@@ -510,5 +637,51 @@ mod tests {
         // then
         assert!(!fetched.enabled);
         assert!(fetched.updated_at >= entry.updated_at);
+    }
+
+    #[test]
+    fn cron_create_rejects_invalid_schedules() {
+        // given
+        let registry = CronRegistry::new();
+
+        // when / then
+        for invalid in [
+            "",
+            "every hour",
+            "* * * *",
+            "* * * * * *",
+            "60 * * * *",
+            "* 24 * * *",
+            "* * 0 * *",
+            "* * * 13 *",
+            "* * * * 8",
+            "*/0 * * * *",
+            "5-1 * * * *",
+            "1,,2 * * * *",
+            "@reboot",
+            "-1 * * * *",
+        ] {
+            let error = registry
+                .create(invalid, "never stored", None)
+                .expect_err(&format!("{invalid:?} should be rejected"));
+            assert!(error.contains("invalid cron expression"), "{error}");
+        }
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn cron_validation_accepts_standard_forms() {
+        for valid in [
+            "* * * * *",
+            "0 9 * * 1-5",
+            "*/15 0-23/2 1,15 */3 0",
+            "30 4 1 jan,JUL sun-sat",
+            "0 0 * * 7",
+            "@hourly",
+            "@Daily",
+        ] {
+            validate_cron_expression(valid)
+                .unwrap_or_else(|error| panic!("{valid:?} should be valid: {error}"));
+        }
     }
 }

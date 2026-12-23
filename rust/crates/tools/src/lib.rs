@@ -773,7 +773,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskCreate",
-            description: "Create a background task that runs in a separate subprocess.",
+            description: "Record a task (prompt and optional description) in this session's task registry. Tasks are recorded, not executed: nothing runs them. Use the Agent tool to run work in a sub-agent.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -787,7 +787,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskGet",
-            description: "Get the status and details of a background task by ID.",
+            description: "Get the recorded status and details of a task by ID.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -800,7 +800,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskList",
-            description: "List all background tasks and their current status.",
+            description: "List recorded tasks and their status. Recorded tasks are not executed.",
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -810,7 +810,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskStop",
-            description: "Stop a running background task by ID.",
+            description: "Mark a recorded task as stopped. Recorded tasks are not executed, so no process is stopped.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -823,7 +823,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskUpdate",
-            description: "Send a message or update to a running background task.",
+            description: "Attach a message to a recorded task.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -837,7 +837,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskOutput",
-            description: "Retrieve the output produced by a background task.",
+            description: "Return the output recorded for a task. Recorded tasks are not executed, so this stays empty unless output was attached.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -976,7 +976,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamCreate",
-            description: "Create a team of sub-agents for parallel task execution.",
+            description: "Record a team. Each entry's prompt and description become a recorded task assigned to the team; an entry may instead reference an existing task by task_id. Teams and their tasks are recorded, not executed. Use the Agent tool to run work in sub-agents.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -987,9 +987,9 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                             "type": "object",
                             "properties": {
                                 "prompt": { "type": "string" },
-                                "description": { "type": "string" }
-                            },
-                            "required": ["prompt"]
+                                "description": { "type": "string" },
+                                "task_id": { "type": "string" }
+                            }
                         }
                     }
                 },
@@ -1000,7 +1000,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamDelete",
-            description: "Delete a team and stop all its running tasks.",
+            description: "Mark a recorded team as deleted. Its recorded tasks are kept unchanged.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1013,7 +1013,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronCreate",
-            description: "Create a scheduled recurring task.",
+            description: "Record a recurring schedule with a prompt. The schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week) or a macro such as @hourly; invalid schedules are rejected. Cron entries are recorded, not executed: claw has no scheduler, so nothing runs them.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1028,7 +1028,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronDelete",
-            description: "Delete a scheduled recurring task by ID.",
+            description: "Delete a recorded cron entry by ID.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1041,7 +1041,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronList",
-            description: "List all scheduled recurring tasks.",
+            description: "List recorded cron entries. Nothing runs them, so run counts stay at zero.",
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -1458,6 +1458,12 @@ fn run_memory_write(input: MemoryWriteInput) -> Result<String, String> {
     }
 }
 
+/// Tasks, teams and cron entries are bookkeeping only; results say so.
+const TASK_RECORD_ONLY_NOTE: &str =
+    "Recorded only: claw does not execute recorded tasks. Use the Agent tool to run work in a sub-agent.";
+const CRON_RECORD_ONLY_NOTE: &str =
+    "Recorded only: claw has no cron scheduler, so this entry never runs on its own.";
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_task_create(input: TaskCreateInput) -> Result<String, String> {
     let registry = global_task_registry();
@@ -1467,7 +1473,9 @@ fn run_task_create(input: TaskCreateInput) -> Result<String, String> {
         "status": task.status,
         "prompt": task.prompt,
         "description": task.description,
-        "created_at": task.created_at
+        "created_at": task.created_at,
+        "executed": false,
+        "note": TASK_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1508,7 +1516,8 @@ fn run_task_list(_input: Value) -> Result<String, String> {
         .collect();
     to_pretty_json(json!({
         "tasks": tasks,
-        "count": tasks.len()
+        "count": tasks.len(),
+        "note": TASK_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1616,17 +1625,75 @@ fn run_worker_terminate(input: WorkerIdInput) -> Result<String, String> {
     to_pretty_json(worker)
 }
 
+/// One `TeamCreate` entry: a new task to record, or an existing task.
+enum TeamTaskEntry {
+    New {
+        prompt: String,
+        description: Option<String>,
+    },
+    Existing(String),
+}
+
+fn parse_team_task_entry(index: usize, entry: &Value) -> Result<TeamTaskEntry, String> {
+    let field = |name: &str| -> Result<Option<String>, String> {
+        match entry.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(format!("tasks[{index}].{name} must be a string")),
+        }
+    };
+    if !entry.is_object() {
+        return Err(format!("tasks[{index}] must be an object"));
+    }
+    match (field("prompt")?, field("task_id")?) {
+        (Some(_), Some(_)) => Err(format!(
+            "tasks[{index}] has both prompt and task_id; pass a prompt for a new task or a task_id for an existing one"
+        )),
+        (Some(prompt), None) => {
+            if prompt.trim().is_empty() {
+                return Err(format!("tasks[{index}].prompt must not be empty"));
+            }
+            Ok(TeamTaskEntry::New {
+                prompt,
+                description: field("description")?,
+            })
+        }
+        (None, Some(task_id)) => {
+            if global_task_registry().get(&task_id).is_none() {
+                return Err(format!("tasks[{index}] references unknown task: {task_id}"));
+            }
+            Ok(TeamTaskEntry::Existing(task_id))
+        }
+        (None, None) => Err(format!("tasks[{index}] needs a prompt (or a task_id)")),
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_team_create(input: TeamCreateInput) -> Result<String, String> {
-    let task_ids: Vec<String> = input
+    // Validate every entry before recording anything.
+    let entries = input
         .tasks
         .iter()
-        .filter_map(|t| t.get("task_id").and_then(|v| v.as_str()).map(str::to_owned))
-        .collect();
+        .enumerate()
+        .map(|(index, entry)| parse_team_task_entry(index, entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    let task_ids = entries
+        .into_iter()
+        .map(|entry| match entry {
+            TeamTaskEntry::New {
+                prompt,
+                description,
+            } => {
+                global_task_registry()
+                    .create(&prompt, description.as_deref())
+                    .task_id
+            }
+            TeamTaskEntry::Existing(task_id) => task_id,
+        })
+        .collect::<Vec<_>>();
     let team = global_team_registry().create(&input.name, task_ids);
-    // Register team assignment on each task
     for task_id in &team.task_ids {
-        let _ = global_task_registry().assign_team(task_id, &team.team_id);
+        global_task_registry().assign_team(task_id, &team.team_id)?;
     }
     to_pretty_json(json!({
         "team_id": team.team_id,
@@ -1634,7 +1701,9 @@ fn run_team_create(input: TeamCreateInput) -> Result<String, String> {
         "task_count": team.task_ids.len(),
         "task_ids": team.task_ids,
         "status": team.status,
-        "created_at": team.created_at
+        "created_at": team.created_at,
+        "executed": false,
+        "note": TASK_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1653,15 +1722,20 @@ fn run_team_delete(input: TeamDeleteInput) -> Result<String, String> {
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_cron_create(input: CronCreateInput) -> Result<String, String> {
-    let entry =
-        global_cron_registry().create(&input.schedule, &input.prompt, input.description.as_deref());
+    let entry = global_cron_registry().create(
+        &input.schedule,
+        &input.prompt,
+        input.description.as_deref(),
+    )?;
     to_pretty_json(json!({
         "cron_id": entry.cron_id,
         "schedule": entry.schedule,
         "prompt": entry.prompt,
         "description": entry.description,
         "enabled": entry.enabled,
-        "created_at": entry.created_at
+        "created_at": entry.created_at,
+        "scheduled": false,
+        "note": CRON_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1697,7 +1771,8 @@ fn run_cron_list(_input: Value) -> Result<String, String> {
         .collect();
     to_pretty_json(json!({
         "crons": entries,
-        "count": entries.len()
+        "count": entries.len(),
+        "note": CRON_RECORD_ONLY_NOTE
     }))
 }
 
@@ -7385,5 +7460,128 @@ printf 'pwsh:%s' "$1"
             )
             .into_bytes()
         }
+    }
+
+    #[test]
+    fn team_create_records_a_task_per_prompt_entry() {
+        let existing: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskCreate", &json!({ "prompt": "already recorded" }))
+                .expect("TaskCreate should succeed"),
+        )
+        .expect("json");
+        let existing_id = existing["task_id"].as_str().expect("task id").to_string();
+
+        let team: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "TeamCreate",
+                &json!({
+                    "name": "parsers",
+                    "tasks": [
+                        { "prompt": "Port the lexer", "description": "lexer" },
+                        { "prompt": "Port the parser" },
+                        { "task_id": existing_id }
+                    ]
+                }),
+            )
+            .expect("TeamCreate should succeed"),
+        )
+        .expect("json");
+        assert_eq!(team["task_count"], 3);
+        assert_eq!(team["executed"], false);
+        let team_id = team["team_id"].as_str().expect("team id");
+        let task_ids = team["task_ids"].as_array().expect("task ids");
+        assert_eq!(task_ids[2], existing_id.as_str());
+
+        let first: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskGet", &json!({ "task_id": task_ids[0] }))
+                .expect("TaskGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(first["prompt"], "Port the lexer");
+        assert_eq!(first["description"], "lexer");
+        assert_eq!(first["team_id"], team_id);
+        let referenced: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskGet", &json!({ "task_id": existing_id }))
+                .expect("TaskGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(referenced["team_id"], team_id);
+
+        for (tasks, expected) in [
+            (json!([{ "description": "no prompt" }]), "needs a prompt"),
+            (json!([{ "task_id": "task_missing" }]), "unknown task"),
+            (json!([{ "prompt": 7 }]), "must be a string"),
+            (
+                json!([{ "prompt": "a", "task_id": existing_id }]),
+                "both prompt and task_id",
+            ),
+        ] {
+            let error = execute_tool("TeamCreate", &json!({ "name": "bad", "tasks": tasks }))
+                .expect_err("invalid team entry should fail");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn task_and_cron_tools_are_honest_about_recording_only() {
+        let specs = mvp_tool_specs();
+        let description = |name: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .map(|spec| spec.description)
+                .expect("spec should exist")
+        };
+        for name in ["TaskCreate", "TeamCreate", "CronCreate"] {
+            assert!(
+                description(name).contains("not executed"),
+                "{name}: {}",
+                description(name)
+            );
+        }
+        assert!(!description("TaskCreate").contains("runs in a separate subprocess"));
+        assert!(!description("TeamDelete").contains("stop all its running tasks"));
+
+        let task: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskCreate", &json!({ "prompt": "write docs" }))
+                .expect("TaskCreate should succeed"),
+        )
+        .expect("json");
+        assert_eq!(task["executed"], false);
+        assert!(task["note"]
+            .as_str()
+            .expect("note")
+            .contains("Recorded only"));
+
+        let cron: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "CronCreate",
+                &json!({ "schedule": "*/10 * * * *", "prompt": "check CI" }),
+            )
+            .expect("valid cron should be recorded"),
+        )
+        .expect("json");
+        assert_eq!(cron["scheduled"], false);
+        assert!(cron["note"]
+            .as_str()
+            .expect("note")
+            .contains("no cron scheduler"));
+
+        for invalid in ["every 10 minutes", "61 * * * *", "* * * *"] {
+            let error = execute_tool(
+                "CronCreate",
+                &json!({ "schedule": invalid, "prompt": "never stored" }),
+            )
+            .expect_err("invalid cron should be rejected");
+            assert!(error.contains("invalid cron expression"), "{error}");
+        }
+        let listed: serde_json::Value =
+            serde_json::from_str(&execute_tool("CronList", &json!({})).expect("CronList"))
+                .expect("json");
+        assert!(!listed["crons"]
+            .as_array()
+            .expect("crons")
+            .iter()
+            .any(|entry| entry["prompt"] == "never stored"));
     }
 }
