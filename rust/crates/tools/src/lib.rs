@@ -2796,7 +2796,7 @@ fn run_cancellable_http_request<T>(
         .enable_all()
         .build()
         .map_err(|error| format!("failed to start the HTTP runtime: {error}"))?;
-    executor.block_on(async {
+    let result = executor.block_on(async {
         match abort_signal {
             Some(signal) => tokio::select! {
                 biased;
@@ -2805,7 +2805,12 @@ fn run_cancellable_http_request<T>(
             },
             None => request.await,
         }
-    })
+    });
+    // Dropping a runtime waits, without a limit, for its blocking-pool tasks. reqwest resolves
+    // host names there (getaddrinfo), so a cancel during a slow DNS lookup would wait for the
+    // lookup to time out. The lookup thread is left to finish on its own instead.
+    executor.shutdown_background();
+    result
 }
 
 fn normalize_fetch_url(url: &str) -> Result<String, String> {
@@ -8517,6 +8522,34 @@ printf 'pwsh:%s' "$1"
                 .recv_timeout(Duration::from_millis(300))
                 .is_err(),
             "no connection may be opened for a cancelled turn"
+        );
+    }
+
+    /// reqwest resolves host names with getaddrinfo on tokio's blocking pool. A cancel during a
+    /// slow DNS lookup must not wait for that lookup: the blocking task here stands in for it.
+    #[test]
+    fn a_web_request_cancelled_during_a_blocking_lookup_stops_at_once() {
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let result = runtime::with_tool_abort_signal(&signal, || {
+            super::run_cancellable_http_request("WebFetch request", async {
+                tokio::task::spawn_blocking(|| thread::sleep(Duration::from_secs(5)))
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        });
+        let elapsed = started.elapsed();
+        aborter.join().expect("aborter thread");
+
+        assert_eq!(
+            result.expect_err("the cancelled request must fail"),
+            "WebFetch request cancelled by user"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the cancel waited {elapsed:?} for the lookup"
         );
     }
 
