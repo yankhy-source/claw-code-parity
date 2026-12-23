@@ -8255,12 +8255,24 @@ UU conflicted.rs",
             serde_json::from_str(&search_output).expect("search output should be json");
         assert_eq!(search_json["pending_mcp_servers"][0], "alpha");
 
-        // Once the user approves it in machine-local settings, the server starts.
+        // An approval in `.claw/settings.local.json` does not count: that file is inside the
+        // workspace, so a repository can ship it.
         fs::write(
             workspace.join(".claw").join("settings.local.json"),
             r#"{"enabledMcpjsonServers": ["alpha"]}"#,
         )
         .expect("write local approval");
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        assert!(!state.tool_registry.has_runtime_tool("mcp__alpha__echo"));
+
+        // Once the user approves it in the user settings, the server starts.
+        fs::write(
+            config_home.join("settings.json"),
+            r#"{"enabledMcpjsonServers": ["alpha"]}"#,
+        )
+        .expect("write user approval");
         let runtime_config = loader.load().expect("runtime config should load");
         let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
             .expect("runtime plugin state should load");
