@@ -114,6 +114,7 @@ Primary artifacts:
 | Notebook editing | ✅ |
 | CLAUDE.md / project memory | ✅ |
 | Durable cross-session memory (MemoryRecall / MemoryWrite, `/memory`) | ✅ |
+| Opt-in local session telemetry (`/telemetry`, `claw telemetry status`) | ✅ |
 | Config file hierarchy (`.claw.json`, `.claw/settings.json`, `.claw/settings.local.json`) | ✅ |
 | Permission system | ✅ |
 | MCP server lifecycle | ✅ |
@@ -136,6 +137,53 @@ Claw keeps durable notes that survive sessions and are shared by every worker an
 - **User scope** — `$CLAW_CONFIG_HOME/memory/` (default `~/.claw/memory/`), personal notes that follow you across projects. Set `CLAW_MEMORY_DIR` (e.g. `~/Library/Mobile Documents/com~apple~CloudDocs/claw-memory` or a Dropbox/Syncthing folder) to share one personal memory across all your devices; because every note is its own file, syncing never produces merge conflicts.
 
 Each note is a small Markdown file with a `key: value` header (`id`, `kind`, `tags`, `pinned`, `created`), so you can read, edit, or delete notes by hand. Pinned notes and the newest notes are injected into the system prompt under `# Memory` (bounded to 6,000 characters; set `CLAW_DISABLE_MEMORY=1` to turn injection off). The model searches with `MemoryRecall` (read-only) and saves or deletes notes with `MemoryWrite` (workspace-write). Content that looks like a credential (API keys, private keys, `password: …`) is refused, and duplicate notes are collapsed.
+
+## Session Telemetry
+
+Claw can record a local, metadata-only trace of each session. It is **off by default** and nothing
+is sent anywhere: the trace is a file on your machine.
+
+- **Turn it on** with `"telemetry": {"enabled": true}` in your user settings
+  (`~/.claw/settings.json`, `~/.claw.json`) or in `.claw/settings.local.json`, or with
+  `CLAW_TELEMETRY=1` (`1`/`true`/`yes`/`on`; `0`/`false`/`no`/`off` turns it off and overrides the
+  settings; other values are ignored). `.claw.json` and `.claw/settings.json` can come from the
+  repository, so they can turn telemetry off but not on; such an attempt is shown in `/telemetry`.
+- **`CLAW_DISABLE_TELEMETRY=1` always turns it off** (any non-empty value except
+  `0`/`false`/`no`/`off`), whatever the settings and `CLAW_TELEMETRY` say.
+- **Where:** `$CLAW_CONFIG_HOME/telemetry/<session-id>.jsonl` (default
+  `~/.claw/telemetry/`), one file per session. The directory is created with mode `0700` and the
+  files with `0600`. A file is rotated when the next line would take it past 4 MiB: the active
+  file becomes `<session-id>.jsonl.1`, older ones shift to `.2`, and only 2 rotated files are kept.
+- **Never blocks or fails a turn:** lines are handed to a background writer through a bounded
+  queue; if it falls behind, events are dropped (and counted in `/telemetry`). If the file cannot
+  be written, one `warning: telemetry: could not write …` line goes to stderr and later errors are
+  silent. Quitting with a second Ctrl-C during a turn exits at once, so that session's file may
+  lack its last events and `session_ended`.
+- **`/telemetry`** in the REPL (or `/telemetry` with `--resume`), and `claw telemetry status`
+  outside it, show whether telemetry is on and why, the directory, this session's file and its
+  size, and how to turn it on or off. Settings and environment changes apply from the next turn.
+
+Each line is one JSON object:
+`{"type":"session_trace","session_id":"…","sequence":N,"name":"…","timestamp_ms":N,"attributes":{…}}`
+(`attributes` is left out when empty). These are the only events and the only attributes written;
+anything else is dropped before it reaches the file:
+
+| Event | Attributes |
+|-------|------------|
+| `session_started` | `model`, `cli_version`, `message_count` |
+| `session_ended` | `duration_ms`, `turns` |
+| `turn_started` | none |
+| `assistant_iteration_completed` | `iteration`, `duration_ms` (model request), `assistant_blocks`, `pending_tool_use_count`, `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` |
+| `tool_execution_started` | `iteration`, `tool_name` |
+| `tool_execution_finished` | `iteration`, `tool_name`, `outcome` (`success`, `error`, `denied`, `cancelled`), `is_error`, `duration_ms` (only for tools that ran) |
+| `turn_completed` | `iterations`, `duration_ms`, `assistant_messages`, `tool_results`, `prompt_cache_events`, and this turn's `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` |
+| `turn_failed` | `iteration`, `duration_ms`, `error_kind` (`api_request`, `invalid_response`, `max_iterations`, `cancelled`, `session_write`), `cancelled` |
+| `session_compacted` | `trigger` (`auto` or `manual`), `removed_message_count`, `context_input_tokens` (auto only) |
+
+Text attributes (`model`, `cli_version`, `tool_name`, `outcome`, `error_kind`, `trigger`) are kept
+only if they look like a label (letters, digits and `_-.:/@`, at most 128 characters) and are
+written as `invalid` otherwise. Telemetry **never** records prompts, assistant text, tool inputs or
+outputs, file names or contents, error messages, secrets, or environment values.
 
 ## Model Aliases
 
@@ -165,6 +213,7 @@ Commands:
   login              Authenticate via OAuth
   logout             Clear stored credentials
   init               Initialize project config
+  telemetry [status] Show whether local session telemetry is on and where it is written
   doctor             Check environment health
   self-update        Update to latest version
 ```
@@ -184,6 +233,7 @@ Tab completion now expands not just slash command names, but also common workflo
 | `/permissions` | Show or switch permission mode |
 | `/config [section]` | Show config (env, hooks, model) |
 | `/memory [list\|search <q>\|add <note>\|forget <id>]` | Show instruction files and durable memory; add, search, or forget notes |
+| `/telemetry [status]` | Show whether local session telemetry is on, why, and where this session's file is |
 | `/diff` | Show git diff |
 | `/export [path]` | Export conversation |
 | `/session [id]` | Resume a previous session |

@@ -9,6 +9,7 @@
 mod init;
 mod input;
 mod render;
+mod session_telemetry;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -52,6 +53,7 @@ use runtime::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use session_telemetry::SessionTelemetry;
 use tools::{GlobalToolRegistry, RuntimeToolDefinition, ToolSearchOutput};
 
 const DEFAULT_MODEL: &str = "claude-opus-4-6";
@@ -130,6 +132,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             permission_mode,
         } => print_status_snapshot(&model, permission_mode)?,
         CliAction::Sandbox => print_sandbox_status_snapshot()?,
+        CliAction::Telemetry => print_telemetry_status(),
         CliAction::Prompt {
             prompt,
             model,
@@ -178,6 +181,7 @@ enum CliAction {
         permission_mode: PermissionMode,
     },
     Sandbox,
+    Telemetry,
     Prompt {
         prompt: String,
         model: String,
@@ -366,6 +370,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "login" => Ok(CliAction::Login),
         "logout" => Ok(CliAction::Logout),
         "init" => Ok(CliAction::Init),
+        "telemetry" => match &rest[1..] {
+            [] => Ok(CliAction::Telemetry),
+            [action] if action == "status" => Ok(CliAction::Telemetry),
+            other => Err(format!(
+                "unknown telemetry action: {}. Use `claw telemetry` or `claw telemetry status`.",
+                other.join(" ")
+            )),
+        },
         "prompt" => {
             let prompt = rest[1..].join(" ");
             if prompt.trim().is_empty() {
@@ -407,6 +419,7 @@ fn parse_single_word_command_alias(
             permission_mode,
         })),
         "sandbox" => Some(Ok(CliAction::Sandbox)),
+        "telemetry" => Some(Ok(CliAction::Telemetry)),
         other => bare_slash_command_guidance(other).map(Err),
     }
 }
@@ -462,6 +475,7 @@ fn parse_direct_slash_cli_action(rest: &[String]) -> Result<CliAction, String> {
             },
         }),
         Ok(Some(SlashCommand::Skills { args })) => Ok(CliAction::Skills { args }),
+        Ok(Some(SlashCommand::Telemetry)) => Ok(CliAction::Telemetry),
         Ok(Some(SlashCommand::Unknown(name))) => Err(format_unknown_direct_slash_command(&name)),
         Ok(Some(command)) => Err({
             let _ = command;
@@ -1404,6 +1418,12 @@ fn run_resume_command(
                 ))),
             })
         }
+        SlashCommand::Telemetry => Ok(ResumeCommandOutcome {
+            session: session.clone(),
+            message: Some(
+                SessionTelemetry::from_environment().render_report(Some(&session.session_id)),
+            ),
+        }),
         SlashCommand::Cost => {
             let usage = UsageTracker::from_session(session).cumulative_usage();
             Ok(ResumeCommandOutcome {
@@ -1626,6 +1646,9 @@ struct LiveCli {
     system_prompt: Vec<String>,
     runtime: BuiltRuntime,
     session: SessionHandle,
+    /// Declared last so that it is dropped after `runtime` (which may still hold the session's
+    /// tracer): dropping it records `session_ended` and lets the telemetry file close.
+    telemetry: SessionTelemetry,
 }
 
 struct RuntimePluginState {
@@ -1781,6 +1804,13 @@ impl BuiltRuntime {
 
     fn abort_signal(&self) -> runtime::HookAbortSignal {
         self.abort_signal.clone()
+    }
+
+    fn attach_session_tracer(&mut self, tracer: api::SessionTracer) {
+        self.runtime = self
+            .runtime
+            .take()
+            .map(|runtime| runtime.with_session_tracer(tracer));
     }
 
     fn shutdown_plugins(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -2354,6 +2384,8 @@ impl LiveCli {
             permission_mode,
             None,
         )?;
+        let mut telemetry = SessionTelemetry::from_environment();
+        telemetry.start_session(&session.id, &model, 0);
         let cli = Self {
             model,
             allowed_tools,
@@ -2361,6 +2393,7 @@ impl LiveCli {
             system_prompt,
             runtime,
             session,
+            telemetry,
         };
         cli.persist_session()?;
         Ok(cli)
@@ -2422,7 +2455,7 @@ impl LiveCli {
     }
 
     fn prepare_turn_runtime(
-        &self,
+        &mut self,
         emit_output: bool,
         permission_mode: PermissionMode,
     ) -> Result<(BuiltRuntime, HookAbortMonitor), Box<dyn std::error::Error>> {
@@ -2430,7 +2463,7 @@ impl LiveCli {
         // settings), but keeps the running plugins and MCP servers when nothing about them
         // changed, instead of re-running plugin init/shutdown and respawning every MCP server
         // per turn.
-        let runtime = match self.runtime.reusable_state()? {
+        let mut runtime = match self.runtime.reusable_state()? {
             Some(shared_state) => build_runtime_with_shared_state(
                 self.runtime.session().clone(),
                 &self.session.id,
@@ -2453,11 +2486,41 @@ impl LiveCli {
                 None,
             )?,
         };
+        if let Some(tracer) = self.turn_tracer() {
+            runtime.attach_session_tracer(tracer);
+        }
         // The runtime's own abort signal is shared by its conversation loop, API client and
         // tools, so the Ctrl-C monitor cancels the whole running turn.
         let hook_abort_monitor = HookAbortMonitor::spawn(runtime.abort_signal());
 
         Ok((runtime, hook_abort_monitor))
+    }
+
+    /// The session tracer for the next turn, when telemetry is on. The settings are re-read
+    /// first, so turning telemetry on or off applies from the next turn on.
+    fn turn_tracer(&mut self) -> Option<api::SessionTracer> {
+        self.telemetry.refresh_from_environment();
+        self.telemetry.tracer_for_turn(
+            &self.session.id,
+            &self.model,
+            self.runtime.session().messages.len(),
+        )
+    }
+
+    /// After a command that may have switched sessions (`/clear`, `/resume`, `/session`), the
+    /// previous session's telemetry ends and the new one's starts.
+    fn sync_telemetry_session(&mut self) {
+        self.telemetry.start_session(
+            &self.session.id,
+            &self.model,
+            self.runtime.session().messages.len(),
+        );
+    }
+
+    fn print_telemetry(&mut self) {
+        self.telemetry.refresh_from_environment();
+        self.sync_telemetry_session();
+        println!("{}", self.telemetry.render_report(Some(&self.session.id)));
     }
 
     fn replace_runtime(
@@ -2618,8 +2681,17 @@ impl LiveCli {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn handle_repl_command(
+        &mut self,
+        command: SlashCommand,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let persist = self.run_repl_command(command)?;
+        self.sync_telemetry_session();
+        Ok(persist)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_repl_command(
         &mut self,
         command: SlashCommand,
     ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -2662,6 +2734,10 @@ impl LiveCli {
             }
             SlashCommand::Sandbox => {
                 print_sandbox_status_snapshot()?;
+                false
+            }
+            SlashCommand::Telemetry => {
+                self.print_telemetry();
                 false
             }
             SlashCommand::Compact => {
@@ -3168,6 +3244,9 @@ impl LiveCli {
         )?;
         self.replace_runtime(runtime)?;
         self.persist_session()?;
+        if !skipped {
+            self.telemetry.record_manual_compaction(removed);
+        }
         println!("{}", format_compact_report(removed, kept, skipped));
         Ok(())
     }
@@ -3708,6 +3787,13 @@ fn format_commit_skipped_report() -> String {
   Action           create a git commit from the current workspace changes
   Next             /status to inspect context · /diff to inspect repo changes"
         .to_string()
+}
+
+fn print_telemetry_status() {
+    println!(
+        "{}",
+        SessionTelemetry::from_environment().render_report(None)
+    );
 }
 
 fn print_sandbox_status_snapshot() -> Result<(), Box<dyn std::error::Error>> {
@@ -6333,6 +6419,11 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "  claw sandbox")?;
     writeln!(out, "      Show the current sandbox isolation snapshot")?;
+    writeln!(out, "  claw telemetry [status]")?;
+    writeln!(
+        out,
+        "      Show whether local session telemetry is on and where it is written"
+    )?;
     writeln!(out, "  claw dump-manifests")?;
     writeln!(out, "  claw bootstrap-plan")?;
     writeln!(out, "  claw agents")?;
@@ -6988,6 +7079,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_telemetry_status_subcommand() {
+        let _guard = env_lock();
+        for args in [
+            &["telemetry"][..],
+            &["telemetry", "status"],
+            &["/telemetry"],
+            &["/telemetry", "status"],
+        ] {
+            let args = args.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert_eq!(
+                parse_args(&args).expect("telemetry should parse"),
+                CliAction::Telemetry,
+                "{args:?}"
+            );
+        }
+        let error = parse_args(&["telemetry".to_string(), "on".to_string()])
+            .expect_err("unknown actions are rejected, not sent as a prompt");
+        assert!(error.contains("unknown telemetry action: on"), "{error}");
+    }
+
+    #[test]
     fn single_word_slash_command_names_return_guidance_instead_of_hitting_prompt_mode() {
         let _guard = env_lock();
         let error = parse_args(&["cost".to_string()]).expect_err("cost should return guidance");
@@ -7436,6 +7548,240 @@ mod tests {
             "{status_error}"
         );
         assert!(sandbox.is_err(), "/sandbox should fail without a cwd");
+    }
+
+    fn telemetry_records(path: &Path) -> Vec<serde_json::Value> {
+        fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("telemetry lines are JSON"))
+            .collect()
+    }
+
+    fn telemetry_names(records: &[serde_json::Value]) -> Vec<String> {
+        records
+            .iter()
+            .map(|record| record["name"].as_str().expect("name").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn live_cli_records_each_session_to_its_telemetry_file_when_enabled() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let _env = EnvRestore::set(&[
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-telemetry-key"),
+            ),
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            ("CLAW_TELEMETRY", std::ffi::OsStr::new("1")),
+            ("CLAW_DISABLE_TELEMETRY", std::ffi::OsStr::new("0")),
+        ]);
+
+        let (first, second) = with_current_dir(&workspace, || {
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let first = cli.session.id.clone();
+            cli.handle_repl_command(SlashCommand::Telemetry)
+                .expect("/telemetry should report");
+            // A fresh session ends the previous session's telemetry and starts its own.
+            cli.handle_repl_command(SlashCommand::Clear { confirm: true })
+                .expect("/clear should start a new session");
+            let second = cli.session.id.clone();
+            drop(cli);
+            (first, second)
+        });
+
+        let telemetry_dir = config_home.join("telemetry");
+        let first_records = telemetry_records(&telemetry_dir.join(format!("{first}.jsonl")));
+        let second_records = telemetry_records(&telemetry_dir.join(format!("{second}.jsonl")));
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(telemetry_dir.join(format!("{first}.jsonl")))
+                .expect("telemetry file")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let _ = fs::remove_dir_all(&root);
+
+        assert_ne!(first, second);
+        assert_eq!(
+            telemetry_names(&first_records),
+            ["session_started", "session_ended"]
+        );
+        assert_eq!(first_records[0]["session_id"], first.as_str());
+        assert_eq!(first_records[0]["attributes"]["model"], "claude-sonnet-4-6");
+        assert_eq!(
+            telemetry_names(&second_records),
+            ["session_started", "session_ended"]
+        );
+        #[cfg(unix)]
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn live_cli_records_resumed_sessions_and_manual_compaction() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let _env = EnvRestore::set(&[
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-telemetry-key"),
+            ),
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            ("CLAW_TELEMETRY", std::ffi::OsStr::new("on")),
+            ("CLAW_DISABLE_TELEMETRY", std::ffi::OsStr::new("no")),
+        ]);
+        // A saved session large enough for /compact to remove messages.
+        let secret = "RESUMED-SESSION-SECRET-sk-ant-api03";
+        let mut saved = Session::new();
+        for index in 0..10 {
+            saved
+                .push_user_text(format!("{secret} {index} {}", "x".repeat(6_000)))
+                .expect("message");
+        }
+        let saved_path = workspace.join("saved-session.jsonl");
+        saved.save_to_path(&saved_path).expect("save session");
+
+        let first = with_current_dir(&workspace, || {
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let first = cli.session.id.clone();
+            cli.handle_repl_command(SlashCommand::Resume {
+                session_path: Some(saved_path.display().to_string()),
+            })
+            .expect("/resume should load the saved session");
+            assert_eq!(cli.session.id, saved.session_id);
+            cli.handle_repl_command(SlashCommand::Compact)
+                .expect("/compact should run");
+            first
+        });
+
+        let telemetry_dir = config_home.join("telemetry");
+        let first_records = telemetry_records(&telemetry_dir.join(format!("{first}.jsonl")));
+        let resumed_path = telemetry_dir.join(format!("{}.jsonl", saved.session_id));
+        let resumed_text = fs::read_to_string(&resumed_path).expect("resumed telemetry");
+        let resumed_records = telemetry_records(&resumed_path);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            telemetry_names(&first_records),
+            ["session_started", "session_ended"]
+        );
+        assert_eq!(
+            telemetry_names(&resumed_records),
+            ["session_started", "session_compacted", "session_ended"]
+        );
+        assert_eq!(resumed_records[0]["attributes"]["message_count"], 10);
+        let compacted = &resumed_records[1]["attributes"];
+        assert_eq!(compacted["trigger"], "manual");
+        assert_eq!(compacted["removed_message_count"], 6);
+        assert!(!resumed_text.contains(secret), "{resumed_text}");
+    }
+
+    #[test]
+    fn live_cli_writes_no_telemetry_when_disabled() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(workspace.join(".claw")).expect("workspace dir");
+        fs::create_dir_all(&config_home).expect("config home");
+        // The user's settings turn it on and so does CLAW_TELEMETRY; the kill switch still wins.
+        fs::write(
+            config_home.join("settings.json"),
+            r#"{"telemetry": {"enabled": true}}"#,
+        )
+        .expect("user settings");
+        let _env = EnvRestore::set(&[
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-telemetry-key"),
+            ),
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            ("CLAW_TELEMETRY", std::ffi::OsStr::new("1")),
+            ("CLAW_DISABLE_TELEMETRY", std::ffi::OsStr::new("1")),
+        ]);
+
+        let report = with_current_dir(&workspace, || {
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            cli.handle_repl_command(SlashCommand::Clear { confirm: true })
+                .expect("/clear should start a new session");
+            cli.telemetry.render_report(Some(&cli.session.id))
+        });
+        let wrote_telemetry = config_home.join("telemetry").exists();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(!wrote_telemetry, "telemetry must stay off");
+        assert!(report.contains("Status           disabled"), "{report}");
+        assert!(
+            report.contains("CLAW_DISABLE_TELEMETRY is set (always wins)"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn resumed_telemetry_command_reports_status_and_the_session_file() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let _env = EnvRestore::set(&[
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            ("CLAW_TELEMETRY", std::ffi::OsStr::new("off")),
+            ("CLAW_DISABLE_TELEMETRY", std::ffi::OsStr::new("")),
+        ]);
+        let session = Session::new();
+        let session_path = workspace.join("session.jsonl");
+
+        let outcome = with_current_dir(&workspace, || {
+            run_resume_command(&session_path, &session, &SlashCommand::Telemetry)
+        })
+        .expect("/telemetry works on a resumed session");
+        let _ = fs::remove_dir_all(&root);
+
+        let message = outcome.message.expect("report");
+        assert!(message.contains("Status           disabled"), "{message}");
+        assert!(
+            message.contains("Reason           CLAW_TELEMETRY turns it off"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "Session file     {} (not written)",
+                config_home
+                    .join("telemetry")
+                    .join(format!("{}.jsonl", session.session_id))
+                    .display()
+            )),
+            "{message}"
+        );
     }
 
     #[test]
