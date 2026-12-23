@@ -11,6 +11,7 @@ use api::{
 use plugins::PluginTool;
 use reqwest::blocking::Client;
 use runtime::{
+    cron::{format_utc_timestamp, CronJob, CronPermission, CronStore, NewCronJob},
     current_date, edit_file, execute_bash, glob_search, grep_search, load_system_prompt,
     lsp_client::LspRegistry,
     mcp_tool_bridge::McpToolRegistry,
@@ -18,11 +19,11 @@ use runtime::{
     read_file,
     summary_compression::compress_summary_text,
     task_registry::TaskRegistry,
-    team_cron_registry::{CronRegistry, TeamRegistry},
+    team_cron_registry::TeamRegistry,
     worker_boot::{WorkerReadySnapshot, WorkerRegistry},
-    write_file, ApiClient, ApiRequest, AssistantEvent, BashCommandInput, ContentBlock,
-    ConversationMessage, ConversationRuntime, GrepSearchInput, MemoryEntry, MemoryKind,
-    MemoryScope, MemoryStore, MessageRole, NewMemory, PermissionMode, PermissionPolicy,
+    write_file, ApiClient, ApiRequest, AssistantEvent, BashCommandInput, ConfigLoader,
+    ContentBlock, ConversationMessage, ConversationRuntime, GrepSearchInput, MemoryEntry,
+    MemoryKind, MemoryScope, MemoryStore, MessageRole, NewMemory, PermissionMode, PermissionPolicy,
     PromptCacheEvent, RememberOutcome, RuntimeError, Session, ToolError, ToolExecutor,
 };
 use serde::{Deserialize, Serialize};
@@ -45,12 +46,6 @@ fn global_team_registry() -> &'static TeamRegistry {
     use std::sync::OnceLock;
     static REGISTRY: OnceLock<TeamRegistry> = OnceLock::new();
     REGISTRY.get_or_init(TeamRegistry::new)
-}
-
-fn global_cron_registry() -> &'static CronRegistry {
-    use std::sync::OnceLock;
-    static REGISTRY: OnceLock<CronRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(CronRegistry::new)
 }
 
 fn global_task_registry() -> &'static TaskRegistry {
@@ -1014,13 +1009,17 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronCreate",
-            description: "Record a recurring schedule with a prompt. The schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week) or a macro such as @hourly; invalid schedules are rejected. Cron entries are recorded, not executed: claw has no scheduler, so nothing runs them.",
+            description: "Save a recurring prompt for this project in <repo>/.claw/crons.json. The schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week) or a macro such as @hourly, evaluated in UTC; invalid schedules are rejected. claw has no background daemon: due entries run only when `claw cron run-due` is invoked (the user drives it from system cron, launchd or a systemd timer), each as one non-interactive turn in the project directory, at most once per invocation however many times it was missed. Runs use at most the project's default permission mode and never danger-full-access unless permission_mode asks for it and the user's settings allow it.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "schedule": { "type": "string" },
                     "prompt": { "type": "string" },
-                    "description": { "type": "string" }
+                    "description": { "type": "string" },
+                    "permission_mode": {
+                        "type": "string",
+                        "enum": ["read-only", "workspace-write", "danger-full-access"]
+                    }
                 },
                 "required": ["schedule", "prompt"],
                 "additionalProperties": false
@@ -1029,7 +1028,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronDelete",
-            description: "Delete a recorded cron entry by ID.",
+            description: "Delete a saved cron entry of this project by ID.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1042,7 +1041,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronList",
-            description: "List recorded cron entries. Nothing runs them, so run counts stay at zero.",
+            description: "List this project's saved cron entries with their last run, last status and next scheduled run (UTC). Entries run when `claw cron run-due` is invoked.",
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -1462,8 +1461,8 @@ fn run_memory_write(input: MemoryWriteInput) -> Result<String, String> {
 /// Tasks, teams and cron entries are bookkeeping only; results say so.
 const TASK_RECORD_ONLY_NOTE: &str =
     "Recorded only: claw does not execute recorded tasks. Use the Agent tool to run work in a sub-agent.";
-const CRON_RECORD_ONLY_NOTE: &str =
-    "Recorded only: claw has no cron scheduler, so this entry never runs on its own.";
+const CRON_RUN_DUE_NOTE: &str =
+    "Saved in the project's .claw/crons.json. claw has no background daemon: due entries run when `claw cron run-due` is invoked, e.g. every minute from system cron, launchd or a systemd timer (see the README). Schedules are evaluated in UTC.";
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_task_create(input: TaskCreateInput) -> Result<String, String> {
@@ -1720,60 +1719,102 @@ fn run_team_delete(input: TeamDeleteInput) -> Result<String, String> {
     }
 }
 
-#[allow(clippy::needless_pass_by_value)]
-fn run_cron_create(input: CronCreateInput) -> Result<String, String> {
-    let entry = global_cron_registry().create(
-        &input.schedule,
-        &input.prompt,
-        input.description.as_deref(),
-    )?;
-    to_pretty_json(json!({
+fn workspace_cron_store() -> Result<CronStore, String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    Ok(CronStore::discover(&cwd))
+}
+
+fn cron_entry_json(store: &CronStore, entry: &CronJob, now: u64) -> Value {
+    json!({
         "cron_id": entry.cron_id,
         "schedule": entry.schedule,
         "prompt": entry.prompt,
         "description": entry.description,
         "enabled": entry.enabled,
+        "permission_mode": entry.permission_mode.map_or("default", CronPermission::as_str),
         "created_at": entry.created_at,
-        "scheduled": false,
-        "note": CRON_RECORD_ONLY_NOTE
-    }))
+        "last_run": entry.last_run,
+        "last_run_utc": entry.last_run.map(format_utc_timestamp),
+        "last_status": entry.last_status.map(|status| {
+            if status == runtime::cron::CronRunStatus::Running && !store.is_running(&entry.cron_id) {
+                "interrupted"
+            } else {
+                status.as_str()
+            }
+        }),
+        "last_error": entry.last_error,
+        "run_count": entry.run_count,
+        "next_run_utc": entry.next_run_after(now).map(format_utc_timestamp),
+    })
+}
+
+fn run_cron_create(input: CronCreateInput) -> Result<String, String> {
+    let store = workspace_cron_store()?;
+    let permission_mode = input
+        .permission_mode
+        .as_deref()
+        .map(CronPermission::parse)
+        .transpose()?;
+    if permission_mode == Some(CronPermission::DangerFullAccess) {
+        let loader = ConfigLoader::default_for(store.project_root());
+        let config = loader.load().map_err(|error| error.to_string())?;
+        if !config.cron_allows_danger_full_access() {
+            return Err(format!(
+                "refusing to save a danger-full-access cron entry: unattended full-access runs need \"cron\": {{\"allowDangerFullAccess\": true}} in the user settings ({}); workspace settings cannot grant it. Omit permission_mode to run at the project's default mode (at most workspace-write)",
+                loader.config_home().join("settings.json").display()
+            ));
+        }
+    }
+    let entry = store
+        .create(NewCronJob {
+            schedule: input.schedule,
+            prompt: input.prompt,
+            description: input.description,
+            permission_mode,
+        })
+        .map_err(|error| error.to_string())?;
+    let mut rendered = cron_entry_json(&store, &entry, unix_now_secs());
+    rendered["store"] = json!(store.path().display().to_string());
+    rendered["note"] = json!(CRON_RUN_DUE_NOTE);
+    to_pretty_json(rendered)
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_cron_delete(input: CronDeleteInput) -> Result<String, String> {
-    match global_cron_registry().delete(&input.cron_id) {
-        Ok(entry) => to_pretty_json(json!({
-            "cron_id": entry.cron_id,
-            "schedule": entry.schedule,
-            "status": "deleted",
-            "message": "Cron entry removed"
-        })),
-        Err(e) => Err(e),
-    }
+    let store = workspace_cron_store()?;
+    let entry = store
+        .delete(&input.cron_id)
+        .map_err(|error| error.to_string())?;
+    to_pretty_json(json!({
+        "cron_id": entry.cron_id,
+        "schedule": entry.schedule,
+        "status": "deleted",
+        "message": "Cron entry removed",
+        "store": store.path().display().to_string(),
+    }))
 }
 
 fn run_cron_list(_input: Value) -> Result<String, String> {
-    let entries: Vec<_> = global_cron_registry()
-        .list(false)
-        .into_iter()
-        .map(|e| {
-            json!({
-                "cron_id": e.cron_id,
-                "schedule": e.schedule,
-                "prompt": e.prompt,
-                "description": e.description,
-                "enabled": e.enabled,
-                "run_count": e.run_count,
-                "last_run_at": e.last_run_at,
-                "created_at": e.created_at
-            })
-        })
-        .collect();
+    let store = workspace_cron_store()?;
+    let now = unix_now_secs();
+    let entries = store
+        .list()
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(|entry| cron_entry_json(&store, entry, now))
+        .collect::<Vec<_>>();
     to_pretty_json(json!({
         "crons": entries,
         "count": entries.len(),
-        "note": CRON_RECORD_ONLY_NOTE
+        "store": store.path().display().to_string(),
+        "note": CRON_RUN_DUE_NOTE
     }))
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 /// Appended to every failure of the registry-backed MCP tools. The registry is only populated
@@ -2359,6 +2400,8 @@ struct CronCreateInput {
     prompt: String,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -8337,7 +8380,7 @@ printf 'pwsh:%s' "$1"
     }
 
     #[test]
-    fn task_and_cron_tools_are_honest_about_recording_only() {
+    fn task_and_team_tools_are_honest_about_recording_only() {
         let specs = mvp_tool_specs();
         let description = |name: &str| {
             specs
@@ -8346,7 +8389,7 @@ printf 'pwsh:%s' "$1"
                 .map(|spec| spec.description)
                 .expect("spec should exist")
         };
-        for name in ["TaskCreate", "TeamCreate", "CronCreate"] {
+        for name in ["TaskCreate", "TeamCreate"] {
             assert!(
                 description(name).contains("not executed"),
                 "{name}: {}",
@@ -8366,20 +8409,116 @@ printf 'pwsh:%s' "$1"
             .as_str()
             .expect("note")
             .contains("Recorded only"));
+    }
 
-        let cron: serde_json::Value = serde_json::from_str(
+    #[test]
+    fn cron_tools_describe_how_entries_actually_run() {
+        let specs = mvp_tool_specs();
+        let description = |name: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .map(|spec| spec.description)
+                .expect("spec should exist")
+        };
+        let create = description("CronCreate");
+        for expected in [
+            ".claw/crons.json",
+            "claw cron run-due",
+            "UTC",
+            "no background daemon",
+        ] {
+            assert!(create.contains(expected), "{expected}: {create}");
+        }
+        assert!(!create.contains("not executed"), "{create}");
+        assert!(description("CronList").contains("claw cron run-due"));
+        assert!(!description("CronList").contains("Nothing runs them"));
+    }
+
+    /// Points the working directory at a fresh repository and `CLAW_CONFIG_HOME` at a fresh
+    /// directory; restores both on drop. Hold `env_lock()` while it lives.
+    struct CronWorkspace {
+        root: PathBuf,
+        project: PathBuf,
+        config_home: PathBuf,
+        original_dir: PathBuf,
+        original_config_home: Option<std::ffi::OsString>,
+    }
+
+    impl CronWorkspace {
+        fn new(label: &str) -> Self {
+            let root = temp_path(label);
+            let project = root.join("project");
+            let config_home = root.join("config-home");
+            std::fs::create_dir_all(project.join(".git")).expect("project repo");
+            std::fs::create_dir_all(project.join("src")).expect("project src");
+            std::fs::create_dir_all(&config_home).expect("config home");
+            let original_dir = std::env::current_dir().expect("cwd");
+            let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+            std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+            std::env::set_current_dir(project.join("src")).expect("set cwd");
+            Self {
+                root,
+                project,
+                config_home,
+                original_dir,
+                original_config_home,
+            }
+        }
+    }
+
+    impl Drop for CronWorkspace {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.original_dir);
+            match self.original_config_home.take() {
+                Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+                None => std::env::remove_var("CLAW_CONFIG_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn cron_tools_persist_entries_in_the_project_store() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let workspace = CronWorkspace::new("cron-tools");
+        let store_path = workspace.project.join(".claw").join("crons.json");
+
+        let created: serde_json::Value = serde_json::from_str(
             &execute_tool(
                 "CronCreate",
-                &json!({ "schedule": "*/10 * * * *", "prompt": "check CI" }),
+                &json!({
+                    "schedule": "*/10 * * * *",
+                    "prompt": "check CI",
+                    "description": "CI watch",
+                    "permission_mode": "read-only"
+                }),
             )
-            .expect("valid cron should be recorded"),
+            .expect("valid cron should be saved"),
         )
         .expect("json");
-        assert_eq!(cron["scheduled"], false);
-        assert!(cron["note"]
+        let cron_id = created["cron_id"].as_str().expect("id").to_string();
+        assert!(cron_id.starts_with("cron_"));
+        assert_eq!(created["permission_mode"], "read-only");
+        assert_eq!(created["store"], store_path.display().to_string());
+        assert!(created["next_run_utc"]
+            .as_str()
+            .expect("next run")
+            .ends_with("0:00Z"));
+        assert!(created["note"]
             .as_str()
             .expect("note")
-            .contains("no cron scheduler"));
+            .contains("claw cron run-due"));
+
+        // The entry is on disk, so a later process (here: a fresh store handle) sees it.
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&store_path).expect("store file"))
+                .expect("store json");
+        assert_eq!(on_disk["version"], 1);
+        assert_eq!(on_disk["entries"][0]["cron_id"], cron_id.as_str());
+        assert_eq!(on_disk["entries"][0]["prompt"], "check CI");
 
         for invalid in ["every 10 minutes", "61 * * * *", "* * * *"] {
             let error = execute_tool(
@@ -8389,13 +8528,86 @@ printf 'pwsh:%s' "$1"
             .expect_err("invalid cron should be rejected");
             assert!(error.contains("invalid cron expression"), "{error}");
         }
+        assert!(execute_tool(
+            "CronCreate",
+            &json!({ "schedule": "@daily", "prompt": "x", "permission_mode": "yolo" })
+        )
+        .is_err());
+
         let listed: serde_json::Value =
             serde_json::from_str(&execute_tool("CronList", &json!({})).expect("CronList"))
                 .expect("json");
-        assert!(!listed["crons"]
-            .as_array()
-            .expect("crons")
-            .iter()
-            .any(|entry| entry["prompt"] == "never stored"));
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["crons"][0]["cron_id"], cron_id.as_str());
+        assert_eq!(listed["crons"][0]["run_count"], 0);
+        assert_eq!(listed["crons"][0]["last_status"], serde_json::Value::Null);
+
+        let deleted: serde_json::Value = serde_json::from_str(
+            &execute_tool("CronDelete", &json!({ "cron_id": cron_id })).expect("CronDelete"),
+        )
+        .expect("json");
+        assert_eq!(deleted["status"], "deleted");
+        assert!(execute_tool("CronDelete", &json!({ "cron_id": cron_id })).is_err());
+        let listed: serde_json::Value =
+            serde_json::from_str(&execute_tool("CronList", &json!({})).expect("CronList"))
+                .expect("json");
+        assert_eq!(listed["count"], 0);
+    }
+
+    #[test]
+    fn cron_create_refuses_full_access_unless_user_settings_allow_it() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let workspace = CronWorkspace::new("cron-danger");
+        let request = json!({
+            "schedule": "@daily",
+            "prompt": "rotate logs",
+            "permission_mode": "danger-full-access"
+        });
+
+        // The repository's own settings cannot opt in.
+        std::fs::write(
+            workspace.project.join(".claw.json"),
+            r#"{"cron": {"allowDangerFullAccess": true}}"#,
+        )
+        .expect("project settings");
+        let error = execute_tool("CronCreate", &request).expect_err("must be refused");
+        assert!(error.contains("allowDangerFullAccess"), "{error}");
+        assert!(!workspace.project.join(".claw").join("crons.json").exists());
+
+        std::fs::write(
+            workspace.config_home.join("settings.json"),
+            r#"{"cron": {"allowDangerFullAccess": true}}"#,
+        )
+        .expect("user settings");
+        let created: serde_json::Value = serde_json::from_str(
+            &execute_tool("CronCreate", &request).expect("allowed by the user"),
+        )
+        .expect("json");
+        assert_eq!(created["permission_mode"], "danger-full-access");
+    }
+
+    #[test]
+    fn cron_tools_report_a_corrupt_store_instead_of_overwriting_it() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let workspace = CronWorkspace::new("cron-corrupt");
+        let store_path = workspace.project.join(".claw").join("crons.json");
+        std::fs::create_dir_all(store_path.parent().expect("parent")).expect("claw dir");
+        std::fs::write(&store_path, "{ half written").expect("corrupt store");
+
+        let error = execute_tool(
+            "CronCreate",
+            &json!({ "schedule": "@hourly", "prompt": "check" }),
+        )
+        .expect_err("corrupt store");
+        assert!(error.contains("is corrupt"), "{error}");
+        assert!(execute_tool("CronList", &json!({})).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&store_path).expect("read"),
+            "{ half written"
+        );
     }
 }
