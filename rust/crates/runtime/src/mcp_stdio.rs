@@ -15,13 +15,16 @@ use crate::config::{McpTransport, RuntimeConfig, ScopedMcpServerConfig};
 use crate::mcp::mcp_tool_name;
 use crate::mcp_client::{McpClientBootstrap, McpClientTransport, McpStdioTransport};
 
+// Unit tests spawn real Python servers, often while the whole workspace builds and tests in
+// parallel; sub-second limits made them flaky. Tests that need to hit a timeout set short limits
+// explicitly through `McpServerManager::with_request_timeouts`.
 #[cfg(test)]
-const MCP_INITIALIZE_TIMEOUT_MS: u64 = 200;
+const MCP_INITIALIZE_TIMEOUT_MS: u64 = 5_000;
 #[cfg(not(test))]
 const MCP_INITIALIZE_TIMEOUT_MS: u64 = 10_000;
 
 #[cfg(test)]
-const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 300;
+const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 5_000;
 #[cfg(not(test))]
 const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 30_000;
 
@@ -378,6 +381,10 @@ pub struct McpServerManager {
     skipped_servers: Vec<SkippedMcpServer>,
     tool_index: BTreeMap<String, ToolRoute>,
     next_request_id: u64,
+    /// Limit for `initialize`.
+    initialize_timeout_ms: u64,
+    /// Limit for `tools/list`, `resources/list` and `resources/read`.
+    request_timeout_ms: u64,
 }
 
 impl McpServerManager {
@@ -426,7 +433,18 @@ impl McpServerManager {
             skipped_servers: Vec::new(),
             tool_index: BTreeMap::new(),
             next_request_id: 1,
+            initialize_timeout_ms: MCP_INITIALIZE_TIMEOUT_MS,
+            request_timeout_ms: MCP_LIST_TOOLS_TIMEOUT_MS,
         }
+    }
+
+    /// Overrides the `initialize` and list/read request limits (tool calls keep their
+    /// per-server `toolCallTimeoutMs`).
+    #[must_use]
+    pub fn with_request_timeouts(mut self, initialize_ms: u64, request_ms: u64) -> Self {
+        self.initialize_timeout_ms = initialize_ms;
+        self.request_timeout_ms = request_ms;
+        self
     }
 
     #[must_use]
@@ -701,6 +719,7 @@ impl McpServerManager {
         &mut self,
         server_name: &str,
     ) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
+        let request_timeout_ms = self.request_timeout_ms;
         self.ensure_server_ready(server_name).await?;
 
         let mut discovered_tools = Vec::new();
@@ -719,7 +738,7 @@ impl McpServerManager {
                 Self::run_process_request(
                     server_name,
                     "tools/list",
-                    MCP_LIST_TOOLS_TIMEOUT_MS,
+                    request_timeout_ms,
                     process.list_tools(
                         request_id,
                         Some(McpListToolsParams {
@@ -769,6 +788,7 @@ impl McpServerManager {
         &mut self,
         server_name: &str,
     ) -> Result<McpListResourcesResult, McpServerManagerError> {
+        let request_timeout_ms = self.request_timeout_ms;
         self.ensure_server_ready(server_name).await?;
 
         let mut resources = Vec::new();
@@ -787,7 +807,7 @@ impl McpServerManager {
                 Self::run_process_request(
                     server_name,
                     "resources/list",
-                    MCP_LIST_TOOLS_TIMEOUT_MS,
+                    request_timeout_ms,
                     process.list_resources(
                         request_id,
                         Some(McpListResourcesParams {
@@ -833,6 +853,7 @@ impl McpServerManager {
         server_name: &str,
         uri: &str,
     ) -> Result<McpReadResourceResult, McpServerManagerError> {
+        let request_timeout_ms = self.request_timeout_ms;
         self.ensure_server_ready(server_name).await?;
 
         let request_id = self.take_request_id();
@@ -849,7 +870,7 @@ impl McpServerManager {
                 Self::run_process_request(
                     server_name,
                     "resources/read",
-                    MCP_LIST_TOOLS_TIMEOUT_MS,
+                    request_timeout_ms,
                     process.read_resource(
                         request_id,
                         McpReadResourceParams {
@@ -942,6 +963,7 @@ impl McpServerManager {
         &mut self,
         server_name: &str,
     ) -> Result<(), McpServerManagerError> {
+        let initialize_timeout_ms = self.initialize_timeout_ms;
         if self.server_process_exited(server_name)? {
             self.reset_server(server_name).await?;
         }
@@ -987,7 +1009,7 @@ impl McpServerManager {
                 Self::run_process_request(
                     server_name,
                     "initialize",
-                    MCP_INITIALIZE_TIMEOUT_MS,
+                    initialize_timeout_ms,
                     process.initialize(request_id, default_initialize_params()),
                 )
                 .await
@@ -2595,7 +2617,9 @@ mod tests {
                     ]),
                 ),
             )]);
-            let mut manager = McpServerManager::from_servers(&servers);
+            // The explicit short-timeout path: the hung initialize must time out quickly.
+            let mut manager =
+                McpServerManager::from_servers(&servers).with_request_timeouts(200, 300);
 
             let tools = manager
                 .discover_tools()
@@ -2844,6 +2868,18 @@ mod tests {
         assert_eq!(unsupported[0].server_name, "http");
         assert_eq!(unsupported[1].server_name, "sdk");
         assert_eq!(unsupported[2].server_name, "ws");
+    }
+
+    #[test]
+    fn test_builds_use_generous_default_mcp_request_timeouts() {
+        // Sub-second defaults made discovery tests fail whenever the machine was busy.
+        let manager = McpServerManager::from_servers(&BTreeMap::new());
+        assert!(manager.initialize_timeout_ms >= 5_000);
+        assert!(manager.request_timeout_ms >= 5_000);
+
+        let manager = manager.with_request_timeouts(200, 300);
+        assert_eq!(manager.initialize_timeout_ms, 200);
+        assert_eq!(manager.request_timeout_ms, 300);
     }
 
     #[test]
