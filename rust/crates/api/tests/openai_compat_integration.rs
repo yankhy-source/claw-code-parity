@@ -64,6 +64,40 @@ async fn send_message_uses_openai_compatible_endpoint_and_auth() {
 }
 
 #[tokio::test]
+async fn openai_requests_clamp_default_max_tokens_to_the_model_output_limit() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![http_response(
+            "200 OK",
+            "application/json",
+            "{\"id\":\"chatcmpl_limit\",\"model\":\"gpt-4o\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}",
+        )],
+    )
+    .await;
+
+    // The CLI and sub-agents ask for `max_tokens_for_model`, which is above gpt-4o's ceiling.
+    let request = MessageRequest {
+        model: "gpt-4o".to_string(),
+        max_tokens: api::max_tokens_for_model("gpt-4o"),
+        ..sample_request(false)
+    };
+    assert!(request.max_tokens > 16_384);
+    let client = OpenAiCompatClient::new("openai-test-key", OpenAiCompatConfig::openai())
+        .with_base_url(server.base_url());
+    client
+        .send_message(&request)
+        .await
+        .expect("request should succeed");
+
+    let captured = state.lock().await;
+    let body: serde_json::Value =
+        serde_json::from_str(&captured.first().expect("captured request").body).expect("json");
+    assert_eq!(body["model"], json!("gpt-4o"));
+    assert_eq!(body["max_tokens"], json!(16_384));
+}
+
+#[tokio::test]
 async fn send_message_accepts_full_chat_completions_endpoint_override() {
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let body = concat!(

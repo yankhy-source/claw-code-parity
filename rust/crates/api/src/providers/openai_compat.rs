@@ -663,7 +663,9 @@ fn build_chat_completion_request(request: &MessageRequest, config: OpenAiCompatC
     } else {
         "max_tokens"
     };
-    payload[max_tokens_field] = json!(request.max_tokens);
+    let max_tokens = openai_output_token_limit(&request.model, config)
+        .map_or(request.max_tokens, |limit| request.max_tokens.min(limit));
+    payload[max_tokens_field] = json!(max_tokens);
 
     if request.stream && should_request_stream_usage(config) {
         payload["stream_options"] = json!({ "include_usage": true });
@@ -789,6 +791,37 @@ fn uses_max_completion_tokens(model: &str, config: OpenAiCompatConfig) -> bool {
         .iter()
         .any(|family| model == *family || model.starts_with(&format!("{family}-")))
         || model.starts_with("gpt-5")
+}
+
+/// Documented output-token ceilings of `OpenAI` model families that sit below the default
+/// `max_tokens` the CLI and sub-agents request (64 000). `OpenAI` rejects any request asking for
+/// more than the model can produce, so the value is clamped. The first matching family wins.
+const OPENAI_OUTPUT_TOKEN_LIMITS: &[(&str, u32)] = &[
+    ("gpt-4o-2024-05-13", 4_096),
+    ("gpt-4o", 16_384),
+    ("chatgpt-4o", 16_384),
+    ("gpt-4.1", 32_768),
+    ("gpt-4.5", 16_384),
+    ("gpt-4-turbo", 4_096),
+    ("gpt-4-1106", 4_096),
+    ("gpt-4-0125", 4_096),
+    ("gpt-4", 8_192),
+    ("gpt-3.5-turbo", 4_096),
+    ("o1-preview", 32_768),
+];
+
+/// The output-token ceiling of `model` on `OpenAI`, if it is one of the families above. Other
+/// OpenAI-compatible servers (xAI, local gateways) are left alone.
+fn openai_output_token_limit(model: &str, config: OpenAiCompatConfig) -> Option<u32> {
+    if config.provider_name != "OpenAI" {
+        return None;
+    }
+    let model = model.trim().to_ascii_lowercase();
+    let model = model.rsplit('/').next().unwrap_or(&model);
+    OPENAI_OUTPUT_TOKEN_LIMITS
+        .iter()
+        .find(|(family, _)| model == *family || model.starts_with(&format!("{family}-")))
+        .map(|(_, limit)| *limit)
 }
 
 fn normalize_response(
@@ -1159,6 +1192,56 @@ mod tests {
             assert_eq!(payload["max_tokens"], json!(64), "{model}");
             assert!(payload.get("max_completion_tokens").is_none(), "{model}");
         }
+    }
+
+    #[test]
+    fn openai_max_tokens_are_clamped_to_the_model_output_limit() {
+        let payload_for = |model: &str, max_tokens: u32, config: OpenAiCompatConfig| {
+            let mut request = request_with_messages(model, vec![InputMessage::user_text("hi")]);
+            request.max_tokens = max_tokens;
+            build_chat_completion_request(&request, config)
+        };
+
+        for (model, limit) in [
+            ("gpt-4o", 16_384),
+            ("gpt-4o-mini", 16_384),
+            ("gpt-4o-2024-11-20", 16_384),
+            ("gpt-4o-2024-05-13", 4_096),
+            ("chatgpt-4o-latest", 16_384),
+            ("gpt-4.1", 32_768),
+            ("gpt-4.1-mini", 32_768),
+            ("gpt-4.1-nano-2025-04-14", 32_768),
+            ("gpt-4-turbo", 4_096),
+            ("gpt-4", 8_192),
+            ("gpt-3.5-turbo", 4_096),
+            ("openai/gpt-4o", 16_384),
+        ] {
+            let payload = payload_for(model, 64_000, OpenAiCompatConfig::openai());
+            assert_eq!(payload["max_tokens"], json!(limit), "{model}");
+        }
+        assert_eq!(
+            payload_for("o1-preview", 64_000, OpenAiCompatConfig::openai())
+                ["max_completion_tokens"],
+            json!(32_768)
+        );
+
+        // Smaller requests, models with a higher ceiling and other providers are untouched.
+        assert_eq!(
+            payload_for("gpt-4o", 1_024, OpenAiCompatConfig::openai())["max_tokens"],
+            json!(1_024)
+        );
+        for model in ["gpt-5", "o3-mini", "o4-mini"] {
+            let payload = payload_for(model, 64_000, OpenAiCompatConfig::openai());
+            assert_eq!(payload["max_completion_tokens"], json!(64_000), "{model}");
+        }
+        assert_eq!(
+            payload_for("grok-3", 64_000, OpenAiCompatConfig::xai())["max_tokens"],
+            json!(64_000)
+        );
+        assert_eq!(
+            payload_for("gpt-4o", 64_000, OpenAiCompatConfig::xai())["max_tokens"],
+            json!(64_000)
+        );
     }
 
     #[test]
