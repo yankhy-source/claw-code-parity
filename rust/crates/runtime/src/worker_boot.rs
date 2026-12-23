@@ -239,14 +239,19 @@ impl WorkerRegistry {
         // observation.
         if worker.status == WorkerStatus::PromptAccepted {
             if let Some(prompt) = worker.last_prompt.clone() {
-                if detect_prompt_misdelivery(&screen_lines, first_new_line, &prompt) {
+                let lowered_lines = screen_lines
+                    .iter()
+                    .map(|line| line.to_ascii_lowercase())
+                    .collect::<Vec<_>>();
+                if detect_prompt_misdelivery(&lowered_lines, first_new_line, &prompt) {
                     record_prompt_misdelivery(worker, prompt);
                     return Ok(worker.clone());
                 }
-                let new_output = screen_lines[first_new_line..]
-                    .join("\n")
-                    .to_ascii_lowercase();
-                if detect_running_cue(&new_output) {
+                let echo = PromptEcho::new(&prompt);
+                if lowered_lines[first_new_line..]
+                    .iter()
+                    .any(|line| is_running_cue_line(line, &echo))
+                {
                     worker.status = WorkerStatus::Running;
                     worker.last_error = None;
                     push_event(
@@ -518,16 +523,27 @@ fn record_prompt_misdelivery(worker: &mut Worker, prompt: String) {
 
 /// Index of the first line of `current` that was not already on the previous
 /// screen. Output that was appended (or scrolled up) keeps its old lines at
-/// the top; anything else counts as a fresh screen.
+/// the top. The previous screen's last line may also have been redrawn in
+/// place (the line the cursor sits on, such as a shell prompt being typed
+/// into), so a match that leaves that line out counts too; it is then new.
+/// Anything else counts as a fresh screen.
 fn first_new_line_index(previous: Option<&str>, current: &[&str]) -> usize {
     let Some(previous) = previous else {
         return 0;
     };
     let previous = previous.lines().collect::<Vec<_>>();
-    let longest = previous.len().min(current.len());
-    (1..=longest)
-        .rev()
-        .find(|&overlap| previous[previous.len() - overlap..] == current[..overlap])
+    let overlap = |previous: &[&str]| {
+        let longest = previous.len().min(current.len());
+        (1..=longest)
+            .rev()
+            .find(|&overlap| previous[previous.len() - overlap..] == current[..overlap])
+    };
+    overlap(&previous)
+        .or_else(|| {
+            previous
+                .split_last()
+                .and_then(|(_, kept_lines)| overlap(kept_lines))
+        })
         .unwrap_or(0)
 }
 
@@ -628,29 +644,74 @@ fn is_shell_prompt(trimmed: &str) -> bool {
         || trimmed.starts_with('#')
 }
 
-/// A misdelivered prompt shows up as a shell error on a new line, after the
-/// shell echoed the prompt back.
-fn detect_prompt_misdelivery(lines: &[&str], first_new_line: usize, prompt: &str) -> bool {
-    let Some(error_line) = lines
-        .iter()
-        .enumerate()
-        .skip(first_new_line)
-        .find(|(_, line)| is_shell_error_line(&line.to_ascii_lowercase()))
-        .map(|(index, _)| index)
-    else {
-        return false;
-    };
+/// The text a terminal shows when it echoes a sent prompt back, lowercased.
+struct PromptEcho {
+    /// The prompt's first non-empty line: what a shell runs, and fails on,
+    /// first.
+    first_line: String,
+    /// Every non-empty prompt line, to recognise echoed prompt text.
+    lines: Vec<String>,
+}
 
-    let first_prompt_line = prompt
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    first_prompt_line.is_empty()
-        || lines[..=error_line]
-            .join("\n")
-            .to_ascii_lowercase()
-            .contains(&first_prompt_line)
+impl PromptEcho {
+    fn new(prompt: &str) -> Self {
+        let lines = prompt
+            .lines()
+            .map(|line| line.trim().to_ascii_lowercase())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        Self {
+            first_line: lines.first().cloned().unwrap_or_default(),
+            lines,
+        }
+    }
+
+    /// Whether a lowercased screen line echoes the start of the prompt.
+    fn starts_on(&self, lowered_line: &str) -> bool {
+        !self.first_line.is_empty() && lowered_line.contains(&self.first_line)
+    }
+
+    /// Whether a lowercased screen line echoes any line of the prompt.
+    fn is_part_of(&self, lowered_line: &str) -> bool {
+        self.lines.iter().any(|line| lowered_line.contains(line))
+    }
+}
+
+/// Agent activity on a lowercased screen line. The prompt's own echo and
+/// shell errors (which quote the failed words back) never count, or a
+/// prompt such as "Keep working on it" would look like a running agent.
+fn is_running_cue_line(lowered_line: &str, echo: &PromptEcho) -> bool {
+    detect_running_cue(lowered_line)
+        && !echo.is_part_of(lowered_line)
+        && !is_shell_error_line(lowered_line)
+}
+
+/// A misdelivered prompt shows up as a shell error printed directly after
+/// the shell echoed the prompt back (blank lines aside). Only errors that are
+/// new since the last observation count, each judged against its own echo,
+/// and any agent activity after that echo rules it out: a coding agent that
+/// echoes the prompt and then reports a failed tool call was not misdelivered.
+fn detect_prompt_misdelivery(
+    lowered_lines: &[String],
+    first_new_line: usize,
+    prompt: &str,
+) -> bool {
+    let echo = PromptEcho::new(prompt);
+    (first_new_line..lowered_lines.len()).any(|error_index| {
+        if !is_shell_error_line(&lowered_lines[error_index]) {
+            return false;
+        }
+        let Some(echo_index) = (0..error_index)
+            .rev()
+            .find(|&index| !lowered_lines[index].trim().is_empty())
+        else {
+            return false;
+        };
+        echo.starts_on(&lowered_lines[echo_index])
+            && !lowered_lines[echo_index + 1..]
+                .iter()
+                .any(|line| is_running_cue_line(line, &echo))
+    })
 }
 
 fn is_shell_error_line(lowered_line: &str) -> bool {
@@ -1081,6 +1142,130 @@ mod tests {
         assert_eq!(error.kind, WorkerFailureKind::PromptDelivery);
         assert!(error.message.contains("replay limit"));
         assert!(registry.send_prompt(&worker.worker_id, None).is_err());
+    }
+
+    #[test]
+    fn agent_tool_errors_in_the_first_burst_are_not_misdelivery() {
+        let registry = WorkerRegistry::new();
+        let worker = ready_worker_with_prompt(&registry, "/tmp/repo-q", "cat the config file");
+
+        // The first poll lands after the agent already started and hit a
+        // failing tool call.
+        let observed = registry
+            .observe(
+                &worker.worker_id,
+                "> cat the config file\nThinking…\nRead config.toml: No such file or directory",
+            )
+            .expect("observe should succeed");
+        assert_eq!(observed.status, WorkerStatus::Running);
+        assert!(observed.replay_prompt.is_none());
+        assert!(observed.last_error.is_none());
+        assert!(!observed
+            .events
+            .iter()
+            .any(|event| event.kind == WorkerEventKind::PromptMisdelivery));
+
+        // A running cue printed after the error rules it out as well.
+        let other = ready_worker_with_prompt(&registry, "/tmp/repo-q2", "cat the config file");
+        let observed = registry
+            .observe(
+                &other.worker_id,
+                "> cat the config file\nRead config.toml: No such file or directory\nThinking…",
+            )
+            .expect("observe should succeed");
+        assert_eq!(observed.status, WorkerStatus::Running);
+        assert!(observed.replay_prompt.is_none());
+    }
+
+    #[test]
+    fn the_echoed_prompt_is_not_a_running_cue() {
+        let registry = WorkerRegistry::new();
+        let worker =
+            ready_worker_with_prompt(&registry, "/tmp/repo-r", "Keep working on the parser");
+
+        let echoed = registry
+            .observe(&worker.worker_id, "$ Keep working on the parser")
+            .expect("observe should succeed");
+        assert_eq!(echoed.status, WorkerStatus::PromptAccepted);
+
+        let misdelivered = registry
+            .observe(
+                &worker.worker_id,
+                "$ Keep working on the parser\nbash: Keep: command not found",
+            )
+            .expect("observe should succeed");
+        assert_eq!(misdelivered.status, WorkerStatus::ReadyForPrompt);
+        assert_eq!(
+            misdelivered.replay_prompt.as_deref(),
+            Some("Keep working on the parser")
+        );
+    }
+
+    #[test]
+    fn misdelivery_is_found_below_an_unrelated_shell_error() {
+        let registry = WorkerRegistry::new();
+        let worker = registry.create("/tmp/repo-s", &[], false);
+        registry
+            .observe(&worker.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+        registry
+            .send_prompt(&worker.worker_id, Some("Fix the build"))
+            .expect("prompt send should succeed");
+
+        let blocked = registry
+            .observe(
+                &worker.worker_id,
+                "bash: nvm: command not found\n$ Fix the build\nbash: Fix: command not found",
+            )
+            .expect("observe should succeed");
+        assert_eq!(blocked.status, WorkerStatus::Blocked);
+        assert_eq!(
+            blocked.last_error.expect("delivery error").kind,
+            WorkerFailureKind::PromptDelivery
+        );
+    }
+
+    #[test]
+    fn a_redrawn_prompt_line_does_not_make_old_errors_new() {
+        let registry = WorkerRegistry::new();
+        let prompt = "Implement worker handshake";
+        let worker = ready_worker_with_prompt(&registry, "/tmp/repo-t", prompt);
+        let first_screen = "% Implement worker handshake\nzsh: command not found: Implement\n%";
+        let first = registry
+            .observe(&worker.worker_id, first_screen)
+            .expect("observe should succeed");
+        assert_eq!(first.status, WorkerStatus::ReadyForPrompt);
+        registry
+            .send_prompt(&worker.worker_id, None)
+            .expect("replay should succeed");
+
+        // The shell redraws its last line with the replayed text; the old
+        // error above it must not count as a second misdelivery.
+        let redrawn = registry
+            .observe(
+                &worker.worker_id,
+                "% Implement worker handshake\nzsh: command not found: Implement\n% Implement worker handshake",
+            )
+            .expect("observe should succeed");
+        assert_eq!(redrawn.status, WorkerStatus::PromptAccepted);
+        assert_eq!(
+            redrawn
+                .events
+                .iter()
+                .filter(|event| event.kind == WorkerEventKind::PromptMisdelivery)
+                .count(),
+            1
+        );
+
+        // A fresh error below the redrawn line still counts.
+        let again = registry
+            .observe(
+                &worker.worker_id,
+                "% Implement worker handshake\nzsh: command not found: Implement\n% Implement worker handshake\nzsh: command not found: Implement",
+            )
+            .expect("observe should succeed");
+        assert_eq!(again.status, WorkerStatus::ReadyForPrompt);
+        assert_eq!(again.replay_prompt.as_deref(), Some(prompt));
     }
 
     #[test]
