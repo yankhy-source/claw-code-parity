@@ -4031,10 +4031,24 @@ fn warn_plugin_load_failures(failures: &[plugins::PluginLoadFailure]) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for failure in failures {
-        let message = failure.to_string();
+        let message = plugin_load_warning(failure);
         if reported.insert(message.clone()) {
-            eprintln!("warning: skipping plugin: {message}");
+            eprintln!("{message}");
         }
+    }
+}
+
+/// A broken plugin is skipped instead of stopping startup. For a plugin the settings
+/// enable, that means its hooks (a `PreToolUse` guard, say) are silently missing, so
+/// the warning says so plainly and names the way out.
+fn plugin_load_warning(failure: &plugins::PluginLoadFailure) -> String {
+    match failure.plugin_id() {
+        Some(plugin_id) if failure.is_enabled_but_inactive() => format!(
+            "warning: enabled plugin `{plugin_id}` is NOT active: its hooks (including any \
+             PreToolUse guards), tools and lifecycle commands are skipped this session. Fix \
+             the plugin or run `/plugin disable {plugin_id}`. Cause: {failure}"
+        ),
+        _ => format!("warning: skipping plugin: {failure}"),
     }
 }
 
@@ -7774,6 +7788,55 @@ UU conflicted.rs",
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn an_enabled_plugin_that_fails_to_load_gets_a_loud_warning() {
+        let root = temp_dir();
+        let config_home = root.join("config");
+        let external_dir = root.join("external");
+        for name in ["guard", "idle"] {
+            let plugin_root = external_dir.join(name);
+            fs::create_dir_all(plugin_root.join(".claude-plugin")).expect("manifest dir");
+            fs::write(
+                plugin_root.join(".claude-plugin").join("plugin.json"),
+                format!(
+                    r#"{{"name":"{name}","version":"1.0.0","description":"broken","hooks":{{"PreToolUse":["./hooks/missing.sh"]}}}}"#
+                ),
+            )
+            .expect("write broken manifest");
+        }
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_dir];
+        config
+            .enabled_plugins
+            .insert("guard@external".to_string(), true);
+        let report = PluginManager::new(config)
+            .plugin_registry_report()
+            .expect("report should build");
+        let warning_for = |plugin_id: &str| {
+            report
+                .failures()
+                .iter()
+                .find(|failure| failure.plugin_id() == Some(plugin_id))
+                .map_or_else(
+                    || panic!("no failure for {plugin_id}"),
+                    super::plugin_load_warning,
+                )
+        };
+
+        let guard = warning_for("guard@external");
+        let idle = warning_for("idle@external");
+
+        assert!(
+            guard.contains("enabled plugin `guard@external` is NOT active"),
+            "{guard}"
+        );
+        assert!(guard.contains("/plugin disable guard@external"), "{guard}");
+        assert!(idle.starts_with("warning: skipping plugin: "), "{idle}");
+        assert!(!idle.contains("NOT active"), "{idle}");
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

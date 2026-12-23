@@ -687,23 +687,72 @@ pub struct PluginLoadFailure {
     pub kind: PluginKind,
     pub source: String,
     error: Box<PluginError>,
+    plugin_id: Option<String>,
+    default_enabled: bool,
+    enabled_but_inactive: bool,
 }
 
 impl PluginLoadFailure {
+    /// The plugin id and `defaultEnabled` are read leniently from the manifest at
+    /// `plugin_root` (if its `name` can still be read), so a broken plugin can be
+    /// named in reports and disabled by id.
     #[must_use]
     pub fn new(plugin_root: PathBuf, kind: PluginKind, source: String, error: PluginError) -> Self {
+        let (plugin_id, default_enabled) = read_manifest_identity(&plugin_root)
+            .map_or((None, false), |(name, default_enabled)| {
+                (Some(plugin_id(&name, kind.marketplace())), default_enabled)
+            });
         Self {
             plugin_root,
             kind,
             source,
             error: Box::new(error),
+            plugin_id,
+            default_enabled,
+            enabled_but_inactive: false,
         }
+    }
+
+    /// Uses the id recorded at install time, which is known even when the manifest
+    /// can no longer be read.
+    fn with_plugin_id(mut self, plugin_id: &str) -> Self {
+        self.plugin_id = Some(plugin_id.to_string());
+        self
     }
 
     #[must_use]
     pub fn error(&self) -> &PluginError {
         self.error.as_ref()
     }
+
+    /// The id of the plugin that failed to load, when it could be determined.
+    #[must_use]
+    pub fn plugin_id(&self) -> Option<&str> {
+        self.plugin_id.as_deref()
+    }
+
+    /// Whether the settings enable this plugin and no healthy copy of it loaded, i.e.
+    /// its hooks (including any `PreToolUse` guard), tools and lifecycle commands are
+    /// missing from the session instead of merely unused.
+    #[must_use]
+    pub fn is_enabled_but_inactive(&self) -> bool {
+        self.enabled_but_inactive
+    }
+}
+
+/// Reads `name` and `defaultEnabled` from a manifest that may otherwise be invalid.
+fn read_manifest_identity(root: &Path) -> Option<(String, bool)> {
+    let contents = fs::read_to_string(plugin_manifest_path(root).ok()?).ok()?;
+    let manifest = serde_json::from_str::<Value>(&contents).ok()?;
+    let name = manifest.get("name")?.as_str()?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    let default_enabled = manifest
+        .get("defaultEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some((name.to_string(), default_enabled))
 }
 
 impl Display for PluginLoadFailure {
@@ -1301,7 +1350,7 @@ impl PluginManager {
         plugin_id: &str,
         enabled: bool,
     ) -> Result<PluginStateChange, PluginError> {
-        self.ensure_known_plugin(plugin_id)?;
+        self.ensure_known_plugin(plugin_id, enabled)?;
         let pinned_by = self
             .config
             .override_settings_paths
@@ -1434,6 +1483,7 @@ impl PluginManager {
                 || install_path.display().to_string(),
                 |record| describe_install_source(&record.source),
             );
+            let recorded_id = matched_record.map(|record| record.id.clone());
             match load_plugin_definition(&install_path, kind, source.clone(), kind.marketplace()) {
                 Ok(plugin) => {
                     if seen_ids.insert(plugin.metadata().id.clone()) {
@@ -1442,12 +1492,14 @@ impl PluginManager {
                     }
                 }
                 Err(error) => {
-                    discovery.push_failure(PluginLoadFailure::new(
-                        install_path,
-                        kind,
-                        source,
-                        error,
-                    ));
+                    // Mark the path as seen so the registry pass below does not load
+                    // (and report) the same broken plugin a second time.
+                    seen_paths.insert(install_path.clone());
+                    let failure = PluginLoadFailure::new(install_path, kind, source, error);
+                    discovery.push_failure(match &recorded_id {
+                        Some(plugin_id) => failure.with_plugin_id(plugin_id),
+                        None => failure,
+                    });
                 }
             }
         }
@@ -1475,12 +1527,15 @@ impl PluginManager {
                     }
                 }
                 Err(error) => {
-                    discovery.push_failure(PluginLoadFailure::new(
-                        record.install_path.clone(),
-                        record.kind,
-                        source,
-                        error,
-                    ));
+                    discovery.push_failure(
+                        PluginLoadFailure::new(
+                            record.install_path.clone(),
+                            record.kind,
+                            source,
+                            error,
+                        )
+                        .with_plugin_id(&record.id),
+                    );
                 }
             }
         }
@@ -1667,19 +1722,28 @@ impl PluginManager {
             })
     }
 
-    fn ensure_known_plugin(&self, plugin_id: &str) -> Result<(), PluginError> {
+    fn ensure_known_plugin(&self, plugin_id: &str, enabling: bool) -> Result<(), PluginError> {
         // Use the degraded report: a broken plugin elsewhere must not block toggling
         // a healthy one.
-        if self
-            .plugin_registry_report()?
-            .registry()
-            .contains(plugin_id)
+        let report = self.plugin_registry_report()?;
+        if report.registry().contains(plugin_id) {
+            return Ok(());
+        }
+        // A plugin that fails to load can still be disabled (silencing its load
+        // warning), but enabling it would claim a state that cannot take effect.
+        match report
+            .failures()
+            .iter()
+            .find(|failure| failure.plugin_id() == Some(plugin_id))
         {
-            Ok(())
-        } else {
-            Err(PluginError::NotFound(format!(
+            Some(_) if !enabling => Ok(()),
+            Some(failure) => Err(PluginError::CommandFailed(format!(
+                "plugin `{plugin_id}` cannot be enabled because it fails to load: {}",
+                failure.error()
+            ))),
+            None => Err(PluginError::NotFound(format!(
                 "plugin `{plugin_id}` is not installed or discoverable"
-            )))
+            ))),
         }
     }
 
@@ -1725,19 +1789,32 @@ impl PluginManager {
     }
 
     fn build_registry_report(&self, discovery: PluginDiscovery) -> PluginRegistryReport {
-        PluginRegistryReport::new(
-            PluginRegistry::new(
-                discovery
-                    .plugins
-                    .into_iter()
-                    .map(|plugin| {
-                        let enabled = self.is_enabled(plugin.metadata());
-                        RegisteredPlugin::new(plugin, enabled)
-                    })
-                    .collect(),
-            ),
-            discovery.failures,
-        )
+        let registry = PluginRegistry::new(
+            discovery
+                .plugins
+                .into_iter()
+                .map(|plugin| {
+                    let enabled = self.is_enabled(plugin.metadata());
+                    RegisteredPlugin::new(plugin, enabled)
+                })
+                .collect(),
+        );
+        let mut failures = discovery.failures;
+        for failure in &mut failures {
+            failure.enabled_but_inactive = failure.plugin_id.as_deref().is_some_and(|id| {
+                !registry.contains(id)
+                    && self
+                        .config
+                        .enabled_plugins
+                        .get(id)
+                        .copied()
+                        .unwrap_or(match failure.kind {
+                            PluginKind::External => false,
+                            PluginKind::Builtin | PluginKind::Bundled => failure.default_enabled,
+                        })
+            });
+        }
+        PluginRegistryReport::new(registry, failures)
     }
 }
 
@@ -3945,6 +4022,85 @@ mod tests {
         assert!(report.failures()[0]
             .plugin_root
             .ends_with(Path::new("broken-disabled")));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn broken_plugins_can_be_disabled_by_id_and_are_flagged_while_enabled() {
+        // given: an enabled guard plugin whose hook file has gone missing, and a
+        // broken plugin that is disabled anyway
+        let config_home = temp_dir("broken-toggle-by-id-home");
+        let external_dir = temp_dir("broken-toggle-by-id-external");
+        write_broken_plugin(&external_dir.join("guard"), "guard");
+        write_broken_plugin(&external_dir.join("idle"), "idle");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_dir.clone()];
+        config
+            .enabled_plugins
+            .insert("guard@external".to_string(), true);
+        let mut manager = PluginManager::new(config);
+        let is_inactive = |report: &PluginRegistryReport, plugin_id: &str| {
+            report
+                .failures()
+                .iter()
+                .find(|failure| failure.plugin_id() == Some(plugin_id))
+                .unwrap_or_else(|| panic!("failure for {plugin_id}"))
+                .is_enabled_but_inactive()
+        };
+
+        // when
+        let before = manager.plugin_registry_report().expect("report");
+        let enabled = manager.enable("idle@external");
+        let disabled = manager.disable("guard@external");
+        let after = manager.plugin_registry_report().expect("report");
+
+        // then
+        assert!(is_inactive(&before, "guard@external"));
+        assert!(!is_inactive(&before, "idle@external"));
+        assert!(
+            matches!(&enabled, Err(PluginError::CommandFailed(message)) if message.contains("fails to load")),
+            "{enabled:?}"
+        );
+        assert!(disabled.is_ok(), "{disabled:?}");
+        assert_eq!(
+            read_json(&manager.settings_path())["enabledPlugins"]["guard@external"],
+            false
+        );
+        assert!(
+            !is_inactive(&after, "guard@external"),
+            "once disabled, the broken plugin is only reported"
+        );
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(external_dir);
+    }
+
+    #[test]
+    fn an_installed_plugin_that_breaks_is_reported_once_under_its_recorded_id() {
+        // given: an installed (and therefore enabled) plugin whose hook file is deleted
+        let config_home = temp_dir("installed-breaks-home");
+        let source_root = temp_dir("installed-breaks-source");
+        write_external_plugin(&source_root, "fragile", "1.0.0");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        let install = manager
+            .install(source_root.to_str().expect("utf8 path"))
+            .expect("install should succeed");
+        fs::remove_file(install.install_path.join("hooks").join("pre.sh")).expect("break hook");
+
+        // when
+        let report = manager.plugin_registry_report().expect("report");
+
+        // then
+        let failures = report
+            .failures()
+            .iter()
+            .filter(|failure| failure.plugin_root == install.install_path)
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].plugin_id(), Some("fragile@external"));
+        assert!(failures[0].is_enabled_but_inactive());
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(source_root);

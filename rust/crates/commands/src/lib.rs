@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use plugins::{
-    PluginError, PluginKind, PluginLoadFailure, PluginManager, PluginRegistryReport,
-    PluginStateChange, PluginSummary,
+    PluginError, PluginKind, PluginLoadFailure, PluginManager, PluginMetadata,
+    PluginRegistryReport, PluginStateChange, PluginSummary,
 };
 use runtime::{
     compact_session, CompactionConfig, ConfigLoader, ConfigSource, McpOAuthConfig, McpServerConfig,
@@ -1790,8 +1790,16 @@ fn render_plugin_lines(
         });
     }
     for failure in failures {
+        let plugin = failure
+            .plugin_id()
+            .map_or_else(String::new, |plugin_id| format!("`{plugin_id}` "));
+        let state = if failure.is_enabled_but_inactive() {
+            " [enabled but NOT active: its hooks, tools and lifecycle commands are skipped]"
+        } else {
+            ""
+        };
         lines.push(format!(
-            "  Failed to load   {} plugin at {}: {}",
+            "  Failed to load   {} plugin {plugin}at {}{state}: {}",
             failure.kind,
             failure.plugin_root.display(),
             failure.error()
@@ -1835,10 +1843,23 @@ fn resolve_plugin_target(
     manager: &PluginManager,
     target: &str,
 ) -> Result<PluginSummary, PluginError> {
-    let mut matches = listed_plugins(&manager.plugin_registry_report()?)
+    let report = manager.plugin_registry_report()?;
+    let mut matches = listed_plugins(&report)
         .into_iter()
         .filter(|plugin| plugin.metadata.id == target || plugin.metadata.name == target)
         .collect::<Vec<_>>();
+    if matches.is_empty() {
+        // A plugin that fails to load can still be addressed by id or name, so it can
+        // be disabled; the manager refuses to enable it and says why.
+        matches = report
+            .failures()
+            .iter()
+            .filter_map(broken_plugin_summary)
+            .filter(|plugin| plugin.metadata.id == target || plugin.metadata.name == target)
+            .collect();
+        matches.sort_by(|left, right| left.metadata.id.cmp(&right.metadata.id));
+        matches.dedup_by(|left, right| left.metadata.id == right.metadata.id);
+    }
     match matches.len() {
         1 => Ok(matches.remove(0)),
         0 => Err(PluginError::NotFound(format!(
@@ -1848,6 +1869,27 @@ fn resolve_plugin_target(
             "plugin name `{target}` is ambiguous; use the full plugin id"
         ))),
     }
+}
+
+/// Stand-in summary for a plugin that failed to load but whose id is known.
+fn broken_plugin_summary(failure: &PluginLoadFailure) -> Option<PluginSummary> {
+    let plugin_id = failure.plugin_id()?;
+    let name = plugin_id
+        .rsplit_once('@')
+        .map_or(plugin_id, |(name, _)| name);
+    Some(PluginSummary {
+        metadata: PluginMetadata {
+            id: plugin_id.to_string(),
+            name: name.to_string(),
+            version: "unknown (fails to load)".to_string(),
+            description: String::new(),
+            kind: failure.kind,
+            source: failure.source.clone(),
+            default_enabled: false,
+            root: Some(failure.plugin_root.clone()),
+        },
+        enabled: failure.is_enabled_but_inactive(),
+    })
 }
 
 fn discover_definition_roots(cwd: &Path, leaf: &str) -> Vec<(DefinitionSource, PathBuf)> {
@@ -3988,6 +4030,41 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn a_broken_enabled_plugin_is_flagged_in_the_list_and_can_be_disabled() {
+        // given: an enabled plugin in an external dir whose hook file has gone missing
+        let config_home = temp_dir("broken-enabled-home");
+        let external_dir = temp_dir("broken-enabled-external");
+        write_broken_plugin(&external_dir.join("guard"), "guard");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_dir.clone()];
+        config
+            .enabled_plugins
+            .insert("guard@external".to_string(), true);
+        let mut manager = PluginManager::new(config);
+
+        // when
+        let list = handle_plugins_slash_command(Some("list"), None, &mut manager)
+            .expect("list should degrade")
+            .message;
+        let disable = handle_plugins_slash_command(Some("disable"), Some("guard"), &mut manager);
+        let list_after = handle_plugins_slash_command(Some("list"), None, &mut manager)
+            .expect("list should degrade")
+            .message;
+
+        // then
+        assert!(list.contains("guard@external"), "{list}");
+        assert!(list.contains("enabled but NOT active"), "{list}");
+        let disable = disable
+            .expect("a broken plugin can still be disabled")
+            .message;
+        assert!(disable.contains("disabled guard@external"), "{disable}");
+        assert!(!list_after.contains("NOT active"), "{list_after}");
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(external_dir);
     }
 
     #[test]
