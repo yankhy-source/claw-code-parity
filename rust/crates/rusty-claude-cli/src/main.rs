@@ -1545,8 +1545,14 @@ fn run_repl(
                 }
                 match SlashCommand::parse(&trimmed) {
                     Ok(Some(command)) => {
-                        if cli.handle_repl_command(command)? {
-                            cli.persist_session()?;
+                        match cli.handle_repl_command(command) {
+                            Ok(true) => {
+                                if let Err(error) = cli.persist_session() {
+                                    report_repl_error(error.as_ref());
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => report_repl_error(error.as_ref()),
                         }
                         continue;
                     }
@@ -1557,7 +1563,9 @@ fn run_repl(
                     }
                 }
                 editor.push_history(input);
-                cli.run_turn(&trimmed)?;
+                if let Err(error) = cli.run_turn(&trimmed) {
+                    report_repl_error(error.as_ref());
+                }
             }
             input::ReadOutcome::Cancel => {}
             input::ReadOutcome::Exit => {
@@ -1568,6 +1576,12 @@ fn run_repl(
     }
 
     Ok(())
+}
+
+/// A failed slash command or turn must not end the REPL: the session in `LiveCli` is still the
+/// last good one, so report the error and keep reading input.
+fn report_repl_error(error: &dyn std::error::Error) {
+    eprintln!("error: {error}");
 }
 
 #[derive(Debug, Clone)]
@@ -2232,7 +2246,7 @@ impl LiveCli {
                 false
             }
             SlashCommand::Status => {
-                self.print_status();
+                self.print_status()?;
                 false
             }
             SlashCommand::Bughunter { scope } => {
@@ -2264,7 +2278,7 @@ impl LiveCli {
                 false
             }
             SlashCommand::Sandbox => {
-                Self::print_sandbox_status();
+                print_sandbox_status_snapshot()?;
                 false
             }
             SlashCommand::Compact => {
@@ -2382,7 +2396,9 @@ impl LiveCli {
         Ok(())
     }
 
-    fn print_status(&self) {
+    fn print_status(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let context = status_context(Some(&self.session.path))
+            .map_err(|error| format!("/status could not load the workspace context: {error}"))?;
         let cumulative = self.runtime.usage().cumulative_usage();
         let latest = self.runtime.usage().current_turn_usage();
         println!(
@@ -2397,21 +2413,10 @@ impl LiveCli {
                     estimated_tokens: self.runtime.estimated_tokens(),
                 },
                 self.permission_mode.as_str(),
-                &status_context(Some(&self.session.path)).expect("status context should load"),
+                &context,
             )
         );
-    }
-
-    fn print_sandbox_status() {
-        let cwd = env::current_dir().expect("current dir");
-        let loader = ConfigLoader::default_for(&cwd);
-        let runtime_config = loader
-            .load()
-            .unwrap_or_else(|_| runtime::RuntimeConfig::empty());
-        println!(
-            "{}",
-            format_sandbox_report(&resolve_sandbox_status(runtime_config.sandbox(), &cwd))
-        );
+        Ok(())
     }
 
     fn set_model(&mut self, model: Option<String>) -> Result<bool, Box<dyn std::error::Error>> {
@@ -6541,6 +6546,51 @@ mod tests {
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
         std::env::remove_var("ANTHROPIC_API_KEY");
+    }
+
+    #[test]
+    fn status_and_sandbox_commands_report_errors_instead_of_panicking() {
+        let _guard = env_lock();
+        std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-status-errors");
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+
+        let (status, sandbox) = with_current_dir(&workspace, || {
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            // The config breaks after the REPL started, e.g. while the user edits it.
+            fs::write(workspace.join(".claw").join("settings.json"), "{ not json")
+                .expect("break config");
+            let status = cli.handle_repl_command(SlashCommand::Status);
+            // The working directory disappears under the running REPL.
+            fs::remove_dir_all(&workspace).expect("remove workspace");
+            let sandbox = cli.handle_repl_command(SlashCommand::Sandbox);
+            (
+                status.map_err(|error| error.to_string()),
+                sandbox.map_err(|error| error.to_string()),
+            )
+        });
+
+        let _ = fs::remove_dir_all(root);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let status_error = status.expect_err("/status should fail on a broken config");
+        assert!(
+            status_error.contains("/status could not load the workspace context"),
+            "{status_error}"
+        );
+        assert!(sandbox.is_err(), "/sandbox should fail without a cwd");
     }
 
     #[test]
