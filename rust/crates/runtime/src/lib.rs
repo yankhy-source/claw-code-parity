@@ -84,7 +84,7 @@ pub use mcp_stdio::{
     McpListToolsParams, McpListToolsResult, McpReadResourceParams, McpReadResourceResult,
     McpResource, McpResourceContents, McpServerManager, McpServerManagerError, McpStdioProcess,
     McpTool, McpToolCallContent, McpToolCallParams, McpToolCallResult, McpToolDiscoveryReport,
-    UnsupportedMcpServer,
+    McpToolNameCollision, SkippedMcpServer, UnsupportedMcpServer,
 };
 pub use memory::{
     render_memory_section, MemoryEntry, MemoryError, MemoryKind, MemoryScope, MemoryStats,

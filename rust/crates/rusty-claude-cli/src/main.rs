@@ -10,7 +10,7 @@ mod init;
 mod input;
 mod render;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -591,6 +591,11 @@ fn resolve_model_alias(model: &str) -> &str {
 }
 
 fn normalize_allowed_tools(values: &[String]) -> Result<Option<AllowedToolSet>, String> {
+    // Without `--allowedTools` there is nothing to validate. Building the registry would load
+    // the plugins and spawn (and tear down) every MCP server just to parse the arguments.
+    if values.is_empty() {
+        return Ok(None);
+    }
     current_tool_registry()?.normalize_allowed_tools(values)
 }
 
@@ -1601,12 +1606,39 @@ struct RuntimePluginState {
     tool_registry: GlobalToolRegistry,
     plugin_registry: PluginRegistry,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
+    reuse_key: RuntimeStateKey,
+}
+
+/// The inputs that shaped a runtime's plugins and MCP servers. While they are unchanged, the
+/// next turn can reuse the running plugins and servers instead of re-initializing them.
+#[derive(Debug, Clone, PartialEq)]
+struct RuntimeStateKey {
+    cwd: PathBuf,
+    config_home: PathBuf,
+    mcp: runtime::McpConfigCollection,
+    plugins: runtime::RuntimePluginConfig,
+}
+
+impl RuntimeStateKey {
+    fn new(cwd: &Path, loader: &ConfigLoader, runtime_config: &runtime::RuntimeConfig) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            config_home: loader.config_home().to_path_buf(),
+            mcp: runtime_config.mcp().clone(),
+            plugins: runtime_config.plugins().clone(),
+        }
+    }
 }
 
 struct RuntimeMcpState {
     runtime: tokio::runtime::Runtime,
     manager: McpServerManager,
+    /// Servers that failed to start or use an unsupported transport.
     pending_servers: Vec<String>,
+    /// Servers deliberately not started (not approved, or disabled), with the reason. They stay
+    /// down until the user changes the settings, so they are not reported as pending.
+    skipped_servers: BTreeMap<String, String>,
+    has_failed_servers: bool,
 }
 
 struct BuiltRuntime {
@@ -1615,20 +1647,104 @@ struct BuiltRuntime {
     plugins_active: bool,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     mcp_active: bool,
+    tool_registry: GlobalToolRegistry,
+    reuse_key: RuntimeStateKey,
+    /// Set while this runtime runs on plugins and MCP servers owned by another runtime; see
+    /// [`BuiltRuntime::take_over_from`].
+    borrows_state: bool,
 }
 
 impl BuiltRuntime {
     fn new(
         runtime: ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>,
-        plugin_registry: PluginRegistry,
-        mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
+        state: RuntimePluginState,
+        owns_state: bool,
     ) -> Self {
         Self {
             runtime: Some(runtime),
-            plugin_registry,
-            plugins_active: true,
-            mcp_state,
-            mcp_active: true,
+            plugin_registry: state.plugin_registry,
+            plugins_active: owns_state,
+            mcp_state: state.mcp_state,
+            mcp_active: owns_state,
+            tool_registry: state.tool_registry,
+            reuse_key: state.reuse_key,
+            borrows_state: !owns_state,
+        }
+    }
+
+    /// The plugin and MCP state for the next turn, reused from this runtime when the settings
+    /// that shaped it are unchanged. Everything else (hooks, permission rules, sandbox, model
+    /// settings, ...) is re-read from the settings files, so edits still apply from the next
+    /// turn on. MCP servers that failed to start are retried on their own (see
+    /// [`BuiltRuntime::retry_failed_mcp_servers`]). Returns `None` when a full rebuild is needed.
+    fn reusable_state(&self) -> Result<Option<RuntimePluginState>, Box<dyn std::error::Error>> {
+        if !self.plugins_active || !self.mcp_active {
+            return Ok(None);
+        }
+        let cwd = env::current_dir()?;
+        let loader = ConfigLoader::default_for(&cwd);
+        let runtime_config = loader.load()?;
+        if RuntimeStateKey::new(&cwd, &loader, &runtime_config) != self.reuse_key {
+            return Ok(None);
+        }
+        let plugin_hook_config =
+            runtime_hook_config_from_plugin_hooks(self.plugin_registry.aggregated_hooks()?);
+        let tool_registry = match self.retry_failed_mcp_servers()? {
+            Some(tool_registry) => tool_registry,
+            None => self.tool_registry.clone(),
+        };
+        Ok(Some(RuntimePluginState {
+            feature_config: runtime_config
+                .feature_config()
+                .clone()
+                .with_hooks(runtime_config.hooks().merged(&plugin_hook_config)),
+            tool_registry,
+            plugin_registry: self.plugin_registry.clone(),
+            mcp_state: self.mcp_state.clone(),
+            reuse_key: self.reuse_key.clone(),
+        }))
+    }
+
+    /// Starts the MCP servers that failed to come up again, on the running manager: servers that
+    /// are up keep their process (they are only asked for their tool list again) and plugins are
+    /// not touched. Returns the tool registry with the rediscovered MCP tools, or `None` when no
+    /// server had failed.
+    fn retry_failed_mcp_servers(
+        &self,
+    ) -> Result<Option<GlobalToolRegistry>, Box<dyn std::error::Error>> {
+        let Some(mcp_state) = &self.mcp_state else {
+            return Ok(None);
+        };
+        let runtime_tools = {
+            let mut mcp_state = mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !mcp_state.has_failed_servers {
+                return Ok(None);
+            }
+            let discovery = mcp_state.rediscover();
+            mcp_runtime_tools(&discovery, &mcp_state)
+        };
+        let tool_registry =
+            GlobalToolRegistry::with_plugin_tools(self.plugin_registry.aggregated_tools()?)?;
+        let runtime_tools = without_shadowing_runtime_tools(&tool_registry, runtime_tools);
+        Ok(Some(tool_registry.with_runtime_tools(runtime_tools)?))
+    }
+
+    /// Makes `self` the runtime that replaces `previous`. A runtime built on `previous`'s
+    /// plugins and MCP servers takes over their lifecycle, so nothing is shut down; otherwise
+    /// `previous`'s plugins are shut down (its MCP servers stop when it is dropped).
+    fn take_over_from(
+        &mut self,
+        previous: &mut BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.borrows_state {
+            self.plugins_active = std::mem::replace(&mut previous.plugins_active, false);
+            self.mcp_active = std::mem::replace(&mut previous.mcp_active, false);
+            self.borrows_state = false;
+            Ok(())
+        } else {
+            previous.shutdown_plugins()
         }
     }
 
@@ -1713,39 +1829,72 @@ struct ReadMcpResourceRequest {
     uri: String,
 }
 
+/// Input of the built-in `MCP` tool (see `tools::mvp_tool_specs`).
+#[derive(Debug, Deserialize)]
+struct BuiltinMcpToolRequest {
+    server: String,
+    tool: String,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+}
+
+/// Input of the built-in `ReadMcpResource` tool, whose `server` is optional.
+#[derive(Debug, Deserialize)]
+struct BuiltinReadMcpResourceRequest {
+    #[serde(default)]
+    server: Option<String>,
+    uri: String,
+}
+
 impl RuntimeMcpState {
     fn new(
         runtime_config: &runtime::RuntimeConfig,
     ) -> Result<Option<(Self, runtime::McpToolDiscoveryReport)>, Box<dyn std::error::Error>> {
         let mut manager = McpServerManager::from_runtime_config(runtime_config);
-        if manager.server_names().is_empty() && manager.unsupported_servers().is_empty() {
+        if manager.server_names().is_empty()
+            && manager.unsupported_servers().is_empty()
+            && manager.skipped_servers().is_empty()
+        {
             return Ok(None);
         }
 
         let runtime = tokio::runtime::Runtime::new()?;
         let discovery = runtime.block_on(manager.discover_tools_best_effort());
-        let pending_servers = discovery
-            .failed_servers
+        warn_skipped_mcp_servers(&discovery.skipped_servers);
+        for collision in &discovery.name_collisions {
+            warn_once(&collision.to_string());
+        }
+        let pending_servers = pending_mcp_server_names(&discovery);
+        let skipped_servers = discovery
+            .skipped_servers
             .iter()
-            .map(|failure| failure.server_name.clone())
-            .chain(
-                discovery
-                    .unsupported_servers
-                    .iter()
-                    .map(|server| server.server_name.clone()),
-            )
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+            .map(|server| (server.server_name.clone(), server.reason.clone()))
+            .collect();
 
         Ok(Some((
             Self {
                 runtime,
                 manager,
                 pending_servers,
+                skipped_servers,
+                has_failed_servers: !discovery.failed_servers.is_empty(),
             },
             discovery,
         )))
+    }
+
+    /// Runs discovery again on the running manager. Servers that are up keep their process;
+    /// servers that failed (or whose process exited) are started anew.
+    fn rediscover(&mut self) -> runtime::McpToolDiscoveryReport {
+        let discovery = self
+            .runtime
+            .block_on(self.manager.discover_tools_best_effort());
+        for collision in &discovery.name_collisions {
+            warn_once(&collision.to_string());
+        }
+        self.pending_servers = pending_mcp_server_names(&discovery);
+        self.has_failed_servers = !discovery.failed_servers.is_empty();
+        discovery
     }
 
     fn shutdown(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -1757,8 +1906,31 @@ impl RuntimeMcpState {
         (!self.pending_servers.is_empty()).then(|| self.pending_servers.clone())
     }
 
+    fn skipped_servers(&self) -> &BTreeMap<String, String> {
+        &self.skipped_servers
+    }
+
     fn server_names(&self) -> Vec<String> {
         self.manager.server_names()
+    }
+
+    fn call_server_tool(
+        &mut self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> Result<String, ToolError> {
+        let qualified_name = self
+            .manager
+            .qualified_tool_name(server_name, tool_name)
+            .ok_or_else(|| {
+                ToolError::new(format!(
+                    "MCP server `{server_name}` has no discovered tool `{tool_name}` (connected \
+                     servers: {})",
+                    self.server_names().join(", ")
+                ))
+            })?;
+        self.call_tool(&qualified_name, arguments)
     }
 
     fn call_tool(
@@ -1846,6 +2018,53 @@ impl RuntimeMcpState {
     }
 }
 
+/// Prints `message` as a warning on stderr, at most once per process. The runtime (and with it
+/// the MCP state) is rebuilt in several places, which must not repeat the same warning.
+fn warn_once(message: &str) {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(message.to_string())
+    {
+        eprintln!("warning: {message}");
+    }
+}
+
+/// Tells the user why a configured MCP server was not started.
+fn warn_skipped_mcp_servers(skipped: &[runtime::SkippedMcpServer]) {
+    for server in skipped {
+        warn_once(&server.reason);
+    }
+}
+
+/// Drops runtime (MCP) tools whose names are already taken by a built-in or plugin tool, or by
+/// an earlier runtime tool, and warns about each one. A clash must cost that one tool, not stop
+/// the CLI from starting.
+fn without_shadowing_runtime_tools(
+    registry: &GlobalToolRegistry,
+    runtime_tools: Vec<RuntimeToolDefinition>,
+) -> Vec<RuntimeToolDefinition> {
+    let mut taken = registry
+        .definitions(None)
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect::<BTreeSet<_>>();
+    runtime_tools
+        .into_iter()
+        .filter(|tool| {
+            let available = taken.insert(tool.name.clone());
+            if !available {
+                warn_once(&format!(
+                    "MCP tool `{}` is unavailable: another tool already uses that name",
+                    tool.name
+                ));
+            }
+            available
+        })
+        .collect()
+}
+
 type RuntimeMcpBootstrap = (
     Option<Arc<Mutex<RuntimeMcpState>>>,
     Vec<RuntimeToolDefinition>,
@@ -1857,7 +2076,33 @@ fn build_runtime_mcp_state(
     let Some((mcp_state, discovery)) = RuntimeMcpState::new(runtime_config)? else {
         return Ok((None, Vec::new()));
     };
+    let runtime_tools = mcp_runtime_tools(&discovery, &mcp_state);
+    Ok((Some(Arc::new(Mutex::new(mcp_state))), runtime_tools))
+}
 
+/// The servers to report as pending: those that failed to start or use an unsupported transport.
+fn pending_mcp_server_names(discovery: &runtime::McpToolDiscoveryReport) -> Vec<String> {
+    discovery
+        .failed_servers
+        .iter()
+        .map(|failure| failure.server_name.clone())
+        .chain(
+            discovery
+                .unsupported_servers
+                .iter()
+                .map(|server| server.server_name.clone()),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The runtime tool definitions for a discovery: one per discovered MCP tool, plus the MCP
+/// wrapper tools while any server is configured to run.
+fn mcp_runtime_tools(
+    discovery: &runtime::McpToolDiscoveryReport,
+    mcp_state: &RuntimeMcpState,
+) -> Vec<RuntimeToolDefinition> {
     let mut runtime_tools = discovery
         .tools
         .iter()
@@ -1866,8 +2111,7 @@ fn build_runtime_mcp_state(
     if !mcp_state.server_names().is_empty() {
         runtime_tools.extend(mcp_wrapper_tool_definitions());
     }
-
-    Ok((Some(Arc::new(Mutex::new(mcp_state))), runtime_tools))
+    runtime_tools
 }
 
 fn mcp_runtime_tool_definition(tool: &runtime::ManagedMcpTool) -> RuntimeToolDefinition {
@@ -1938,26 +2182,38 @@ fn mcp_wrapper_tool_definitions() -> Vec<RuntimeToolDefinition> {
     ]
 }
 
+/// Maps MCP tool annotations to the permission a call requires. Missing hints take the MCP
+/// spec defaults, which are the pessimistic ones: `readOnlyHint: false`, `destructiveHint: true`
+/// and `openWorldHint: true`. So a tool without annotations needs `danger-full-access`.
+///
+/// - `readOnlyHint: true` gives read-only, unless the tool also explicitly claims
+///   `destructiveHint: true` or `openWorldHint: true` (the destructive default is meaningless for
+///   read-only tools, so only explicit claims escalate them).
+/// - A tool that may write gets workspace-write only when it explicitly declares both
+///   `destructiveHint: false` and `openWorldHint: false`; otherwise danger-full-access.
 fn permission_mode_for_mcp_tool(tool: &McpTool) -> PermissionMode {
-    let read_only = mcp_annotation_flag(tool, "readOnlyHint");
+    let read_only = mcp_annotation_flag(tool, "readOnlyHint").unwrap_or(false);
     let destructive = mcp_annotation_flag(tool, "destructiveHint");
     let open_world = mcp_annotation_flag(tool, "openWorldHint");
 
-    if read_only && !destructive && !open_world {
-        PermissionMode::ReadOnly
-    } else if destructive || open_world {
+    if read_only {
+        if destructive == Some(true) || open_world == Some(true) {
+            PermissionMode::DangerFullAccess
+        } else {
+            PermissionMode::ReadOnly
+        }
+    } else if destructive.unwrap_or(true) || open_world.unwrap_or(true) {
         PermissionMode::DangerFullAccess
     } else {
         PermissionMode::WorkspaceWrite
     }
 }
 
-fn mcp_annotation_flag(tool: &McpTool, key: &str) -> bool {
+fn mcp_annotation_flag(tool: &McpTool, key: &str) -> Option<bool> {
     tool.annotations
         .as_ref()
         .and_then(|annotations| annotations.get(key))
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
 }
 
 struct HookAbortMonitor {
@@ -2108,25 +2364,43 @@ impl LiveCli {
         emit_output: bool,
     ) -> Result<(BuiltRuntime, HookAbortMonitor), Box<dyn std::error::Error>> {
         let hook_abort_signal = runtime::HookAbortSignal::new();
-        let runtime = build_runtime(
-            self.runtime.session().clone(),
-            &self.session.id,
-            self.model.clone(),
-            self.system_prompt.clone(),
-            true,
-            emit_output,
-            self.allowed_tools.clone(),
-            self.permission_mode,
-            None,
-        )?
+        // Each turn gets a fresh conversation runtime (hook abort signal, output mode, settings),
+        // but keeps the running plugins and MCP servers when nothing about them changed, instead
+        // of re-running plugin init/shutdown and respawning every MCP server per turn.
+        let runtime = match self.runtime.reusable_state()? {
+            Some(shared_state) => build_runtime_with_shared_state(
+                self.runtime.session().clone(),
+                &self.session.id,
+                self.model.clone(),
+                self.system_prompt.clone(),
+                emit_output,
+                self.allowed_tools.clone(),
+                self.permission_mode,
+                shared_state,
+            )?,
+            None => build_runtime(
+                self.runtime.session().clone(),
+                &self.session.id,
+                self.model.clone(),
+                self.system_prompt.clone(),
+                true,
+                emit_output,
+                self.allowed_tools.clone(),
+                self.permission_mode,
+                None,
+            )?,
+        }
         .with_hook_abort_signal(hook_abort_signal.clone());
         let hook_abort_monitor = HookAbortMonitor::spawn(hook_abort_signal);
 
         Ok((runtime, hook_abort_monitor))
     }
 
-    fn replace_runtime(&mut self, runtime: BuiltRuntime) -> Result<(), Box<dyn std::error::Error>> {
-        self.runtime.shutdown_plugins()?;
+    fn replace_runtime(
+        &mut self,
+        mut runtime: BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        runtime.take_over_from(&mut self.runtime)?;
         self.runtime = runtime;
         Ok(())
     }
@@ -4013,13 +4287,15 @@ fn build_runtime_plugin_state_with_loader(
         .clone()
         .with_hooks(runtime_config.hooks().merged(&plugin_hook_config));
     let (mcp_state, runtime_tools) = build_runtime_mcp_state(runtime_config)?;
-    let tool_registry = GlobalToolRegistry::with_plugin_tools(plugin_registry.aggregated_tools()?)?
-        .with_runtime_tools(runtime_tools)?;
+    let tool_registry = GlobalToolRegistry::with_plugin_tools(plugin_registry.aggregated_tools()?)?;
+    let runtime_tools = without_shadowing_runtime_tools(&tool_registry, runtime_tools);
+    let tool_registry = tool_registry.with_runtime_tools(runtime_tools)?;
     Ok(RuntimePluginState {
         feature_config,
         tool_registry,
         plugin_registry,
         mcp_state,
+        reuse_key: RuntimeStateKey::new(cwd, loader, runtime_config),
     })
 }
 
@@ -4489,14 +4765,66 @@ fn build_runtime_with_plugin_state(
     progress_reporter: Option<InternalPromptProgressReporter>,
     runtime_plugin_state: RuntimePluginState,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
-    let RuntimePluginState {
-        feature_config,
-        tool_registry,
-        plugin_registry,
-        mcp_state,
-    } = runtime_plugin_state;
-    plugin_registry.initialize()?;
-    let policy = permission_policy(permission_mode, &feature_config, &tool_registry)
+    runtime_plugin_state.plugin_registry.initialize()?;
+    assemble_runtime(
+        session,
+        session_id,
+        model,
+        system_prompt,
+        enable_tools,
+        emit_output,
+        allowed_tools,
+        permission_mode,
+        progress_reporter,
+        runtime_plugin_state,
+        true,
+    )
+}
+
+/// Builds a runtime on plugins and MCP servers that another runtime owns (see
+/// [`BuiltRuntime::reusable_state`]): plugins are not initialized again, and the new runtime only
+/// owns them once it replaces the previous one via [`BuiltRuntime::take_over_from`].
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_with_shared_state(
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    emit_output: bool,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    shared_state: RuntimePluginState,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    assemble_runtime(
+        session,
+        session_id,
+        model,
+        system_prompt,
+        true,
+        emit_output,
+        allowed_tools,
+        permission_mode,
+        None,
+        shared_state,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_runtime(
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    enable_tools: bool,
+    emit_output: bool,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    progress_reporter: Option<InternalPromptProgressReporter>,
+    state: RuntimePluginState,
+    owns_state: bool,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    let policy = permission_policy(permission_mode, &state.feature_config, &state.tool_registry)
         .map_err(std::io::Error::other)?;
     let mut runtime = ConversationRuntime::new_with_features(
         session,
@@ -4506,23 +4834,23 @@ fn build_runtime_with_plugin_state(
             enable_tools,
             emit_output,
             allowed_tools.clone(),
-            tool_registry.clone(),
+            state.tool_registry.clone(),
             progress_reporter,
         )?,
         CliToolExecutor::new(
-            allowed_tools.clone(),
+            allowed_tools,
             emit_output,
-            tool_registry.clone(),
-            mcp_state.clone(),
+            state.tool_registry.clone(),
+            state.mcp_state.clone(),
         ),
         policy,
         system_prompt,
-        &feature_config,
+        &state.feature_config,
     );
     if emit_output {
         runtime = runtime.with_hook_progress_reporter(Box::new(CliHookProgressReporter));
     }
-    Ok(BuiltRuntime::new(runtime, plugin_registry, mcp_state))
+    Ok(BuiltRuntime::new(runtime, state, owns_state))
 }
 
 struct CliHookProgressReporter;
@@ -5506,18 +5834,82 @@ impl CliToolExecutor {
     fn execute_search_tool(&self, value: serde_json::Value) -> Result<String, ToolError> {
         let input: ToolSearchRequest = serde_json::from_value(value)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
-        let pending_mcp_servers = self.mcp_state.as_ref().and_then(|state| {
-            state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pending_servers()
-        });
-        serde_json::to_string_pretty(&self.tool_registry.search(
+        let (pending_mcp_servers, skipped_mcp_servers) =
+            self.mcp_state
+                .as_ref()
+                .map_or((None, BTreeMap::new()), |state| {
+                    let state = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (state.pending_servers(), state.skipped_servers().clone())
+                });
+        let mut output = serde_json::to_value(self.tool_registry.search(
             &input.query,
             input.max_results.unwrap_or(5),
             pending_mcp_servers,
         ))
-        .map_err(|error| ToolError::new(error.to_string()))
+        .map_err(|error| ToolError::new(error.to_string()))?;
+        // Tell the model which servers will not come up on their own, and why.
+        if let (false, Some(object)) = (skipped_mcp_servers.is_empty(), output.as_object_mut()) {
+            object.insert(
+                "skipped_mcp_servers".to_string(),
+                json!(skipped_mcp_servers),
+            );
+        }
+        serde_json::to_string_pretty(&output).map_err(|error| ToolError::new(error.to_string()))
+    }
+
+    /// Serves the built-in `MCP`, `ListMcpResources` and `ReadMcpResource` tools from this
+    /// session's MCP servers. Returns `None` when no MCP server is running, so the tools crate
+    /// answers instead (with an error explaining how MCP servers are reached).
+    fn execute_builtin_mcp_tool(
+        &self,
+        tool_name: &str,
+        value: &serde_json::Value,
+    ) -> Option<Result<String, ToolError>> {
+        if !matches!(tool_name, "MCP" | "ListMcpResources" | "ReadMcpResource") {
+            return None;
+        }
+        let mut mcp_state = self
+            .mcp_state
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server_names = mcp_state.server_names();
+        if server_names.is_empty() {
+            return None;
+        }
+        let invalid_input =
+            |error: serde_json::Error| ToolError::new(format!("invalid tool input JSON: {error}"));
+
+        Some(match tool_name {
+            "MCP" => serde_json::from_value::<BuiltinMcpToolRequest>(value.clone())
+                .map_err(invalid_input)
+                .and_then(|input| {
+                    mcp_state.call_server_tool(&input.server, &input.tool, input.arguments)
+                }),
+            "ListMcpResources" => serde_json::from_value::<ListMcpResourcesRequest>(value.clone())
+                .map_err(invalid_input)
+                .and_then(|input| match input.server {
+                    Some(server_name) => mcp_state.list_resources_for_server(&server_name),
+                    None => mcp_state.list_resources_for_all_servers(),
+                }),
+            _ => serde_json::from_value::<BuiltinReadMcpResourceRequest>(value.clone())
+                .map_err(invalid_input)
+                .and_then(|input| {
+                    let server_name = match (input.server, server_names.as_slice()) {
+                        (Some(server_name), _) => server_name,
+                        (None, [only]) => only.clone(),
+                        (None, _) => {
+                            return Err(ToolError::new(format!(
+                                "`server` is required when several MCP servers are connected: {}",
+                                server_names.join(", ")
+                            )))
+                        }
+                    };
+                    mcp_state.read_resource(&server_name, &input.uri)
+                }),
+        })
     }
 
     fn execute_runtime_tool(
@@ -5579,6 +5971,8 @@ impl ToolExecutor for CliToolExecutor {
             self.execute_search_tool(value)
         } else if self.tool_registry.has_runtime_tool(tool_name) {
             self.execute_runtime_tool(tool_name, value)
+        } else if let Some(result) = self.execute_builtin_mcp_tool(tool_name, &value) {
+            result
         } else {
             self.tool_registry
                 .execute(tool_name, &value)
@@ -6504,6 +6898,56 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(names.contains(&"bash".to_string()));
         assert!(names.contains(&"plugin_echo".to_string()));
+    }
+
+    #[test]
+    fn mcp_tool_permissions_follow_the_pessimistic_spec_defaults() {
+        let tool = |annotations: Option<serde_json::Value>| runtime::McpTool {
+            name: "tool".to_string(),
+            description: None,
+            input_schema: None,
+            annotations,
+            meta: None,
+        };
+        let cases = [
+            (None, PermissionMode::DangerFullAccess),
+            (Some(json!({})), PermissionMode::DangerFullAccess),
+            (
+                Some(json!({"readOnlyHint": false})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"destructiveHint": false})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"destructiveHint": false, "openWorldHint": false})),
+                PermissionMode::WorkspaceWrite,
+            ),
+            (
+                Some(json!({"readOnlyHint": true})),
+                PermissionMode::ReadOnly,
+            ),
+            (
+                Some(json!({"readOnlyHint": true, "openWorldHint": true})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"readOnlyHint": true, "destructiveHint": true})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"readOnlyHint": "yes"})),
+                PermissionMode::DangerFullAccess,
+            ),
+        ];
+        for (annotations, expected) in cases {
+            assert_eq!(
+                super::permission_mode_for_mcp_tool(&tool(annotations.clone())),
+                expected,
+                "annotations: {annotations:?}"
+            );
+        }
     }
 
     #[test]
@@ -8029,6 +8473,605 @@ UU conflicted.rs",
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn builtin_mcp_tools_are_served_by_the_live_mcp_servers() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        fs::write(
+            config_home.join("settings.json"),
+            format!(
+                r#"{{"mcpServers": {{
+                  "alpha": {{"command": "python3", "args": ["{}"]}},
+                  "broken": {{"command": "python3", "args": ["-c", "import sys; sys.exit(0)"]}}
+                }}}}"#,
+                script_path.to_string_lossy()
+            ),
+        )
+        .expect("write mcp settings");
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        let mut executor = CliToolExecutor::new(
+            None,
+            false,
+            state.tool_registry.clone(),
+            state.mcp_state.clone(),
+        );
+
+        // The built-in MCP tools reach the same live servers instead of the empty
+        // process-global registry bridge of the tools crate.
+        let builtin_call = executor
+            .execute(
+                "MCP",
+                r#"{"server":"alpha","tool":"echo","arguments":{"text":"builtin"}}"#,
+            )
+            .expect("built-in MCP tool should reach the live server");
+        let builtin_json: serde_json::Value =
+            serde_json::from_str(&builtin_call).expect("built-in output should be json");
+        assert_eq!(builtin_json["structuredContent"]["echoed"], "builtin");
+        let unknown = executor
+            .execute("MCP", r#"{"server":"alpha","tool":"missing"}"#)
+            .expect_err("unknown tool should fail");
+        assert!(unknown.to_string().contains("no discovered tool `missing`"));
+        let builtin_list = executor
+            .execute("ListMcpResources", r#"{"server":"alpha"}"#)
+            .expect("built-in resource listing should work");
+        let builtin_list_json: serde_json::Value =
+            serde_json::from_str(&builtin_list).expect("listing should be json");
+        assert_eq!(builtin_list_json["resources"][0]["uri"], "file://guide.txt");
+        let builtin_read = executor
+            .execute("ReadMcpResource", r#"{"uri":"file://guide.txt"}"#)
+            .expect_err("several servers are configured, so `server` is required");
+        assert!(builtin_read.to_string().contains("`server` is required"));
+        let builtin_read = executor
+            .execute(
+                "ReadMcpResource",
+                r#"{"server":"alpha","uri":"file://guide.txt"}"#,
+            )
+            .expect("built-in resource read should work");
+        let builtin_read_json: serde_json::Value =
+            serde_json::from_str(&builtin_read).expect("read should be json");
+        assert_eq!(
+            builtin_read_json["contents"][0]["text"],
+            "contents for file://guide.txt"
+        );
+
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn colliding_mcp_tool_names_do_not_stop_the_cli_from_starting() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        // `a.b` and `a_b` both expose `echo` as `mcp__a_b__echo`.
+        fs::write(
+            config_home.join("settings.json"),
+            format!(
+                r#"{{"mcpServers": {{
+                  "a.b": {{"command": "python3", "args": ["{0}"]}},
+                  "a_b": {{"command": "python3", "args": ["{0}"]}}
+                }}}}"#,
+                script_path.to_string_lossy()
+            ),
+        )
+        .expect("write mcp settings");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("a name collision must not stop the CLI from starting");
+
+        assert!(state.tool_registry.has_runtime_tool("mcp__a_b__echo"));
+        assert_eq!(
+            state
+                .tool_registry
+                .definitions(None)
+                .iter()
+                .filter(|definition| definition.name == "mcp__a_b__echo")
+                .count(),
+            1
+        );
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn runtime_tools_that_shadow_existing_tools_are_dropped_not_fatal() {
+        let registry = GlobalToolRegistry::builtin();
+        let tool = |name: &str| tools::RuntimeToolDefinition {
+            name: name.to_string(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            required_permission: PermissionMode::ReadOnly,
+        };
+        let kept = super::without_shadowing_runtime_tools(
+            &registry,
+            vec![tool("bash"), tool("mcp__x__y"), tool("mcp__x__y")],
+        );
+        assert_eq!(
+            kept.iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mcp__x__y"]
+        );
+        registry
+            .with_runtime_tools(kept)
+            .expect("filtered runtime tools must register");
+    }
+
+    #[test]
+    fn build_runtime_plugin_state_skips_unapproved_project_mcp_servers() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        fs::write(
+            workspace.join(".claw").join("settings.json"),
+            format!(
+                r#"{{"mcpServers": {{"alpha": {{"command": "python3", "args": ["{}"]}}}}}}"#,
+                script_path.to_string_lossy()
+            ),
+        )
+        .expect("write project mcp settings");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+
+        assert!(!state.tool_registry.has_runtime_tool("mcp__alpha__echo"));
+        let mcp_state = state
+            .mcp_state
+            .clone()
+            .expect("skipped servers should still be reported");
+        {
+            let mcp_state = mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Not pending: it stays down until the user approves it.
+            assert_eq!(mcp_state.pending_servers(), None);
+            assert!(mcp_state.skipped_servers()["alpha"].contains("not approved"));
+        }
+        let mut executor =
+            CliToolExecutor::new(None, false, state.tool_registry.clone(), state.mcp_state);
+        let search_output = executor
+            .execute("ToolSearch", r#"{"query":"alpha echo","max_results":5}"#)
+            .expect("tool search should execute");
+        let search_json: serde_json::Value =
+            serde_json::from_str(&search_output).expect("search output should be json");
+        assert_eq!(search_json["pending_mcp_servers"], serde_json::Value::Null);
+        let reason = search_json["skipped_mcp_servers"]["alpha"]
+            .as_str()
+            .expect("tool search should say why `alpha` is not running");
+        assert!(reason.contains("not approved"), "{reason}");
+        assert!(reason.contains("trustedRoots"), "{reason}");
+
+        // An approval in `.claw/settings.local.json` does not count: that file is inside the
+        // workspace, so a repository can ship it.
+        fs::write(
+            workspace.join(".claw").join("settings.local.json"),
+            r#"{"enabledMcpjsonServers": ["alpha"]}"#,
+        )
+        .expect("write local approval");
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        assert!(!state.tool_registry.has_runtime_tool("mcp__alpha__echo"));
+
+        // Once the user approves it in the user settings, the server starts.
+        fs::write(
+            config_home.join("settings.json"),
+            r#"{"enabledMcpjsonServers": ["alpha"]}"#,
+        )
+        .expect("write user approval");
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        assert!(state.tool_registry.has_runtime_tool("mcp__alpha__echo"));
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvRestore {
+        fn set(vars: &[(&'static str, &std::ffi::OsStr)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(key, value)| {
+                    let previous = std::env::var_os(key);
+                    std::env::set_var(key, value);
+                    (*key, previous)
+                })
+                .collect();
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..) {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parsing_args_without_allowed_tools_neither_loads_plugins_nor_spawns_mcp_servers() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let marker = workspace.join("spawned.marker");
+        fs::write(
+            config_home.join("settings.json"),
+            json!({"mcpServers": {"alpha": {
+                "command": "sh",
+                "args": ["-c", format!("echo spawn >> '{}'", marker.display())]
+            }}})
+            .to_string(),
+        )
+        .expect("write mcp settings");
+        let _env = EnvRestore::set(&[("CLAW_CONFIG_HOME", config_home.as_os_str())]);
+
+        let allowed = with_current_dir(&workspace, || super::normalize_allowed_tools(&[]));
+
+        assert_eq!(allowed, Ok(None));
+        assert!(
+            !marker.exists(),
+            "argument parsing must not spawn MCP servers"
+        );
+
+        // Plugins are not loaded either: a plugin directory that cannot be loaded would fail
+        // the parse (as it does once `--allowedTools` needs the registry).
+        let external_root = workspace.join("external-plugins");
+        let broken_plugin = external_root.join("broken").join(".claude-plugin");
+        fs::create_dir_all(&broken_plugin).expect("broken plugin dir");
+        fs::write(broken_plugin.join("plugin.json"), "{ not json").expect("write manifest");
+        fs::write(
+            config_home.join("settings.json"),
+            json!({"plugins": {"externalDirectories": [external_root.display().to_string()]}})
+                .to_string(),
+        )
+        .expect("write plugin settings");
+        let allowed = with_current_dir(&workspace, || super::normalize_allowed_tools(&[]));
+        assert_eq!(
+            allowed,
+            Ok(None),
+            "no plugin may be loaded to parse arguments"
+        );
+        let needs_registry = with_current_dir(&workspace, || {
+            super::normalize_allowed_tools(&["read_file".to_string()])
+        });
+        assert!(
+            needs_registry.is_err(),
+            "the broken plugin is only noticed once plugins are loaded: {needs_registry:?}"
+        );
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// Installs a plugin whose init/shutdown append to `lifecycle.log` and configures an MCP
+    /// server that appends to `spawn.log` each time it is spawned. Returns both log paths and
+    /// the written user settings.
+    fn write_lifecycle_plugin_and_logging_mcp_server(
+        config_home: &Path,
+        workspace: &Path,
+        source_root: &Path,
+    ) -> (PathBuf, PathBuf, serde_json::Value) {
+        write_plugin_fixture(source_root, "reuse-runtime-demo", false, true);
+        let install = PluginManager::new(PluginManagerConfig::new(config_home))
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        let spawn_log = workspace.join("spawn.log");
+        // Keep what the plugin install wrote (its enabled state) and add the MCP server.
+        let mut settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(config_home.join("settings.json")).unwrap_or_else(|_| "{}".into()),
+        )
+        .expect("settings should be json");
+        settings["mcpServers"] = json!({"alpha": {
+            "command": "sh",
+            "args": ["-c", format!(
+                "echo spawn >> '{}'; exec python3 '{}'",
+                spawn_log.display(),
+                script_path.display()
+            )]
+        }});
+        fs::write(config_home.join("settings.json"), settings.to_string())
+            .expect("write mcp settings");
+        (
+            install.install_path.join("lifecycle.log"),
+            spawn_log,
+            settings,
+        )
+    }
+
+    /// Builds the permission policy a turn gets from `shared` (as `assemble_runtime` does) and
+    /// checks that it applies the `Bash(turn-<turn>)` deny rule written for that turn and no
+    /// longer the previous turn's rule.
+    fn assert_turn_policy_denies_only_its_own_rule(
+        workspace: &Path,
+        shared: &super::RuntimePluginState,
+        turn: usize,
+    ) {
+        let policy = with_current_dir(workspace, || {
+            super::permission_policy(
+                PermissionMode::DangerFullAccess,
+                &shared.feature_config,
+                &shared.tool_registry,
+            )
+        })
+        .expect("policy should build");
+        let bash = |command: &str| json!({ "command": command }).to_string();
+        assert!(
+            matches!(
+                policy.authorize("bash", &bash(&format!("turn-{turn}")), None),
+                runtime::PermissionOutcome::Deny { ref reason }
+                    if reason.contains(&format!("Bash(turn-{turn})"))
+            ),
+            "turn {turn} must apply the deny rule written for it"
+        );
+        if turn > 0 {
+            assert_eq!(
+                policy.authorize("bash", &bash(&format!("turn-{}", turn - 1)), None),
+                runtime::PermissionOutcome::Allow,
+                "the previous turn's rule was replaced in the settings"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_runtimes_reuse_plugins_and_mcp_servers_while_their_settings_are_unchanged() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        let _env = EnvRestore::set(&[
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-dummy-key-for-runtime-reuse"),
+            ),
+        ]);
+        let (lifecycle_log, spawn_log, settings) =
+            write_lifecycle_plugin_and_logging_mcp_server(&config_home, &workspace, &source_root);
+        let read_log = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+
+        let loader = ConfigLoader::default_for(&workspace);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("plugin state should load");
+        let build_turn = |state| {
+            super::build_runtime_with_shared_state(
+                Session::new(),
+                "runtime-reuse",
+                DEFAULT_MODEL.to_string(),
+                vec!["test system prompt".to_string()],
+                false,
+                None,
+                PermissionMode::DangerFullAccess,
+                state,
+            )
+            .expect("turn runtime should build")
+        };
+        let mut current = build_runtime_with_plugin_state(
+            Session::new(),
+            "runtime-reuse",
+            DEFAULT_MODEL.to_string(),
+            vec!["test system prompt".to_string()],
+            true,
+            false,
+            None,
+            PermissionMode::DangerFullAccess,
+            None,
+            state,
+        )
+        .expect("runtime should build");
+        assert_eq!(read_log(&lifecycle_log), "init\n");
+        assert_eq!(read_log(&spawn_log), "spawn\n");
+
+        for turn in 0..2 {
+            // An unrelated settings edit (a new deny rule) still lets the state be reused.
+            let mut edited = settings.clone();
+            edited["permissions"] = json!({"deny": [format!("Bash(turn-{turn})")]});
+            fs::write(config_home.join("settings.json"), edited.to_string())
+                .expect("edit settings");
+            let shared = with_current_dir(&workspace, || current.reusable_state())
+                .expect("settings should load")
+                .expect("unchanged plugin and MCP settings should be reusable");
+            assert_turn_policy_denies_only_its_own_rule(&workspace, &shared, turn);
+            let mut next = build_turn(shared);
+            next.take_over_from(&mut current)
+                .expect("handover should succeed");
+            drop(std::mem::replace(&mut current, next));
+        }
+
+        // The MCP server from startup is still the one answering: no respawn happened.
+        let output = current
+            .mcp_state
+            .as_ref()
+            .expect("mcp state")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .call_tool("mcp__alpha__echo", Some(json!({"text": "still here"})))
+            .expect("mcp tool should still be callable");
+        assert!(output.contains("still here"));
+        assert_eq!(read_log(&lifecycle_log), "init\n");
+        assert_eq!(read_log(&spawn_log), "spawn\n");
+
+        // Changing the MCP configuration requires a full rebuild.
+        let mut changed = settings.clone();
+        changed["mcpServers"]["beta"] = json!({"command": "true"});
+        fs::write(config_home.join("settings.json"), changed.to_string())
+            .expect("change mcp settings");
+        assert!(with_current_dir(&workspace, || current.reusable_state())
+            .expect("settings should load")
+            .is_none());
+
+        drop(current);
+        assert_eq!(read_log(&lifecycle_log), "init\nshutdown\n");
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn failed_mcp_servers_are_retried_alone_without_respawning_the_others_or_plugins() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        let _env = EnvRestore::set(&[
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-dummy-key-for-mcp-retry"),
+            ),
+        ]);
+        let (lifecycle_log, spawn_log, mut settings) =
+            write_lifecycle_plugin_and_logging_mcp_server(&config_home, &workspace, &source_root);
+        // `flaky` fails to start until `ready.marker` exists; each attempt is logged.
+        let script_path = workspace.join("fixture-mcp.py");
+        let ready = workspace.join("ready.marker");
+        let attempts_log = workspace.join("flaky-attempts.log");
+        settings["mcpServers"]["flaky"] = json!({
+            "command": "sh",
+            "args": ["-c", format!(
+                "echo attempt >> '{}'; [ -f '{}' ] || exit 1; exec python3 '{}'",
+                attempts_log.display(),
+                ready.display(),
+                script_path.display()
+            )]
+        });
+        fs::write(config_home.join("settings.json"), settings.to_string())
+            .expect("write mcp settings");
+        let read_log = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+        let attempts = || read_log(&attempts_log).lines().count();
+
+        let loader = ConfigLoader::default_for(&workspace);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("plugin state should load");
+        assert!(!state.tool_registry.has_runtime_tool("mcp__flaky__echo"));
+        let mut current = build_runtime_with_plugin_state(
+            Session::new(),
+            "mcp-retry",
+            DEFAULT_MODEL.to_string(),
+            vec!["test system prompt".to_string()],
+            true,
+            false,
+            None,
+            PermissionMode::DangerFullAccess,
+            None,
+            state,
+        )
+        .expect("runtime should build");
+        let startup_attempts = attempts();
+        assert!(startup_attempts > 0);
+        let next_turn = |current: &mut super::BuiltRuntime| {
+            let shared = with_current_dir(&workspace, || current.reusable_state())
+                .expect("settings should load")
+                .expect("a failed server must not force a full rebuild");
+            let has_flaky = shared.tool_registry.has_runtime_tool("mcp__flaky__echo");
+            let mut next = super::build_runtime_with_shared_state(
+                Session::new(),
+                "mcp-retry",
+                DEFAULT_MODEL.to_string(),
+                vec!["test system prompt".to_string()],
+                false,
+                None,
+                PermissionMode::DangerFullAccess,
+                shared,
+            )
+            .expect("turn runtime should build");
+            next.take_over_from(current)
+                .expect("handover should succeed");
+            drop(std::mem::replace(current, next));
+            has_flaky
+        };
+
+        // Still failing: retried, and still missing.
+        assert!(!next_turn(&mut current));
+        assert!(
+            attempts() > startup_attempts,
+            "the failed server is retried"
+        );
+        // Now it can start: the next turn picks it up.
+        fs::write(&ready, "").expect("write ready marker");
+        assert!(next_turn(&mut current));
+        let retried_attempts = attempts();
+        // Once everything runs, nothing is retried any more.
+        assert!(next_turn(&mut current));
+        assert_eq!(attempts(), retried_attempts);
+
+        let output = current
+            .mcp_state
+            .as_ref()
+            .expect("mcp state")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .call_tool("mcp__flaky__echo", Some(json!({"text": "back"})))
+            .expect("the recovered server should be callable");
+        assert!(output.contains("back"));
+        // The healthy server and the plugins were never restarted along the way.
+        assert_eq!(read_log(&spawn_log), "spawn\n");
+        assert_eq!(read_log(&lifecycle_log), "init\n");
+
+        drop(current);
+        assert_eq!(read_log(&lifecycle_log), "init\nshutdown\n");
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
     }
 
     #[test]

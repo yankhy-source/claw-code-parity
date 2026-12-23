@@ -157,6 +157,8 @@ Canonical scenario map: `rust/mock_parity_scenarios.json`
 - `RemoteTrigger` remains a stub response.
 - `TestingPermission` remains test-only.
 - Task, team, cron, MCP, and LSP are no longer just fixed-payload stubs in `execute_tool()`, but several remain registry-backed approximations rather than full external-runtime integrations.
+- `LSP` has no language-server transport: it serves cached diagnostics of registered servers and fails with an explicit error for every other action (and when no server is registered) instead of reporting a placeholder success.
+- The registry-backed `MCP`, `ListMcpResources`, `ReadMcpResource` and `McpAuth` tools fail with actionable errors when their server is not registered in-process. The claw CLI routes `MCP`, `ListMcpResources` and `ReadMcpResource` to its live MCP servers; `McpAuth` has no OAuth flow.
 - Bash deep validation remains branch-only until `36dac6c` is merged.
 
 ## Reconciled from the older PARITY checklist

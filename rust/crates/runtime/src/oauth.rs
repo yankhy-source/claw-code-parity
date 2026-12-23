@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -354,15 +354,65 @@ fn read_credentials_root(path: &PathBuf) -> io::Result<Map<String, Value>> {
     }
 }
 
-fn write_credentials_root(path: &PathBuf, root: &Map<String, Value>) -> io::Result<()> {
+fn write_credentials_root(path: &Path, root: &Map<String, Value>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let rendered = serde_json::to_string_pretty(&Value::Object(root.clone()))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let temp_path = path.with_extension("json.tmp");
-    fs::write(&temp_path, format!("{rendered}\n"))?;
-    fs::rename(temp_path, path)
+    write_private_file_atomically(path, format!("{rendered}\n").as_bytes())
+}
+
+/// Replaces `path` with `contents` so that the secret is never readable by other users and a
+/// crash never leaves a torn file: the bytes go to a fresh temp file next to `path`, created
+/// exclusively (`O_EXCL`, so a planted file or symlink is never followed) with mode 0600, synced,
+/// and then atomically renamed over `path`.
+fn write_private_file_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("credentials.json");
+
+    for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let temp_path = parent.join(format!(
+            ".{file_name}.{}.{nanos}.{}.tmp",
+            std::process::id(),
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&temp_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = file
+            .write_all(contents)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&temp_path, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        return result;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique temporary credentials file",
+    ))
 }
 
 fn base64url_encode(bytes: &[u8]) -> String {
@@ -569,6 +619,65 @@ mod tests {
 
         std::env::remove_var("CLAW_CONFIG_HOME");
         std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_credentials_are_private_and_never_follow_a_planted_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = env_lock();
+        let config_home = temp_config_home();
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        let path = credentials_path().expect("credentials path");
+        let parent = path.parent().expect("parent").to_path_buf();
+        std::fs::create_dir_all(&parent).expect("create parent");
+        // An existing world-readable file must end up private, too.
+        std::fs::write(&path, "{\"other\":\"value\"}\n").expect("seed credentials");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod seed");
+        // The old fixed temp name, planted as a symlink to a file the attacker wants written.
+        let victim = config_home.join("victim.txt");
+        std::fs::write(&victim, "untouched").expect("seed victim");
+        std::os::unix::fs::symlink(&victim, path.with_extension("json.tmp"))
+            .expect("plant symlink");
+
+        save_oauth_credentials(&OAuthTokenSet {
+            access_token: "secret-access-token".to_string(),
+            refresh_token: None,
+            expires_at: None,
+            scopes: Vec::new(),
+        })
+        .expect("save credentials");
+
+        let mode = std::fs::metadata(&path)
+            .expect("credentials metadata")
+            .permissions()
+            .mode();
+        let victim_contents = std::fs::read_to_string(&victim).expect("read victim");
+        let saved = std::fs::read_to_string(&path).expect("read saved credentials");
+        let leftovers = std::fs::read_dir(&parent)
+            .expect("list config home")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("tmp"))
+                    && name != "credentials.json.tmp"
+            })
+            .collect::<Vec<_>>();
+        std::env::remove_var("CLAW_CONFIG_HOME");
+        std::fs::remove_dir_all(config_home).expect("cleanup temp dir");
+
+        assert_eq!(mode & 0o777, 0o600, "credentials must be owner-only");
+        assert_eq!(victim_contents, "untouched");
+        assert!(saved.contains("secret-access-token"));
+        assert!(saved.contains("\"other\": \"value\""));
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
     }
 
     #[test]

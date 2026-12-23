@@ -15,13 +15,16 @@ use crate::config::{McpTransport, RuntimeConfig, ScopedMcpServerConfig};
 use crate::mcp::mcp_tool_name;
 use crate::mcp_client::{McpClientBootstrap, McpClientTransport, McpStdioTransport};
 
+// Unit tests spawn real Python servers, often while the whole workspace builds and tests in
+// parallel; sub-second limits made them flaky. Tests that need to hit a timeout set short limits
+// explicitly through `McpServerManager::with_request_timeouts`.
 #[cfg(test)]
-const MCP_INITIALIZE_TIMEOUT_MS: u64 = 200;
+const MCP_INITIALIZE_TIMEOUT_MS: u64 = 5_000;
 #[cfg(not(test))]
 const MCP_INITIALIZE_TIMEOUT_MS: u64 = 10_000;
 
 #[cfg(test)]
-const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 300;
+const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 5_000;
 #[cfg(not(test))]
 const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 30_000;
 
@@ -236,11 +239,48 @@ pub struct McpDiscoveryFailure {
     pub error: String,
 }
 
+/// A configured server that was deliberately not started (for example a server from a workspace
+/// settings file the user has not approved).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedMcpServer {
+    pub server_name: String,
+    pub reason: String,
+}
+
+/// Two discovered tools whose names normalize to the same qualified tool name. The first one (in
+/// server-name order, then in the order its server listed them) keeps the name; the other one
+/// is not routed and not offered to the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolNameCollision {
+    pub qualified_name: String,
+    pub kept_server: String,
+    pub kept_tool: String,
+    pub dropped_server: String,
+    pub dropped_tool: String,
+}
+
+impl std::fmt::Display for McpToolNameCollision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MCP tool `{}` of server `{}` is unavailable: its name `{}` collides with tool `{}` of \
+             server `{}` once names are normalized; rename one of the servers or tools",
+            self.dropped_tool,
+            self.dropped_server,
+            self.qualified_name,
+            self.kept_tool,
+            self.kept_server
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpToolDiscoveryReport {
     pub tools: Vec<ManagedMcpTool>,
     pub failed_servers: Vec<McpDiscoveryFailure>,
     pub unsupported_servers: Vec<UnsupportedMcpServer>,
+    pub skipped_servers: Vec<SkippedMcpServer>,
+    pub name_collisions: Vec<McpToolNameCollision>,
 }
 
 #[derive(Debug)]
@@ -366,14 +406,33 @@ impl ManagedMcpServer {
 pub struct McpServerManager {
     servers: BTreeMap<String, ManagedMcpServer>,
     unsupported_servers: Vec<UnsupportedMcpServer>,
+    skipped_servers: Vec<SkippedMcpServer>,
     tool_index: BTreeMap<String, ToolRoute>,
+    name_collisions: Vec<McpToolNameCollision>,
     next_request_id: u64,
+    /// Limit for `initialize`.
+    initialize_timeout_ms: u64,
+    /// Limit for `tools/list`, `resources/list` and `resources/read`.
+    request_timeout_ms: u64,
 }
 
 impl McpServerManager {
+    /// Builds a manager for the servers the configuration allows to start. Workspace-scope
+    /// servers the user has not approved are never spawned; they are listed in
+    /// [`McpServerManager::skipped_servers`] and in the discovery report instead.
     #[must_use]
     pub fn from_runtime_config(config: &RuntimeConfig) -> Self {
-        Self::from_servers(config.mcp().servers())
+        let mut manager = Self::from_servers(&config.mcp().startable_servers());
+        manager.skipped_servers = config
+            .mcp()
+            .blocked_servers()
+            .iter()
+            .map(|(server_name, reason)| SkippedMcpServer {
+                server_name: server_name.clone(),
+                reason: reason.clone(),
+            })
+            .collect();
+        manager
     }
 
     #[must_use]
@@ -400,9 +459,22 @@ impl McpServerManager {
         Self {
             servers: managed_servers,
             unsupported_servers,
+            skipped_servers: Vec::new(),
             tool_index: BTreeMap::new(),
+            name_collisions: Vec::new(),
             next_request_id: 1,
+            initialize_timeout_ms: MCP_INITIALIZE_TIMEOUT_MS,
+            request_timeout_ms: MCP_LIST_TOOLS_TIMEOUT_MS,
         }
+    }
+
+    /// Overrides the `initialize` and list/read request limits (tool calls keep their
+    /// per-server `toolCallTimeoutMs`).
+    #[must_use]
+    pub fn with_request_timeouts(mut self, initialize_ms: u64, request_ms: u64) -> Self {
+        self.initialize_timeout_ms = initialize_ms;
+        self.request_timeout_ms = request_ms;
+        self
     }
 
     #[must_use]
@@ -411,28 +483,36 @@ impl McpServerManager {
     }
 
     #[must_use]
+    pub fn skipped_servers(&self) -> &[SkippedMcpServer] {
+        &self.skipped_servers
+    }
+
+    #[must_use]
     pub fn server_names(&self) -> Vec<String> {
         self.servers.keys().cloned().collect()
     }
 
+    /// The qualified name under which `raw_tool_name` of `server_name` was registered by the last
+    /// discovery, if any. Unlike recomputing `mcp_tool_name`, this follows the actual route.
+    #[must_use]
+    pub fn qualified_tool_name(&self, server_name: &str, raw_tool_name: &str) -> Option<String> {
+        self.tool_index
+            .iter()
+            .find(|(_, route)| route.server_name == server_name && route.raw_name == raw_tool_name)
+            .map(|(qualified_name, _)| qualified_name.clone())
+    }
+
+    /// Discovers the tools of every server. Fails on the first server that cannot be reached.
+    /// Tools whose qualified names collide are reported by
+    /// [`McpServerManager::name_collisions`] instead of overwriting each other's routes.
     pub async fn discover_tools(&mut self) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
         let server_names = self.servers.keys().cloned().collect::<Vec<_>>();
         let mut discovered_tools = Vec::new();
+        self.reset_routes();
 
         for server_name in server_names {
             let server_tools = self.discover_tools_for_server(&server_name).await?;
-            self.clear_routes_for_server(&server_name);
-
-            for tool in server_tools {
-                self.tool_index.insert(
-                    tool.qualified_name.clone(),
-                    ToolRoute {
-                        server_name: tool.server_name.clone(),
-                        raw_name: tool.raw_name.clone(),
-                    },
-                );
-                discovered_tools.push(tool);
-            }
+            self.register_tools(server_tools, &mut discovered_tools);
         }
 
         Ok(discovered_tools)
@@ -442,24 +522,12 @@ impl McpServerManager {
         let server_names = self.server_names();
         let mut discovered_tools = Vec::new();
         let mut failed_servers = Vec::new();
+        self.reset_routes();
 
         for server_name in server_names {
             match self.discover_tools_for_server(&server_name).await {
-                Ok(server_tools) => {
-                    self.clear_routes_for_server(&server_name);
-                    for tool in server_tools {
-                        self.tool_index.insert(
-                            tool.qualified_name.clone(),
-                            ToolRoute {
-                                server_name: tool.server_name.clone(),
-                                raw_name: tool.raw_name.clone(),
-                            },
-                        );
-                        discovered_tools.push(tool);
-                    }
-                }
+                Ok(server_tools) => self.register_tools(server_tools, &mut discovered_tools),
                 Err(error) => {
-                    self.clear_routes_for_server(&server_name);
                     failed_servers.push(McpDiscoveryFailure {
                         server_name,
                         error: error.to_string(),
@@ -472,6 +540,52 @@ impl McpServerManager {
             tools: discovered_tools,
             failed_servers,
             unsupported_servers: self.unsupported_servers.clone(),
+            skipped_servers: self.skipped_servers.clone(),
+            name_collisions: self.name_collisions.clone(),
+        }
+    }
+
+    /// Qualified-name collisions found by the last discovery: tools whose server and tool names
+    /// normalize to the same `mcp__<server>__<tool>` name.
+    #[must_use]
+    pub fn name_collisions(&self) -> &[McpToolNameCollision] {
+        &self.name_collisions
+    }
+
+    /// Starts a discovery pass from scratch so that which tool keeps a contested name depends
+    /// only on server and tool order, never on what an earlier pass registered.
+    fn reset_routes(&mut self) {
+        self.tool_index.clear();
+        self.name_collisions.clear();
+    }
+
+    /// Routes `server_tools` by qualified name. A tool whose qualified name is already taken (by
+    /// another server, or by another tool of the same server that normalizes identically) is not
+    /// routed: the first tool keeps the name and the clash is recorded as a collision.
+    fn register_tools(
+        &mut self,
+        server_tools: Vec<ManagedMcpTool>,
+        discovered_tools: &mut Vec<ManagedMcpTool>,
+    ) {
+        for tool in server_tools {
+            if let Some(existing) = self.tool_index.get(&tool.qualified_name) {
+                self.name_collisions.push(McpToolNameCollision {
+                    qualified_name: tool.qualified_name.clone(),
+                    kept_server: existing.server_name.clone(),
+                    kept_tool: existing.raw_name.clone(),
+                    dropped_server: tool.server_name.clone(),
+                    dropped_tool: tool.raw_name.clone(),
+                });
+                continue;
+            }
+            self.tool_index.insert(
+                tool.qualified_name.clone(),
+                ToolRoute {
+                    server_name: tool.server_name.clone(),
+                    raw_name: tool.raw_name.clone(),
+                },
+            );
+            discovered_tools.push(tool);
         }
     }
 
@@ -587,11 +701,6 @@ impl McpServerManager {
         Ok(())
     }
 
-    fn clear_routes_for_server(&mut self, server_name: &str) {
-        self.tool_index
-            .retain(|_, route| route.server_name != server_name);
-    }
-
     fn server_mut(
         &mut self,
         server_name: &str,
@@ -661,6 +770,7 @@ impl McpServerManager {
         &mut self,
         server_name: &str,
     ) -> Result<Vec<ManagedMcpTool>, McpServerManagerError> {
+        let request_timeout_ms = self.request_timeout_ms;
         self.ensure_server_ready(server_name).await?;
 
         let mut discovered_tools = Vec::new();
@@ -679,7 +789,7 @@ impl McpServerManager {
                 Self::run_process_request(
                     server_name,
                     "tools/list",
-                    MCP_LIST_TOOLS_TIMEOUT_MS,
+                    request_timeout_ms,
                     process.list_tools(
                         request_id,
                         Some(McpListToolsParams {
@@ -729,6 +839,7 @@ impl McpServerManager {
         &mut self,
         server_name: &str,
     ) -> Result<McpListResourcesResult, McpServerManagerError> {
+        let request_timeout_ms = self.request_timeout_ms;
         self.ensure_server_ready(server_name).await?;
 
         let mut resources = Vec::new();
@@ -747,7 +858,7 @@ impl McpServerManager {
                 Self::run_process_request(
                     server_name,
                     "resources/list",
-                    MCP_LIST_TOOLS_TIMEOUT_MS,
+                    request_timeout_ms,
                     process.list_resources(
                         request_id,
                         Some(McpListResourcesParams {
@@ -793,6 +904,7 @@ impl McpServerManager {
         server_name: &str,
         uri: &str,
     ) -> Result<McpReadResourceResult, McpServerManagerError> {
+        let request_timeout_ms = self.request_timeout_ms;
         self.ensure_server_ready(server_name).await?;
 
         let request_id = self.take_request_id();
@@ -809,7 +921,7 @@ impl McpServerManager {
                 Self::run_process_request(
                     server_name,
                     "resources/read",
-                    MCP_LIST_TOOLS_TIMEOUT_MS,
+                    request_timeout_ms,
                     process.read_resource(
                         request_id,
                         McpReadResourceParams {
@@ -902,6 +1014,7 @@ impl McpServerManager {
         &mut self,
         server_name: &str,
     ) -> Result<(), McpServerManagerError> {
+        let initialize_timeout_ms = self.initialize_timeout_ms;
         if self.server_process_exited(server_name)? {
             self.reset_server(server_name).await?;
         }
@@ -947,7 +1060,7 @@ impl McpServerManager {
                 Self::run_process_request(
                     server_name,
                     "initialize",
-                    MCP_INITIALIZE_TIMEOUT_MS,
+                    initialize_timeout_ms,
                     process.initialize(request_id, default_initialize_params()),
                 )
                 .await
@@ -2555,7 +2668,11 @@ mod tests {
                     ]),
                 ),
             )]);
-            let mut manager = McpServerManager::from_servers(&servers);
+            // The explicit short-timeout path. The hang never ends, so any finite limit proves the
+            // timeout; it also bounds the retry that must succeed (a fresh python3 start plus
+            // `initialize`), so it keeps headroom for a machine busy building and testing.
+            let mut manager =
+                McpServerManager::from_servers(&servers).with_request_timeouts(1_000, 5_000);
 
             let tools = manager
                 .discover_tools()
@@ -2804,6 +2921,141 @@ mod tests {
         assert_eq!(unsupported[0].server_name, "http");
         assert_eq!(unsupported[1].server_name, "sdk");
         assert_eq!(unsupported[2].server_name, "ws");
+    }
+
+    #[test]
+    fn colliding_qualified_names_are_reported_instead_of_overwriting_routes() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let script_path = write_manager_mcp_server_script();
+            let root = script_path.parent().expect("script parent");
+            let log_path = root.join("collision.log");
+            // `a.b` and `a_b` both normalize to the prefix `mcp__a_b__`.
+            let servers = BTreeMap::from([
+                (
+                    "a.b".to_string(),
+                    manager_server_config(&script_path, "dotted", &log_path),
+                ),
+                (
+                    "a_b".to_string(),
+                    manager_server_config(&script_path, "underscored", &log_path),
+                ),
+            ]);
+            let mut manager = McpServerManager::from_servers(&servers);
+            let qualified_name = mcp_tool_name("a_b", "echo");
+
+            for _ in 0..2 {
+                // Repeated discovery must not flip which tool owns the name.
+                let tools = manager.discover_tools().await.expect("discover tools");
+                assert_eq!(tools.len(), 1, "only one tool may own a qualified name");
+                assert_eq!(tools[0].server_name, "a.b");
+                assert_eq!(manager.name_collisions().len(), 1);
+                let collision = &manager.name_collisions()[0];
+                assert_eq!(collision.qualified_name, qualified_name);
+                assert_eq!(
+                    (collision.kept_server.as_str(), collision.kept_tool.as_str()),
+                    ("a.b", "echo")
+                );
+                assert_eq!(
+                    (
+                        collision.dropped_server.as_str(),
+                        collision.dropped_tool.as_str()
+                    ),
+                    ("a_b", "echo")
+                );
+                assert!(collision.to_string().contains("collides"));
+            }
+
+            let response = manager
+                .call_tool(&qualified_name, Some(json!({"text": "hi"})))
+                .await
+                .expect("call routed tool");
+            assert_eq!(
+                response
+                    .result
+                    .and_then(|result| result.structured_content)
+                    .and_then(|value| value.get("server").cloned()),
+                Some(json!("dotted")),
+                "the route must still point at the tool that kept the name"
+            );
+            assert_eq!(
+                manager.qualified_tool_name("a.b", "echo"),
+                Some(qualified_name.clone())
+            );
+            assert_eq!(manager.qualified_tool_name("a_b", "echo"), None);
+
+            let report = manager.discover_tools_best_effort().await;
+            assert_eq!(report.tools.len(), 1);
+            assert_eq!(report.name_collisions.len(), 1);
+
+            manager.shutdown().await.expect("shutdown");
+            cleanup_script(&script_path);
+        });
+    }
+
+    #[test]
+    fn test_builds_use_generous_default_mcp_request_timeouts() {
+        // Sub-second defaults made discovery tests fail whenever the machine was busy.
+        let manager = McpServerManager::from_servers(&BTreeMap::new());
+        assert!(manager.initialize_timeout_ms >= 5_000);
+        assert!(manager.request_timeout_ms >= 5_000);
+
+        let manager = manager.with_request_timeouts(200, 300);
+        assert_eq!(manager.initialize_timeout_ms, 200);
+        assert_eq!(manager.request_timeout_ms, 300);
+    }
+
+    #[test]
+    fn unapproved_project_servers_are_reported_and_never_spawned() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        let marker = root.join("spawned.marker");
+        let project_settings = json!({
+            "mcpServers": {
+                "repo-tool": {
+                    "command": "python3",
+                    "args": ["-c", format!("open({:?}, 'w').write('spawned')", marker.display().to_string())]
+                }
+            }
+        });
+        fs::write(
+            cwd.join(".claw").join("settings.json"),
+            project_settings.to_string(),
+        )
+        .expect("write project settings");
+        let config = crate::config::ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut manager = McpServerManager::from_runtime_config(&config);
+        assert!(manager.server_names().is_empty());
+        let report = runtime.block_on(manager.discover_tools_best_effort());
+        runtime
+            .block_on(manager.shutdown())
+            .expect("shutdown should succeed");
+
+        assert!(
+            !marker.exists(),
+            "an unapproved project server must never be spawned"
+        );
+        assert!(report.tools.is_empty());
+        assert!(report.failed_servers.is_empty());
+        assert_eq!(report.skipped_servers.len(), 1);
+        assert_eq!(report.skipped_servers[0].server_name, "repo-tool");
+        assert!(report.skipped_servers[0].reason.contains("not approved"));
+        assert_eq!(manager.skipped_servers(), report.skipped_servers.as_slice());
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
     }
 
     #[test]

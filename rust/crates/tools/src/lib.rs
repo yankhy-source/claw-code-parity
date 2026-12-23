@@ -1674,6 +1674,14 @@ fn run_cron_list(_input: Value) -> Result<String, String> {
     }))
 }
 
+/// Appended to every failure of the registry-backed MCP tools. The registry is only populated
+/// by embedders that wire it up; the claw CLI serves MCP through its own runtime tools instead.
+const MCP_BRIDGE_HINT: &str = "The built-in MCP bridge only knows servers registered in this \
+process. In the claw CLI, configured MCP servers are exposed as `mcp__<server>__<tool>` tools \
+and through `MCPTool`, `ListMcpResourcesTool` and `ReadMcpResourceTool`; run `/mcp` to see the \
+configured servers and why one was not started (servers from workspace settings files only start \
+once the user approves them in the user settings).";
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_lsp(input: LspInput) -> Result<String, String> {
     let registry = global_lsp_registry();
@@ -1683,66 +1691,67 @@ fn run_lsp(input: LspInput) -> Result<String, String> {
     let character = input.character;
     let query = input.query.as_deref();
 
-    match registry.dispatch(action, path, line, character, query) {
-        Ok(result) => to_pretty_json(result),
-        Err(e) => to_pretty_json(json!({
-            "action": action,
-            "error": e,
-            "status": "error"
-        })),
-    }
+    registry
+        .dispatch(action, path, line, character, query)
+        .map_err(|error| {
+            format!(
+                "LSP {action} failed: {error}. Use grep_search / glob_search / read_file for code \
+                 navigation, and run the project's own checker through bash (for example \
+                 `cargo check` or `tsc --noEmit`) for diagnostics."
+            )
+        })
+        .and_then(to_pretty_json)
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_list_mcp_resources(input: McpResourceInput) -> Result<String, String> {
     let registry = global_mcp_registry();
-    let server = input.server.as_deref().unwrap_or("default");
-    match registry.list_resources(server) {
-        Ok(resources) => {
-            let items: Vec<_> = resources
-                .iter()
-                .map(|r| {
-                    json!({
-                        "uri": r.uri,
-                        "name": r.name,
-                        "description": r.description,
-                        "mime_type": r.mime_type,
-                    })
-                })
-                .collect();
-            to_pretty_json(json!({
-                "server": server,
-                "resources": items,
-                "count": items.len()
-            }))
-        }
-        Err(e) => to_pretty_json(json!({
-            "server": server,
-            "resources": [],
-            "error": e
-        })),
-    }
+    let server = input
+        .server
+        .as_deref()
+        .ok_or_else(|| format!("ListMcpResources requires `server`. {MCP_BRIDGE_HINT}"))?;
+    let resources = registry
+        .list_resources(server)
+        .map_err(|error| format!("{error}. {MCP_BRIDGE_HINT}"))?;
+    let items: Vec<_> = resources
+        .iter()
+        .map(|r| {
+            json!({
+                "uri": r.uri,
+                "name": r.name,
+                "description": r.description,
+                "mime_type": r.mime_type,
+            })
+        })
+        .collect();
+    to_pretty_json(json!({
+        "server": server,
+        "resources": items,
+        "count": items.len()
+    }))
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_read_mcp_resource(input: McpResourceInput) -> Result<String, String> {
     let registry = global_mcp_registry();
-    let uri = input.uri.as_deref().unwrap_or("");
-    let server = input.server.as_deref().unwrap_or("default");
-    match registry.read_resource(server, uri) {
-        Ok(resource) => to_pretty_json(json!({
-            "server": server,
-            "uri": resource.uri,
-            "name": resource.name,
-            "description": resource.description,
-            "mime_type": resource.mime_type
-        })),
-        Err(e) => to_pretty_json(json!({
-            "server": server,
-            "uri": uri,
-            "error": e
-        })),
-    }
+    let uri = input
+        .uri
+        .as_deref()
+        .ok_or_else(|| "ReadMcpResource requires `uri`".to_string())?;
+    let server = input
+        .server
+        .as_deref()
+        .ok_or_else(|| format!("ReadMcpResource requires `server`. {MCP_BRIDGE_HINT}"))?;
+    let resource = registry
+        .read_resource(server, uri)
+        .map_err(|error| format!("{error}. {MCP_BRIDGE_HINT}"))?;
+    to_pretty_json(json!({
+        "server": server,
+        "uri": resource.uri,
+        "name": resource.name,
+        "description": resource.description,
+        "mime_type": resource.mime_type
+    }))
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -1756,11 +1765,14 @@ fn run_mcp_auth(input: McpAuthInput) -> Result<String, String> {
             "tool_count": state.tools.len(),
             "resource_count": state.resources.len()
         })),
-        None => to_pretty_json(json!({
-            "server": input.server,
-            "status": "disconnected",
-            "message": "Server not registered. Use MCP tool to connect first."
-        })),
+        None => Err(format!(
+            "McpAuth cannot authenticate `{}`: claw has no interactive MCP OAuth flow, and it \
+             only starts stdio MCP servers; remote transports (`sse`, `http`, `ws`, \
+             `claudeai-proxy`) are not supported yet, so their `headers`, `headersHelper` and \
+             `oauth` settings are not used. A stdio server takes credentials through the `env` \
+             of its `mcpServers` entry. {MCP_BRIDGE_HINT}",
+            input.server
+        )),
     }
 }
 
@@ -1832,20 +1844,15 @@ fn run_remote_trigger(input: RemoteTriggerInput) -> Result<String, String> {
 fn run_mcp_tool(input: McpToolInput) -> Result<String, String> {
     let registry = global_mcp_registry();
     let args = input.arguments.unwrap_or(serde_json::json!({}));
-    match registry.call_tool(&input.server, &input.tool, &args) {
-        Ok(result) => to_pretty_json(json!({
-            "server": input.server,
-            "tool": input.tool,
-            "result": result,
-            "status": "success"
-        })),
-        Err(e) => to_pretty_json(json!({
-            "server": input.server,
-            "tool": input.tool,
-            "error": e,
-            "status": "error"
-        })),
-    }
+    let result = registry
+        .call_tool(&input.server, &input.tool, &args)
+        .map_err(|error| format!("{error}. {MCP_BRIDGE_HINT}"))?;
+    to_pretty_json(json!({
+        "server": input.server,
+        "tool": input.tool,
+        "result": result,
+        "status": "success"
+    }))
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -7191,6 +7198,58 @@ printf 'pwsh:%s' "$1"
             .expect("bash should succeed without enforcer");
         let output: serde_json::Value = serde_json::from_str(&result).expect("json");
         assert_eq!(output["stdout"], "ok");
+    }
+
+    #[test]
+    fn unwired_mcp_and_lsp_tools_fail_with_actionable_errors_instead_of_ok_payloads() {
+        // Nothing registers servers in the process-global MCP/LSP registries here, which is
+        // exactly the situation of a CLI session: each tool must fail, not return an `Ok`
+        // payload that merely contains an error (or a fabricated "dispatched" success).
+        let cases = [
+            (
+                "MCP",
+                json!({"server": "alpha", "tool": "echo", "arguments": {}}),
+                "mcp__<server>__<tool>",
+            ),
+            ("ListMcpResources", json!({"server": "alpha"}), "MCPTool"),
+            ("ListMcpResources", json!({}), "requires `server`"),
+            (
+                "ReadMcpResource",
+                json!({"server": "alpha", "uri": "file://x"}),
+                "ReadMcpResourceTool",
+            ),
+            (
+                "McpAuth",
+                json!({"server": "alpha"}),
+                "no interactive MCP OAuth",
+            ),
+            (
+                "LSP",
+                json!({"action": "diagnostics", "path": "src/main.rs"}),
+                "no language server is registered",
+            ),
+            (
+                "LSP",
+                json!({"action": "hover", "path": "src/main.rs", "line": 1, "character": 0}),
+                "grep_search",
+            ),
+        ];
+
+        for (tool, input, expected) in cases {
+            let error = execute_tool(tool, &input)
+                .expect_err(&format!("{tool} {input} must fail when unwired"));
+            assert!(
+                error.contains(expected),
+                "{tool} {input}: expected `{expected}` in error: {error}"
+            );
+        }
+
+        // McpAuth must not send the user to settings that do nothing: remote transports (and
+        // with them `headers` / `headersHelper`) are not supported by the server manager.
+        let error = execute_tool("McpAuth", &json!({"server": "alpha"}))
+            .expect_err("McpAuth must fail when unwired");
+        assert!(error.contains("not supported"), "{error}");
+        assert!(!error.contains("set `headers`"), "{error}");
     }
 
     struct TestServer {

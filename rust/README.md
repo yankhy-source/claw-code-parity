@@ -42,6 +42,29 @@ export XAI_API_KEY="xai-..."      # claw --model grok ...   (XAI_BASE_URL overri
 export OPENAI_API_KEY="sk-..."    # claw --model gpt-4o ... (OPENAI_BASE_URL overrides the endpoint)
 ```
 
+### Settings files
+
+Settings are merged in this order, later files winning: `~/.claw.json`, `~/.claw/settings.json`
+(user), `.claw.json`, `.claw/settings.json` (project), `.claw/settings.local.json` (local).
+Objects merge key by key. The rule and hook lists `permissions.allow`, `permissions.deny`,
+`permissions.ask` and `hooks.<Event>` are additive: later files append to them (duplicates
+removed) and cannot drop earlier entries; `permissions` and `hooks` must therefore be objects of
+arrays in every file, and a file that spells them otherwise fails to load. All other values,
+including other arrays, are replaced by the later file. The aliases `permissionMode` /
+`permissions.defaultMode` and `enabledPlugins` / `plugins.enabled` are resolved per file, so the
+file with the higher precedence wins whichever spelling it uses.
+
+MCP servers defined in workspace files (`.claw.json`, `.claw/settings.json` and
+`.claw/settings.local.json`) can come from the repository, as any of these files can be committed,
+and are not started until you approve them in your user settings (`~/.claw/settings.json`):
+trust the workspace (`"trustedRoots": ["/abs/path/to/workspace-or-parent"]`), or enable servers by
+name (`"enabledMcpjsonServers": ["name"]`) or all of them (`"enableAllProjectMcpServers": true`).
+Name approvals apply to every workspace that defines a server with that name, so prefer
+`trustedRoots` for a single repository. Approvals written in workspace files are ignored.
+`"disabledMcpjsonServers": ["name"]` always wins. If an unapproved workspace file redefines a
+server from your user settings, your own definition keeps running. Skipped servers are reported
+with the reason on stderr, in `ToolSearch` and in `/mcp`.
+
 ## Mock parity harness
 
 The workspace now includes a deterministic Anthropic-compatible mock service and a clean-environment CLI harness for end-to-end parity checks.
