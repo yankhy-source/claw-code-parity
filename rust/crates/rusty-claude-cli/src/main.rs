@@ -5797,6 +5797,9 @@ mod tests {
         );
     }
 
+    /// The one lock for every test in this crate's unit tests that reads or changes
+    /// process-global state (the working directory or environment variables). Two separate
+    /// locks let a cwd-changing test race an env-changing one.
     fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
@@ -5810,6 +5813,41 @@ mod tests {
         let result = f();
         std::env::set_current_dir(previous).expect("cwd should restore");
         result
+    }
+
+    #[test]
+    fn global_state_tests_share_one_lock() {
+        // Built from pieces so this test's own body does not match the needles.
+        let mutators = [
+            ["set_current", "_dir("].concat(),
+            ["with_current", "_dir("].concat(),
+            ["env::set", "_var("].concat(),
+            ["env::remove", "_var("].concat(),
+        ];
+        let lock_call = ["env", "_lock()"].concat();
+        let source = include_str!("main.rs");
+        let tests = source
+            .split("#[cfg(test)]\nmod tests {")
+            .nth(1)
+            .expect("main.rs should have a tests module");
+        assert_eq!(
+            tests
+                .matches(&["OnceLock<Mutex<()>>", " = OnceLock::new()"].concat())
+                .count(),
+            1,
+            "tests must share a single process-global lock"
+        );
+        let unguarded = tests
+            .split("#[test]")
+            .skip(1)
+            .filter(|body| mutators.iter().any(|needle| body.contains(needle.as_str())))
+            .filter(|body| !body.contains(lock_call.as_str()))
+            .filter_map(|body| body.split("fn ").nth(1)?.split('(').next())
+            .collect::<Vec<_>>();
+        assert!(
+            unguarded.is_empty(),
+            "tests change cwd/env without holding the shared lock: {unguarded:?}"
+        );
     }
 
     fn write_plugin_fixture(root: &Path, name: &str, include_hooks: bool, include_lifecycle: bool) {
@@ -6012,6 +6050,7 @@ mod tests {
 
     #[test]
     fn parses_version_flags_without_initializing_prompt_mode() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["--version".to_string()]).expect("args should parse"),
             CliAction::Version
@@ -6024,6 +6063,7 @@ mod tests {
 
     #[test]
     fn parses_permission_mode_flag() {
+        let _guard = env_lock();
         let args = vec!["--permission-mode=read-only".to_string()];
         assert_eq!(
             parse_args(&args).expect("args should parse"),
@@ -6061,6 +6101,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_allowed_tools() {
+        let _guard = env_lock();
         let error = parse_args(&["--allowedTools".to_string(), "teleport".to_string()])
             .expect_err("tool should be rejected");
         assert!(error.contains("unsupported tool in --allowedTools: teleport"));
@@ -6068,6 +6109,7 @@ mod tests {
 
     #[test]
     fn parses_system_prompt_options() {
+        let _guard = env_lock();
         let args = vec![
             "system-prompt".to_string(),
             "--cwd".to_string(),
@@ -6086,6 +6128,7 @@ mod tests {
 
     #[test]
     fn parses_login_and_logout_subcommands() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["login".to_string()]).expect("login should parse"),
             CliAction::Login
@@ -6146,6 +6189,7 @@ mod tests {
 
     #[test]
     fn single_word_slash_command_names_return_guidance_instead_of_hitting_prompt_mode() {
+        let _guard = env_lock();
         let error = parse_args(&["cost".to_string()]).expect_err("cost should return guidance");
         assert!(error.contains("slash command"));
         assert!(error.contains("/cost"));
@@ -6170,6 +6214,7 @@ mod tests {
 
     #[test]
     fn parses_direct_agents_mcp_and_skills_slash_commands() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["/agents".to_string()]).expect("/agents should parse"),
             CliAction::Agents { args: None }
@@ -6211,6 +6256,7 @@ mod tests {
 
     #[test]
     fn direct_slash_commands_surface_shared_validation_errors() {
+        let _guard = env_lock();
         let compact_error = parse_args(&["/compact".to_string(), "now".to_string()])
             .expect_err("invalid /compact shape should be rejected");
         assert!(compact_error.contains("Unexpected arguments for /compact."));
@@ -6236,6 +6282,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_slash_command() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6252,6 +6299,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_without_path_as_latest_session() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["--resume".to_string()]).expect("args should parse"),
             CliAction::ResumeSession {
@@ -6271,6 +6319,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_multiple_slash_commands() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6293,6 +6342,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_options_with_helpful_guidance() {
+        let _guard = env_lock();
         let error = parse_args(&["--resum".to_string()]).expect_err("unknown option should fail");
         assert!(error.contains("unknown option: --resum"));
         assert!(error.contains("Did you mean --resume?"));
@@ -6301,6 +6351,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_slash_command_arguments() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6323,6 +6374,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_absolute_export_path() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6721,6 +6773,7 @@ mod tests {
 
     #[test]
     fn config_report_supports_section_views() {
+        let _guard = env_lock();
         let report = render_config_report(Some("env")).expect("config report should render");
         assert!(report.contains("Merged section: env"));
         let plugins_report =
@@ -6739,6 +6792,7 @@ mod tests {
 
     #[test]
     fn config_report_uses_sectioned_layout() {
+        let _guard = env_lock();
         let report = render_config_report(None).expect("config report should render");
         assert!(report.contains("Config"));
         assert!(report.contains("Discovered files"));
@@ -6899,6 +6953,7 @@ UU conflicted.rs",
 
     #[test]
     fn status_context_reads_real_workspace_metadata() {
+        let _guard = env_lock();
         let context = status_context(None).expect("status context should load");
         assert!(context.cwd.is_absolute());
         assert!(context.discovered_config_files >= context.loaded_config_files);
@@ -6983,9 +7038,7 @@ UU conflicted.rs",
 
     #[test]
     fn managed_sessions_default_to_jsonl_and_resolve_legacy_json() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let workspace = temp_workspace("session-resolution");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -7023,9 +7076,7 @@ UU conflicted.rs",
 
     #[test]
     fn latest_session_alias_resolves_most_recent_managed_session() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let workspace = temp_workspace("latest-session-alias");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -7058,9 +7109,7 @@ UU conflicted.rs",
 
     #[test]
     fn live_system_prompt_and_system_prompt_command_use_todays_date() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let before = runtime::current_date();
         let prompt = build_system_prompt()
             .expect("system prompt should build")
@@ -7082,9 +7131,7 @@ UU conflicted.rs",
 
     #[test]
     fn rotated_session_logs_are_not_listed_as_managed_sessions() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let workspace = temp_workspace("rotated-session-logs");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -7127,11 +7174,6 @@ UU conflicted.rs",
         assert!(usage.contains("/resume <session-path|session-id|latest>"));
         assert!(usage.contains(".claw/sessions/<session-id>.jsonl"));
         assert!(usage.contains("/session list"));
-    }
-
-    fn cwd_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
     }
 
     #[test]
@@ -7188,9 +7230,7 @@ UU conflicted.rs",
 
     #[test]
     fn init_template_mentions_detected_rust_workspace() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let rendered = crate::init::render_init_claude_md(&workspace_root);
         assert!(rendered.contains("# CLAUDE.md"));
@@ -7690,6 +7730,7 @@ UU conflicted.rs",
 
     #[test]
     fn build_runtime_runs_plugin_lifecycle_init_and_shutdown() {
+        let _guard = env_lock();
         let config_home = temp_dir();
         // Inject a dummy API key so runtime construction succeeds without real credentials.
         // This test only exercises plugin lifecycle (init/shutdown), never calls the API.
