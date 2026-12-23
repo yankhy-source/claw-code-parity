@@ -20,6 +20,8 @@ pub enum ApiError {
         message: Option<String>,
         body: String,
         retryable: bool,
+        /// Delay the server asked for via `retry-after` / `retry-after-ms`, if any.
+        retry_after: Option<Duration>,
     },
     RetriesExhausted {
         attempts: u32,
@@ -55,6 +57,16 @@ impl ApiError {
             | Self::Json(_)
             | Self::InvalidSseFrame(_)
             | Self::BackoffOverflow { .. } => false,
+        }
+    }
+
+    /// The server-requested retry delay carried by an HTTP error response.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Api { retry_after, .. } => *retry_after,
+            Self::RetriesExhausted { last_error, .. } => last_error.retry_after(),
+            _ => None,
         }
     }
 }

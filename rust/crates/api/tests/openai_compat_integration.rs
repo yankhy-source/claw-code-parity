@@ -272,6 +272,50 @@ async fn openai_streaming_requests_opt_into_usage_chunks() {
     assert_eq!(body["stream_options"], json!({"include_usage": true}));
 }
 
+#[tokio::test]
+async fn retries_honour_retry_after_seconds_header() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response_with_headers(
+                "429 Too Many Requests",
+                "application/json",
+                "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
+                &[("retry-after", "0.3")],
+            ),
+            http_response(
+                "200 OK",
+                "application/json",
+                "{\"id\":\"chatcmpl_retry\",\"model\":\"grok-3\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Waited\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}",
+            ),
+        ],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("xai-test-key", OpenAiCompatConfig::xai())
+        .with_base_url(server.base_url())
+        .with_retry_policy(
+            2,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+        );
+
+    let started = std::time::Instant::now();
+    let response = client
+        .send_message(&sample_request(false))
+        .await
+        .expect("retry should succeed after the requested wait");
+
+    assert_eq!(response.total_tokens(), 3);
+    assert_eq!(state.lock().await.len(), 2);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(300),
+        "retry-after was not honoured: {:?}",
+        started.elapsed()
+    );
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn provider_client_dispatches_xai_requests_from_env() {

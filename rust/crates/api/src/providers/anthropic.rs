@@ -14,16 +14,16 @@ use telemetry::{AnalyticsEvent, AnthropicRequestProfile, ClientIdentity, Session
 use crate::error::ApiError;
 use crate::prompt_cache::{PromptCache, PromptCacheRecord, PromptCacheStats};
 
-use super::{Provider, ProviderFuture};
+use super::{
+    retry_after_from_headers, retry_delay, Provider, ProviderFuture, DEFAULT_INITIAL_BACKOFF,
+    DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RETRIES,
+};
 use crate::sse::SseParser;
 use crate::types::{MessageDeltaEvent, MessageRequest, MessageResponse, StreamEvent, Usage};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const REQUEST_ID_HEADER: &str = "request-id";
 const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
-const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
-const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(2);
-const DEFAULT_MAX_RETRIES: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthSource {
@@ -449,7 +449,11 @@ impl AnthropicClient {
                 break;
             }
 
-            tokio::time::sleep(self.backoff_for_attempt(attempts)?).await;
+            let backoff = self.backoff_for_attempt(attempts)?;
+            let delay = last_error
+                .as_ref()
+                .map_or(backoff, |error| retry_delay(error, backoff));
+            tokio::time::sleep(delay).await;
         }
 
         Err(ApiError::RetriesExhausted {
@@ -805,6 +809,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         return Ok(response);
     }
 
+    let retry_after = retry_after_from_headers(response.headers());
     let body = response.text().await.unwrap_or_else(|_| String::new());
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
     let retryable = is_retryable_status(status);
@@ -819,6 +824,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
             .map(|error| error.error.message.clone()),
         body,
         retryable,
+        retry_after,
     })
 }
 
@@ -1205,6 +1211,18 @@ mod tests {
         assert_eq!(
             client.backoff_for_attempt(3).expect("attempt 3"),
             Duration::from_millis(25)
+        );
+    }
+
+    #[test]
+    fn default_retry_policy_waits_a_few_seconds_in_total() {
+        let client = AnthropicClient::new("test-key");
+        let total = (1..=super::DEFAULT_MAX_RETRIES)
+            .map(|attempt| client.backoff_for_attempt(attempt).expect("backoff"))
+            .sum::<Duration>();
+        assert!(
+            total >= Duration::from_secs(3) && total <= Duration::from_secs(10),
+            "default retry budget should span a few seconds, got {total:?}"
         );
     }
 
