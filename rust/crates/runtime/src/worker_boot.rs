@@ -11,6 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+/// Automatic replays of a misdelivered prompt before the worker is marked
+/// failed. The first delivery does not count as a replay.
+const MAX_PROMPT_REPLAYS: u32 = 2;
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -112,6 +116,9 @@ pub struct WorkerRegistry {
 #[derive(Debug, Default)]
 struct WorkerRegistryInner {
     workers: HashMap<String, Worker>,
+    /// Last terminal snapshot seen per worker, used to tell new output from
+    /// text that was already on screen.
+    screens: HashMap<String, String>,
     counter: u64,
 }
 
@@ -167,14 +174,38 @@ impl WorkerRegistry {
     }
 
     pub fn observe(&self, worker_id: &str, screen_text: &str) -> Result<Worker, String> {
-        let mut inner = self.inner.lock().expect("worker registry lock poisoned");
+        let mut guard = self.inner.lock().expect("worker registry lock poisoned");
+        let inner = &mut *guard;
         let worker = inner
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
-        let lowered = screen_text.to_ascii_lowercase();
+        let previous_screen = inner
+            .screens
+            .insert(worker_id.to_owned(), screen_text.to_owned());
 
-        if !worker.trust_gate_cleared && detect_trust_prompt(&lowered) {
+        // Terminal and operator-gated states only change through explicit
+        // control calls (restart, resolve_trust, observe_completion), never
+        // because some text showed up on screen.
+        if matches!(
+            worker.status,
+            WorkerStatus::Finished
+                | WorkerStatus::Failed
+                | WorkerStatus::Blocked
+                | WorkerStatus::TrustRequired
+        ) {
+            return Ok(worker.clone());
+        }
+
+        let lowered = screen_text.to_ascii_lowercase();
+        let screen_lines = screen_text.lines().collect::<Vec<_>>();
+        let first_new_line = first_new_line_index(previous_screen.as_deref(), &screen_lines);
+
+        // Trust prompts only matter while the worker is still booting.
+        if worker.status == WorkerStatus::Spawning
+            && !worker.trust_gate_cleared
+            && detect_trust_prompt(&lowered)
+        {
             worker.status = WorkerStatus::TrustRequired;
             worker.last_error = Some(WorkerFailure {
                 kind: WorkerFailureKind::TrustGate,
@@ -203,57 +234,38 @@ impl WorkerRegistry {
             }
         }
 
-        if prompt_misdelivery_is_relevant(worker)
-            && detect_prompt_misdelivery(&lowered, worker.last_prompt.as_deref())
-        {
-            let detail = prompt_preview(worker.last_prompt.as_deref().unwrap_or_default());
-            worker.last_error = Some(WorkerFailure {
-                kind: WorkerFailureKind::PromptDelivery,
-                message: format!("worker prompt landed in shell instead of coding agent: {detail}"),
-                created_at: now_secs(),
-            });
-            push_event(
-                worker,
-                WorkerEventKind::PromptMisdelivery,
-                WorkerStatus::Blocked,
-                Some("shell misdelivery detected".to_string()),
-            );
-            if worker.auto_recover_prompt_misdelivery {
-                worker.replay_prompt = worker.last_prompt.clone();
-                worker.status = WorkerStatus::ReadyForPrompt;
-                push_event(
-                    worker,
-                    WorkerEventKind::PromptReplayArmed,
-                    WorkerStatus::ReadyForPrompt,
-                    Some("prompt replay armed after shell misdelivery".to_string()),
-                );
-            } else {
-                worker.status = WorkerStatus::Blocked;
+        // Misdelivery and the running handshake only apply to a prompt that
+        // was just sent, and only to output that appeared since the last
+        // observation.
+        if worker.status == WorkerStatus::PromptAccepted {
+            if let Some(prompt) = worker.last_prompt.clone() {
+                let lowered_lines = screen_lines
+                    .iter()
+                    .map(|line| line.to_ascii_lowercase())
+                    .collect::<Vec<_>>();
+                if detect_prompt_misdelivery(&lowered_lines, first_new_line, &prompt) {
+                    record_prompt_misdelivery(worker, prompt);
+                    return Ok(worker.clone());
+                }
+                let echo = PromptEcho::new(&prompt);
+                if lowered_lines[first_new_line..]
+                    .iter()
+                    .any(|line| is_running_cue_line(line, &echo))
+                {
+                    worker.status = WorkerStatus::Running;
+                    worker.last_error = None;
+                    push_event(
+                        worker,
+                        WorkerEventKind::Running,
+                        WorkerStatus::Running,
+                        Some("worker accepted prompt and started running".to_string()),
+                    );
+                }
             }
             return Ok(worker.clone());
         }
 
-        if detect_running_cue(&lowered)
-            && matches!(
-                worker.status,
-                WorkerStatus::PromptAccepted | WorkerStatus::ReadyForPrompt
-            )
-        {
-            worker.status = WorkerStatus::Running;
-            worker.last_error = None;
-            push_event(
-                worker,
-                WorkerEventKind::Running,
-                WorkerStatus::Running,
-                Some("worker accepted prompt and started running".to_string()),
-            );
-        }
-
-        if detect_ready_for_prompt(screen_text, &lowered)
-            && !matches!(
-                worker.status,
-                WorkerStatus::ReadyForPrompt | WorkerStatus::Running
-            )
+        if worker.status == WorkerStatus::Spawning && detect_ready_for_prompt(screen_text, &lowered)
         {
             worker.status = WorkerStatus::ReadyForPrompt;
             if matches!(
@@ -356,11 +368,14 @@ impl WorkerRegistry {
     }
 
     pub fn restart(&self, worker_id: &str) -> Result<Worker, String> {
-        let mut inner = self.inner.lock().expect("worker registry lock poisoned");
+        let mut guard = self.inner.lock().expect("worker registry lock poisoned");
+        let inner = &mut *guard;
         let worker = inner
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+        // A restarted worker draws a fresh screen; nothing on it is stale.
+        inner.screens.remove(worker_id);
         worker.status = WorkerStatus::Spawning;
         worker.trust_gate_cleared = false;
         worker.last_prompt = None;
@@ -394,6 +409,10 @@ impl WorkerRegistry {
 
     /// Classify session completion and transition worker to appropriate terminal state.
     /// Detects degraded completions (finish="unknown" with zero tokens) as provider failures.
+    ///
+    /// Only a worker with a prompt in flight (`PromptAccepted` or `Running`)
+    /// can complete; anything else is rejected, so a finished or failed
+    /// worker cannot be relabelled and a booting one cannot be ended here.
     pub fn observe_completion(
         &self,
         worker_id: &str,
@@ -405,6 +424,16 @@ impl WorkerRegistry {
             .workers
             .get_mut(worker_id)
             .ok_or_else(|| format!("worker not found: {worker_id}"))?;
+
+        if !matches!(
+            worker.status,
+            WorkerStatus::PromptAccepted | WorkerStatus::Running
+        ) {
+            return Err(format!(
+                "worker {worker_id} has no prompt in flight to complete; current status: {}",
+                worker.status
+            ));
+        }
 
         // Detect degraded completion: finish=unknown with zero output is provider failure
         let is_provider_failure =
@@ -457,11 +486,79 @@ pub struct WorkerReadySnapshot {
     pub last_error: Option<WorkerFailure>,
 }
 
-fn prompt_misdelivery_is_relevant(worker: &Worker) -> bool {
-    matches!(
-        worker.status,
-        WorkerStatus::PromptAccepted | WorkerStatus::Running
-    ) && worker.last_prompt.is_some()
+/// Record a shell misdelivery: re-arm the prompt for replay while the replay
+/// budget lasts, then fail the worker instead of looping forever.
+fn record_prompt_misdelivery(worker: &mut Worker, prompt: String) {
+    let detail = prompt_preview(&prompt);
+    worker.last_error = Some(WorkerFailure {
+        kind: WorkerFailureKind::PromptDelivery,
+        message: format!("worker prompt landed in shell instead of coding agent: {detail}"),
+        created_at: now_secs(),
+    });
+    push_event(
+        worker,
+        WorkerEventKind::PromptMisdelivery,
+        WorkerStatus::Blocked,
+        Some("shell misdelivery detected".to_string()),
+    );
+    if !worker.auto_recover_prompt_misdelivery {
+        worker.status = WorkerStatus::Blocked;
+        return;
+    }
+    if worker.prompt_delivery_attempts > MAX_PROMPT_REPLAYS {
+        let attempts = worker.prompt_delivery_attempts;
+        worker.status = WorkerStatus::Failed;
+        worker.last_error = Some(WorkerFailure {
+            kind: WorkerFailureKind::PromptDelivery,
+            message: format!(
+                "worker prompt landed in shell instead of coding agent after {attempts} delivery attempts; replay limit reached: {detail}"
+            ),
+            created_at: now_secs(),
+        });
+        push_event(
+            worker,
+            WorkerEventKind::Failed,
+            WorkerStatus::Failed,
+            Some(format!(
+                "prompt replay limit of {MAX_PROMPT_REPLAYS} reached after shell misdelivery"
+            )),
+        );
+        return;
+    }
+    worker.replay_prompt = Some(prompt);
+    worker.status = WorkerStatus::ReadyForPrompt;
+    push_event(
+        worker,
+        WorkerEventKind::PromptReplayArmed,
+        WorkerStatus::ReadyForPrompt,
+        Some("prompt replay armed after shell misdelivery".to_string()),
+    );
+}
+
+/// Index of the first line of `current` that was not already on the previous
+/// screen. Output that was appended (or scrolled up) keeps its old lines at
+/// the top. The previous screen's last line may also have been redrawn in
+/// place (the line the cursor sits on, such as a shell prompt being typed
+/// into), so a match that leaves that line out counts too; it is then new.
+/// Anything else counts as a fresh screen.
+fn first_new_line_index(previous: Option<&str>, current: &[&str]) -> usize {
+    let Some(previous) = previous else {
+        return 0;
+    };
+    let previous = previous.lines().collect::<Vec<_>>();
+    let overlap = |previous: &[&str]| {
+        let longest = previous.len().min(current.len());
+        (1..=longest)
+            .rev()
+            .find(|&overlap| previous[previous.len() - overlap..] == current[..overlap])
+    };
+    overlap(&previous)
+        .or_else(|| {
+            previous
+                .split_last()
+                .and_then(|(_, kept_lines)| overlap(kept_lines))
+        })
+        .unwrap_or(0)
 }
 
 fn push_event(
@@ -561,12 +658,78 @@ fn is_shell_prompt(trimmed: &str) -> bool {
         || trimmed.starts_with('#')
 }
 
-fn detect_prompt_misdelivery(lowered: &str, prompt: Option<&str>) -> bool {
-    let Some(prompt) = prompt else {
-        return false;
-    };
+/// The text a terminal shows when it echoes a sent prompt back, lowercased.
+struct PromptEcho {
+    /// The prompt's first non-empty line: what a shell runs, and fails on,
+    /// first.
+    first_line: String,
+    /// Every non-empty prompt line, to recognise echoed prompt text.
+    lines: Vec<String>,
+}
 
-    let shell_error = [
+impl PromptEcho {
+    fn new(prompt: &str) -> Self {
+        let lines = prompt
+            .lines()
+            .map(|line| line.trim().to_ascii_lowercase())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        Self {
+            first_line: lines.first().cloned().unwrap_or_default(),
+            lines,
+        }
+    }
+
+    /// Whether a lowercased screen line echoes the start of the prompt.
+    fn starts_on(&self, lowered_line: &str) -> bool {
+        !self.first_line.is_empty() && lowered_line.contains(&self.first_line)
+    }
+
+    /// Whether a lowercased screen line echoes any line of the prompt.
+    fn is_part_of(&self, lowered_line: &str) -> bool {
+        self.lines.iter().any(|line| lowered_line.contains(line))
+    }
+}
+
+/// Agent activity on a lowercased screen line. The prompt's own echo and
+/// shell errors (which quote the failed words back) never count, or a
+/// prompt such as "Keep working on it" would look like a running agent.
+fn is_running_cue_line(lowered_line: &str, echo: &PromptEcho) -> bool {
+    detect_running_cue(lowered_line)
+        && !echo.is_part_of(lowered_line)
+        && !is_shell_error_line(lowered_line)
+}
+
+/// A misdelivered prompt shows up as a shell error printed directly after
+/// the shell echoed the prompt back (blank lines aside). Only errors that are
+/// new since the last observation count, each judged against its own echo,
+/// and any agent activity after that echo rules it out: a coding agent that
+/// echoes the prompt and then reports a failed tool call was not misdelivered.
+fn detect_prompt_misdelivery(
+    lowered_lines: &[String],
+    first_new_line: usize,
+    prompt: &str,
+) -> bool {
+    let echo = PromptEcho::new(prompt);
+    (first_new_line..lowered_lines.len()).any(|error_index| {
+        if !is_shell_error_line(&lowered_lines[error_index]) {
+            return false;
+        }
+        let Some(echo_index) = (0..error_index)
+            .rev()
+            .find(|&index| !lowered_lines[index].trim().is_empty())
+        else {
+            return false;
+        };
+        echo.starts_on(&lowered_lines[echo_index])
+            && !lowered_lines[echo_index + 1..]
+                .iter()
+                .any(|line| is_running_cue_line(line, &echo))
+    })
+}
+
+fn is_shell_error_line(lowered_line: &str) -> bool {
+    [
         "command not found",
         "syntax error near unexpected token",
         "parse error near",
@@ -574,19 +737,7 @@ fn detect_prompt_misdelivery(lowered: &str, prompt: Option<&str>) -> bool {
         "unknown command",
     ]
     .iter()
-    .any(|needle| lowered.contains(needle));
-
-    if !shell_error {
-        return false;
-    }
-
-    let first_prompt_line = prompt
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    first_prompt_line.is_empty() || lowered.contains(&first_prompt_line)
+    .any(|needle| lowered_line.contains(needle))
 }
 
 fn prompt_preview(prompt: &str) -> String {
@@ -833,5 +984,388 @@ mod tests {
             .events
             .iter()
             .any(|event| event.kind == WorkerEventKind::Finished));
+    }
+
+    #[test]
+    fn observe_completion_only_applies_to_a_worker_running_a_prompt() {
+        let registry = WorkerRegistry::new();
+
+        let spawning = registry.create("/tmp/repo-u", &[], true);
+        assert!(registry
+            .observe_completion(&spawning.worker_id, "stop", 5)
+            .expect_err("a booting worker has nothing to complete")
+            .contains("current status: spawning"));
+        let ready = registry
+            .observe(&spawning.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+        assert_eq!(ready.status, WorkerStatus::ReadyForPrompt);
+        assert!(registry
+            .observe_completion(&spawning.worker_id, "stop", 5)
+            .is_err());
+        assert_eq!(
+            registry.get(&spawning.worker_id).expect("worker").status,
+            WorkerStatus::ReadyForPrompt
+        );
+
+        // A classified failure cannot be relabelled as a clean finish.
+        let failed = ready_worker_with_prompt(&registry, "/tmp/repo-v", "Run tests");
+        registry
+            .observe_completion(&failed.worker_id, "error", 0)
+            .expect("completion of a sent prompt should succeed");
+        assert!(registry
+            .observe_completion(&failed.worker_id, "stop", 5)
+            .is_err());
+        let still_failed = registry.get(&failed.worker_id).expect("worker");
+        assert_eq!(still_failed.status, WorkerStatus::Failed);
+        assert_eq!(
+            still_failed.last_error.expect("provider error kept").kind,
+            WorkerFailureKind::Provider
+        );
+
+        let finished = ready_worker_with_prompt(&registry, "/tmp/repo-w", "Run tests");
+        registry
+            .terminate(&finished.worker_id)
+            .expect("terminate should succeed");
+        assert!(registry
+            .observe_completion(&finished.worker_id, "error", 0)
+            .is_err());
+        assert_eq!(
+            registry.get(&finished.worker_id).expect("worker").status,
+            WorkerStatus::Finished
+        );
+
+        let running = ready_worker_with_prompt(&registry, "/tmp/repo-x", "Run tests");
+        registry
+            .observe(&running.worker_id, "> Run tests\nThinking…")
+            .expect("observe should succeed");
+        let done = registry
+            .observe_completion(&running.worker_id, "stop", 12)
+            .expect("a running worker can complete");
+        assert_eq!(done.status, WorkerStatus::Finished);
+    }
+
+    fn ready_worker_with_prompt(registry: &WorkerRegistry, cwd: &str, prompt: &str) -> Worker {
+        let worker = registry.create(cwd, &[], true);
+        registry
+            .observe(&worker.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+        registry
+            .send_prompt(&worker.worker_id, Some(prompt))
+            .expect("prompt send should succeed")
+    }
+
+    #[test]
+    fn observe_does_not_resurrect_terminal_or_gated_workers() {
+        let registry = WorkerRegistry::new();
+        let ready_screen = "Ready for your input\n>";
+
+        let finished = ready_worker_with_prompt(&registry, "/tmp/repo-h", "Run tests");
+        registry
+            .terminate(&finished.worker_id)
+            .expect("terminate should succeed");
+        let after = registry
+            .observe(&finished.worker_id, ready_screen)
+            .expect("observe should succeed");
+        assert_eq!(after.status, WorkerStatus::Finished);
+
+        let failed = ready_worker_with_prompt(&registry, "/tmp/repo-i", "Run tests");
+        registry
+            .observe_completion(&failed.worker_id, "unknown", 0)
+            .expect("completion should succeed");
+        let after = registry
+            .observe(&failed.worker_id, ready_screen)
+            .expect("observe should succeed");
+        assert_eq!(after.status, WorkerStatus::Failed);
+        assert_eq!(
+            after.last_error.expect("provider failure kept").kind,
+            WorkerFailureKind::Provider
+        );
+
+        let blocked = registry.create("/tmp/repo-j", &[], false);
+        registry
+            .observe(&blocked.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+        registry
+            .send_prompt(&blocked.worker_id, Some("Fix the build"))
+            .expect("prompt send should succeed");
+        let misdelivered = registry
+            .observe(
+                &blocked.worker_id,
+                "$ Fix the build\nbash: Fix: command not found",
+            )
+            .expect("misdelivery observe should succeed");
+        assert_eq!(misdelivered.status, WorkerStatus::Blocked);
+        let after = registry
+            .observe(&blocked.worker_id, ready_screen)
+            .expect("observe should succeed");
+        assert_eq!(after.status, WorkerStatus::Blocked);
+
+        let accepted = ready_worker_with_prompt(&registry, "/tmp/repo-k", "Ship it");
+        let after = registry
+            .observe(&accepted.worker_id, "> Ship it\n>")
+            .expect("observe should succeed");
+        assert_eq!(after.status, WorkerStatus::PromptAccepted);
+        assert!(registry
+            .send_prompt(&accepted.worker_id, Some("second prompt"))
+            .is_err());
+
+        let gated = registry.create("/tmp/repo-l", &[], true);
+        registry
+            .observe(
+                &gated.worker_id,
+                "Do you trust the files in this folder?\n1. Yes, proceed\n2. No",
+            )
+            .expect("trust observe should succeed");
+        let after = registry
+            .observe(&gated.worker_id, ready_screen)
+            .expect("observe should succeed");
+        assert_eq!(after.status, WorkerStatus::TrustRequired);
+        assert_eq!(
+            after.last_error.expect("trust error kept").kind,
+            WorkerFailureKind::TrustGate
+        );
+    }
+
+    #[test]
+    fn running_requires_a_delivered_prompt() {
+        let registry = WorkerRegistry::new();
+        let worker = registry.create("/tmp/repo-m", &[], true);
+        registry
+            .observe(&worker.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+
+        let idle = registry
+            .observe(&worker.worker_id, "Thinking about nothing\n>")
+            .expect("observe should succeed");
+        assert_eq!(idle.status, WorkerStatus::ReadyForPrompt);
+        assert!(idle.last_prompt.is_none());
+
+        registry
+            .send_prompt(&worker.worker_id, Some("Refactor the parser"))
+            .expect("prompt send should succeed");
+        let running = registry
+            .observe(&worker.worker_id, "> Refactor the parser\nThinking…")
+            .expect("observe should succeed");
+        assert_eq!(running.status, WorkerStatus::Running);
+    }
+
+    #[test]
+    fn misdelivery_is_not_detected_in_normal_running_output() {
+        let registry = WorkerRegistry::new();
+        let worker = ready_worker_with_prompt(&registry, "/tmp/repo-n", "cat the config file");
+        registry
+            .observe(&worker.worker_id, "> cat the config file\nWorking…")
+            .expect("observe should succeed");
+
+        let still_running = registry
+            .observe(
+                &worker.worker_id,
+                "> cat the config file\nWorking…\nRead config.toml: No such file or directory",
+            )
+            .expect("observe should succeed");
+        assert_eq!(still_running.status, WorkerStatus::Running);
+        assert!(still_running.last_error.is_none());
+        assert!(!still_running
+            .events
+            .iter()
+            .any(|event| event.kind == WorkerEventKind::PromptMisdelivery));
+    }
+
+    #[test]
+    fn misdelivery_ignores_stale_screen_and_stops_replaying_at_the_limit() {
+        let registry = WorkerRegistry::new();
+        let prompt = "Implement worker handshake";
+        let worker = ready_worker_with_prompt(&registry, "/tmp/repo-o", prompt);
+        let misdelivered = "% Implement worker handshake\nzsh: command not found: Implement";
+
+        let first = registry
+            .observe(&worker.worker_id, misdelivered)
+            .expect("observe should succeed");
+        assert_eq!(first.status, WorkerStatus::ReadyForPrompt);
+
+        let replay = registry
+            .send_prompt(&worker.worker_id, None)
+            .expect("first replay should succeed");
+        assert_eq!(replay.prompt_delivery_attempts, 2);
+        // The old error is still on screen; it must not count again.
+        let stale = registry
+            .observe(&worker.worker_id, misdelivered)
+            .expect("observe should succeed");
+        assert_eq!(stale.status, WorkerStatus::PromptAccepted);
+
+        let twice = format!("{misdelivered}\n{misdelivered}");
+        let second = registry
+            .observe(&worker.worker_id, &twice)
+            .expect("observe should succeed");
+        assert_eq!(second.status, WorkerStatus::ReadyForPrompt);
+        assert_eq!(second.replay_prompt.as_deref(), Some(prompt));
+
+        registry
+            .send_prompt(&worker.worker_id, None)
+            .expect("second replay should succeed");
+        let thrice = format!("{twice}\n{misdelivered}");
+        let exhausted = registry
+            .observe(&worker.worker_id, &thrice)
+            .expect("observe should succeed");
+        assert_eq!(exhausted.status, WorkerStatus::Failed);
+        assert_eq!(exhausted.prompt_delivery_attempts, 3);
+        assert!(exhausted.replay_prompt.is_none());
+        let error = exhausted.last_error.expect("delivery error should exist");
+        assert_eq!(error.kind, WorkerFailureKind::PromptDelivery);
+        assert!(error.message.contains("replay limit"));
+        assert!(registry.send_prompt(&worker.worker_id, None).is_err());
+    }
+
+    #[test]
+    fn agent_tool_errors_in_the_first_burst_are_not_misdelivery() {
+        let registry = WorkerRegistry::new();
+        let worker = ready_worker_with_prompt(&registry, "/tmp/repo-q", "cat the config file");
+
+        // The first poll lands after the agent already started and hit a
+        // failing tool call.
+        let observed = registry
+            .observe(
+                &worker.worker_id,
+                "> cat the config file\nThinking…\nRead config.toml: No such file or directory",
+            )
+            .expect("observe should succeed");
+        assert_eq!(observed.status, WorkerStatus::Running);
+        assert!(observed.replay_prompt.is_none());
+        assert!(observed.last_error.is_none());
+        assert!(!observed
+            .events
+            .iter()
+            .any(|event| event.kind == WorkerEventKind::PromptMisdelivery));
+
+        // A running cue printed after the error rules it out as well.
+        let other = ready_worker_with_prompt(&registry, "/tmp/repo-q2", "cat the config file");
+        let observed = registry
+            .observe(
+                &other.worker_id,
+                "> cat the config file\nRead config.toml: No such file or directory\nThinking…",
+            )
+            .expect("observe should succeed");
+        assert_eq!(observed.status, WorkerStatus::Running);
+        assert!(observed.replay_prompt.is_none());
+    }
+
+    #[test]
+    fn the_echoed_prompt_is_not_a_running_cue() {
+        let registry = WorkerRegistry::new();
+        let worker =
+            ready_worker_with_prompt(&registry, "/tmp/repo-r", "Keep working on the parser");
+
+        let echoed = registry
+            .observe(&worker.worker_id, "$ Keep working on the parser")
+            .expect("observe should succeed");
+        assert_eq!(echoed.status, WorkerStatus::PromptAccepted);
+
+        let misdelivered = registry
+            .observe(
+                &worker.worker_id,
+                "$ Keep working on the parser\nbash: Keep: command not found",
+            )
+            .expect("observe should succeed");
+        assert_eq!(misdelivered.status, WorkerStatus::ReadyForPrompt);
+        assert_eq!(
+            misdelivered.replay_prompt.as_deref(),
+            Some("Keep working on the parser")
+        );
+    }
+
+    #[test]
+    fn misdelivery_is_found_below_an_unrelated_shell_error() {
+        let registry = WorkerRegistry::new();
+        let worker = registry.create("/tmp/repo-s", &[], false);
+        registry
+            .observe(&worker.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+        registry
+            .send_prompt(&worker.worker_id, Some("Fix the build"))
+            .expect("prompt send should succeed");
+
+        let blocked = registry
+            .observe(
+                &worker.worker_id,
+                "bash: nvm: command not found\n$ Fix the build\nbash: Fix: command not found",
+            )
+            .expect("observe should succeed");
+        assert_eq!(blocked.status, WorkerStatus::Blocked);
+        assert_eq!(
+            blocked.last_error.expect("delivery error").kind,
+            WorkerFailureKind::PromptDelivery
+        );
+    }
+
+    #[test]
+    fn a_redrawn_prompt_line_does_not_make_old_errors_new() {
+        let registry = WorkerRegistry::new();
+        let prompt = "Implement worker handshake";
+        let worker = ready_worker_with_prompt(&registry, "/tmp/repo-t", prompt);
+        let first_screen = "% Implement worker handshake\nzsh: command not found: Implement\n%";
+        let first = registry
+            .observe(&worker.worker_id, first_screen)
+            .expect("observe should succeed");
+        assert_eq!(first.status, WorkerStatus::ReadyForPrompt);
+        registry
+            .send_prompt(&worker.worker_id, None)
+            .expect("replay should succeed");
+
+        // The shell redraws its last line with the replayed text; the old
+        // error above it must not count as a second misdelivery.
+        let redrawn = registry
+            .observe(
+                &worker.worker_id,
+                "% Implement worker handshake\nzsh: command not found: Implement\n% Implement worker handshake",
+            )
+            .expect("observe should succeed");
+        assert_eq!(redrawn.status, WorkerStatus::PromptAccepted);
+        assert_eq!(
+            redrawn
+                .events
+                .iter()
+                .filter(|event| event.kind == WorkerEventKind::PromptMisdelivery)
+                .count(),
+            1
+        );
+
+        // A fresh error below the redrawn line still counts.
+        let again = registry
+            .observe(
+                &worker.worker_id,
+                "% Implement worker handshake\nzsh: command not found: Implement\n% Implement worker handshake\nzsh: command not found: Implement",
+            )
+            .expect("observe should succeed");
+        assert_eq!(again.status, WorkerStatus::ReadyForPrompt);
+        assert_eq!(again.replay_prompt.as_deref(), Some(prompt));
+    }
+
+    #[test]
+    fn trust_detection_is_disarmed_once_the_worker_is_past_boot() {
+        let registry = WorkerRegistry::new();
+        let worker = registry.create("/tmp/repo-p", &[], true);
+        registry
+            .observe(&worker.worker_id, "Ready for input\n>")
+            .expect("ready observe should succeed");
+
+        let ready = registry
+            .observe(&worker.worker_id, "Docs: trust this folder only if…\n>")
+            .expect("observe should succeed");
+        assert_eq!(ready.status, WorkerStatus::ReadyForPrompt);
+
+        registry
+            .send_prompt(&worker.worker_id, Some("Update the hooks"))
+            .expect("prompt send should succeed");
+        registry
+            .observe(&worker.worker_id, "> Update the hooks\nThinking…")
+            .expect("observe should succeed");
+        let running = registry
+            .observe(
+                &worker.worker_id,
+                "> Update the hooks\nThinking…\nAllow and continue? (y/n)",
+            )
+            .expect("observe should succeed");
+        assert_eq!(running.status, WorkerStatus::Running);
+        assert!(running.last_error.is_none());
     }
 }

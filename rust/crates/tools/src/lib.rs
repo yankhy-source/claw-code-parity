@@ -773,7 +773,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskCreate",
-            description: "Create a background task that runs in a separate subprocess.",
+            description: "Record a task (prompt and optional description) in this session's task registry. Tasks are recorded, not executed: nothing runs them. Use the Agent tool to run work in a sub-agent.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -787,7 +787,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskGet",
-            description: "Get the status and details of a background task by ID.",
+            description: "Get the recorded status and details of a task by ID.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -800,7 +800,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskList",
-            description: "List all background tasks and their current status.",
+            description: "List recorded tasks and their status. Recorded tasks are not executed.",
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -810,7 +810,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskStop",
-            description: "Stop a running background task by ID.",
+            description: "Mark a recorded task as stopped. Recorded tasks are not executed, so no process is stopped.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -823,7 +823,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskUpdate",
-            description: "Send a message or update to a running background task.",
+            description: "Attach a message to a recorded task.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -837,7 +837,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskOutput",
-            description: "Retrieve the output produced by a background task.",
+            description: "Return the output recorded for a task. Recorded tasks are not executed, so this stays empty unless output was attached.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -892,6 +892,22 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: "WorkerObserveCompletion",
+            description: "Report how the session of a worker with a prompt in flight (prompt_accepted or running) ended, so the control plane can classify it: finish_reason \"error\", or \"unknown\" with zero output tokens, marks the worker failed with a provider error; anything else marks it finished. Workers in any other state are rejected.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "worker_id": { "type": "string" },
+                    "finish_reason": { "type": "string" },
+                    "tokens_output": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["worker_id", "finish_reason", "tokens_output"],
+                "additionalProperties": false
+            }),
+            // Ends the worker's lane like WorkerTerminate, so it needs the same mode.
+            required_permission: PermissionMode::DangerFullAccess,
         },
         ToolSpec {
             name: "WorkerResolveTrust",
@@ -961,7 +977,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamCreate",
-            description: "Create a team of sub-agents for parallel task execution.",
+            description: "Record a team. Each entry's prompt and description become a recorded task assigned to the team; an entry with a task_id references that existing task instead. Teams and their tasks are recorded, not executed. Use the Agent tool to run work in sub-agents.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -972,9 +988,9 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                             "type": "object",
                             "properties": {
                                 "prompt": { "type": "string" },
-                                "description": { "type": "string" }
-                            },
-                            "required": ["prompt"]
+                                "description": { "type": "string" },
+                                "task_id": { "type": "string" }
+                            }
                         }
                     }
                 },
@@ -985,7 +1001,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamDelete",
-            description: "Delete a team and stop all its running tasks.",
+            description: "Mark a recorded team as deleted. Its recorded tasks are kept unchanged.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -998,7 +1014,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronCreate",
-            description: "Create a scheduled recurring task.",
+            description: "Record a recurring schedule with a prompt. The schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week) or a macro such as @hourly; invalid schedules are rejected. Cron entries are recorded, not executed: claw has no scheduler, so nothing runs them.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1013,7 +1029,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronDelete",
-            description: "Delete a scheduled recurring task by ID.",
+            description: "Delete a recorded cron entry by ID.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1026,7 +1042,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronList",
-            description: "List all scheduled recurring tasks.",
+            description: "List recorded cron entries. Nothing runs them, so run counts stay at zero.",
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -1223,6 +1239,8 @@ fn execute_tool_with_enforcer(
         "WorkerCreate" => from_value::<WorkerCreateInput>(input).and_then(run_worker_create),
         "WorkerGet" => from_value::<WorkerIdInput>(input).and_then(run_worker_get),
         "WorkerObserve" => from_value::<WorkerObserveInput>(input).and_then(run_worker_observe),
+        "WorkerObserveCompletion" => from_value::<WorkerObserveCompletionInput>(input)
+            .and_then(run_worker_observe_completion),
         "WorkerResolveTrust" => {
             from_value::<WorkerIdInput>(input).and_then(run_worker_resolve_trust)
         }
@@ -1441,6 +1459,12 @@ fn run_memory_write(input: MemoryWriteInput) -> Result<String, String> {
     }
 }
 
+/// Tasks, teams and cron entries are bookkeeping only; results say so.
+const TASK_RECORD_ONLY_NOTE: &str =
+    "Recorded only: claw does not execute recorded tasks. Use the Agent tool to run work in a sub-agent.";
+const CRON_RECORD_ONLY_NOTE: &str =
+    "Recorded only: claw has no cron scheduler, so this entry never runs on its own.";
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_task_create(input: TaskCreateInput) -> Result<String, String> {
     let registry = global_task_registry();
@@ -1450,7 +1474,9 @@ fn run_task_create(input: TaskCreateInput) -> Result<String, String> {
         "status": task.status,
         "prompt": task.prompt,
         "description": task.description,
-        "created_at": task.created_at
+        "created_at": task.created_at,
+        "executed": false,
+        "note": TASK_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1491,7 +1517,8 @@ fn run_task_list(_input: Value) -> Result<String, String> {
         .collect();
     to_pretty_json(json!({
         "tasks": tasks,
-        "count": tasks.len()
+        "count": tasks.len(),
+        "note": TASK_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1560,6 +1587,16 @@ fn run_worker_observe(input: WorkerObserveInput) -> Result<String, String> {
 }
 
 #[allow(clippy::needless_pass_by_value)]
+fn run_worker_observe_completion(input: WorkerObserveCompletionInput) -> Result<String, String> {
+    let worker = global_worker_registry().observe_completion(
+        &input.worker_id,
+        &input.finish_reason,
+        input.tokens_output,
+    )?;
+    to_pretty_json(worker)
+}
+
+#[allow(clippy::needless_pass_by_value)]
 fn run_worker_resolve_trust(input: WorkerIdInput) -> Result<String, String> {
     let worker = global_worker_registry().resolve_trust(&input.worker_id)?;
     to_pretty_json(worker)
@@ -1589,17 +1626,74 @@ fn run_worker_terminate(input: WorkerIdInput) -> Result<String, String> {
     to_pretty_json(worker)
 }
 
+/// One `TeamCreate` entry: a new task to record, or an existing task.
+enum TeamTaskEntry {
+    New {
+        prompt: String,
+        description: Option<String>,
+    },
+    Existing(String),
+}
+
+fn parse_team_task_entry(index: usize, entry: &Value) -> Result<TeamTaskEntry, String> {
+    let field = |name: &str| -> Result<Option<String>, String> {
+        match entry.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(format!("tasks[{index}].{name} must be a string")),
+        }
+    };
+    if !entry.is_object() {
+        return Err(format!("tasks[{index}] must be an object"));
+    }
+    // A task_id always wins: entries that carry one reference that task, as
+    // TeamCreate always accepted; any prompt beside it is only type-checked.
+    match (field("prompt")?, field("task_id")?) {
+        (_, Some(task_id)) => {
+            if global_task_registry().get(&task_id).is_none() {
+                return Err(format!("tasks[{index}] references unknown task: {task_id}"));
+            }
+            Ok(TeamTaskEntry::Existing(task_id))
+        }
+        (Some(prompt), None) => {
+            if prompt.trim().is_empty() {
+                return Err(format!("tasks[{index}].prompt must not be empty"));
+            }
+            Ok(TeamTaskEntry::New {
+                prompt,
+                description: field("description")?,
+            })
+        }
+        (None, None) => Err(format!("tasks[{index}] needs a prompt (or a task_id)")),
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_team_create(input: TeamCreateInput) -> Result<String, String> {
-    let task_ids: Vec<String> = input
+    // Validate every entry before recording anything.
+    let entries = input
         .tasks
         .iter()
-        .filter_map(|t| t.get("task_id").and_then(|v| v.as_str()).map(str::to_owned))
-        .collect();
+        .enumerate()
+        .map(|(index, entry)| parse_team_task_entry(index, entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    let task_ids = entries
+        .into_iter()
+        .map(|entry| match entry {
+            TeamTaskEntry::New {
+                prompt,
+                description,
+            } => {
+                global_task_registry()
+                    .create(&prompt, description.as_deref())
+                    .task_id
+            }
+            TeamTaskEntry::Existing(task_id) => task_id,
+        })
+        .collect::<Vec<_>>();
     let team = global_team_registry().create(&input.name, task_ids);
-    // Register team assignment on each task
     for task_id in &team.task_ids {
-        let _ = global_task_registry().assign_team(task_id, &team.team_id);
+        global_task_registry().assign_team(task_id, &team.team_id)?;
     }
     to_pretty_json(json!({
         "team_id": team.team_id,
@@ -1607,7 +1701,9 @@ fn run_team_create(input: TeamCreateInput) -> Result<String, String> {
         "task_count": team.task_ids.len(),
         "task_ids": team.task_ids,
         "status": team.status,
-        "created_at": team.created_at
+        "created_at": team.created_at,
+        "executed": false,
+        "note": TASK_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1626,15 +1722,20 @@ fn run_team_delete(input: TeamDeleteInput) -> Result<String, String> {
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_cron_create(input: CronCreateInput) -> Result<String, String> {
-    let entry =
-        global_cron_registry().create(&input.schedule, &input.prompt, input.description.as_deref());
+    let entry = global_cron_registry().create(
+        &input.schedule,
+        &input.prompt,
+        input.description.as_deref(),
+    )?;
     to_pretty_json(json!({
         "cron_id": entry.cron_id,
         "schedule": entry.schedule,
         "prompt": entry.prompt,
         "description": entry.description,
         "enabled": entry.enabled,
-        "created_at": entry.created_at
+        "created_at": entry.created_at,
+        "scheduled": false,
+        "note": CRON_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1670,7 +1771,8 @@ fn run_cron_list(_input: Value) -> Result<String, String> {
         .collect();
     to_pretty_json(json!({
         "crons": entries,
-        "count": entries.len()
+        "count": entries.len(),
+        "note": CRON_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1814,15 +1916,7 @@ fn run_remote_trigger(input: RemoteTriggerInput) -> Result<String, String> {
         Ok(response) => {
             let status = response.status().as_u16();
             let body = response.text().unwrap_or_default();
-            let truncated_body = if body.len() > 8192 {
-                format!(
-                    "{}\n\n[response truncated — {} bytes total]",
-                    &body[..8192],
-                    body.len()
-                )
-            } else {
-                body
-            };
+            let truncated_body = truncate_remote_trigger_body(body);
             to_pretty_json(json!({
                 "url": input.url,
                 "method": method,
@@ -1838,6 +1932,22 @@ fn run_remote_trigger(input: RemoteTriggerInput) -> Result<String, String> {
             "success": false
         })),
     }
+}
+
+const REMOTE_TRIGGER_MAX_BODY_BYTES: usize = 8192;
+
+/// Keep at most `REMOTE_TRIGGER_MAX_BODY_BYTES` of a response body, cut at a
+/// character boundary so multibyte text cannot split (and panic).
+fn truncate_remote_trigger_body(body: String) -> String {
+    if body.len() <= REMOTE_TRIGGER_MAX_BODY_BYTES {
+        return body;
+    }
+    let cut = body.floor_char_boundary(REMOTE_TRIGGER_MAX_BODY_BYTES);
+    format!(
+        "{}\n\n[response truncated — {} bytes total]",
+        &body[..cut],
+        body.len()
+    )
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -2212,6 +2322,13 @@ struct WorkerIdInput {
 struct WorkerObserveInput {
     worker_id: String,
     screen_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerObserveCompletionInput {
+    worker_id: String,
+    finish_reason: String,
+    tokens_output: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2714,10 +2831,12 @@ fn summarize_web_fetch(
 
 fn extract_title(content: &str, raw_body: &str, content_type: &str) -> Option<String> {
     if content_type.contains("html") {
-        let lowered = raw_body.to_lowercase();
-        if let Some(start) = lowered.find("<title>") {
+        // Search the original text ASCII-case-insensitively: Unicode
+        // lowercasing can change byte lengths, so offsets found in a
+        // lowercased copy do not line up with `raw_body`.
+        if let Some(start) = find_ascii_case_insensitive(raw_body, "<title>") {
             let after = start + "<title>".len();
-            if let Some(end_rel) = lowered[after..].find("</title>") {
+            if let Some(end_rel) = find_ascii_case_insensitive(&raw_body[after..], "</title>") {
                 let title =
                     collapse_whitespace(&decode_html_entities(&raw_body[after..after + end_rel]));
                 if !title.is_empty() {
@@ -2734,6 +2853,27 @@ fn extract_title(content: &str, raw_body: &str, content_type: &str) -> Option<St
         }
     }
     None
+}
+
+/// Byte offset of the first ASCII-case-insensitive match of an ASCII
+/// `needle`. Matches start on an ASCII byte, so the offset is always a char
+/// boundary of `haystack`.
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// `text` without its first character (empty stays empty).
+fn skip_first_char(text: &str) -> &str {
+    text.chars()
+        .next()
+        .map_or(text, |first| &text[first.len_utf8()..])
 }
 
 fn html_to_text(html: &str) -> String {
@@ -2809,7 +2949,7 @@ fn extract_search_hits(html: &str) -> Vec<SearchHit> {
         };
         let after_tag = &rest[close_tag_idx + 1..];
         let Some(end_anchor_idx) = after_tag.find("</a>") else {
-            remaining = &after_tag[1..];
+            remaining = skip_first_char(after_tag);
             continue;
         };
         let title = html_to_text(&after_tag[..end_anchor_idx]);
@@ -2938,8 +3078,15 @@ fn dedupe_hits(hits: &mut Vec<SearchHit>) {
 }
 
 fn execute_todo_write(input: TodoWriteInput) -> Result<TodoWriteOutput, String> {
+    // Serialize read-modify-write cycles within this process; each store is
+    // replaced atomically, so a reader never sees a torn file.
+    static TODO_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     validate_todos(&input.todos)?;
     let store_path = todo_store_path()?;
+    let _store_guard = TODO_STORE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let old_todos = if store_path.exists() {
         serde_json::from_str::<Vec<TodoItem>>(
             &std::fs::read_to_string(&store_path).map_err(|error| error.to_string())?,
@@ -2959,12 +3106,9 @@ fn execute_todo_write(input: TodoWriteInput) -> Result<TodoWriteOutput, String> 
         input.todos.clone()
     };
 
-    if let Some(parent) = store_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    std::fs::write(
+    write_file_atomically(
         &store_path,
-        serde_json::to_string_pretty(&persisted).map_err(|error| error.to_string())?,
+        &serde_json::to_string_pretty(&persisted).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
 
@@ -3011,7 +3155,18 @@ fn validate_todos(todos: &[TodoItem]) -> Result<(), String> {
     Ok(())
 }
 
+/// The todo list of the caller: each sub-agent keeps its own list next to
+/// its manifest, so concurrent sub-agents cannot overwrite each other's (or
+/// the session's) list. The session itself uses `CLAWD_TODO_STORE`, or
+/// `<cwd>/.clawd-todos.json`.
+///
+/// Known gap: no session id reaches this crate, so two top-level sessions in
+/// the same directory share that list (last writer wins; each write is
+/// atomic, but the in-process lock does not order writes across processes).
 fn todo_store_path() -> Result<std::path::PathBuf, String> {
+    if let Some(agent_id) = current_agent_id() {
+        return Ok(agent_store_dir()?.join(format!("{agent_id}.todos.json")));
+    }
     if let Ok(path) = std::env::var("CLAWD_TODO_STORE") {
         return Ok(std::path::PathBuf::from(path));
     }
@@ -3019,48 +3174,81 @@ fn todo_store_path() -> Result<std::path::PathBuf, String> {
     Ok(cwd.join(".clawd-todos.json"))
 }
 
+/// Replace `path` with `contents` through a uniquely named temporary file in
+/// the same directory, so the file is always either the old or the new
+/// version.
+fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .map_or_else(|| "store".into(), |name| name.to_string_lossy());
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .and_then(|mut file| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp_path, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+thread_local! {
+    /// Sub-agent whose tool call is running on this thread, if any.
+    static CURRENT_AGENT_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Marks this thread as running a sub-agent's tool call until dropped.
+struct AgentToolScope {
+    previous: Option<String>,
+}
+
+impl AgentToolScope {
+    fn enter(agent_id: &str) -> Self {
+        let previous = CURRENT_AGENT_ID.with(|current| current.replace(Some(agent_id.to_string())));
+        Self { previous }
+    }
+}
+
+impl Drop for AgentToolScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CURRENT_AGENT_ID.with(|current| *current.borrow_mut() = previous);
+    }
+}
+
+fn current_agent_id() -> Option<String> {
+    CURRENT_AGENT_ID.with(|current| current.borrow().clone())
+}
+
+/// Find a skill in the same roots `/skills` lists, so the tool and the
+/// slash command agree on what exists.
 fn resolve_skill_path(skill: &str) -> Result<std::path::PathBuf, String> {
     let requested = skill.trim().trim_start_matches('/').trim_start_matches('$');
     if requested.is_empty() {
         return Err(String::from("skill must not be empty"));
     }
-
-    let mut candidates = Vec::new();
-    if let Ok(codex_home) = std::env::var("CODEX_HOME") {
-        candidates.push(std::path::PathBuf::from(codex_home).join("skills"));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let home = std::path::PathBuf::from(home);
-        candidates.push(home.join(".agents").join("skills"));
-        candidates.push(home.join(".config").join("opencode").join("skills"));
-        candidates.push(home.join(".codex").join("skills"));
-    }
-    candidates.push(std::path::PathBuf::from("/home/bellman/.codex/skills"));
-
-    for root in candidates {
-        let direct = root.join(requested).join("SKILL.md");
-        if direct.exists() {
-            return Ok(direct);
-        }
-
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path().join("SKILL.md");
-                if !path.exists() {
-                    continue;
-                }
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(requested)
-                {
-                    return Ok(path);
-                }
-            }
-        }
-    }
-
-    Err(format!("unknown skill: {requested}"))
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    commands::resolve_skill_path(&cwd, requested)
+        .ok_or_else(|| format!("unknown skill: {requested}"))
 }
 
 const DEFAULT_AGENT_MODEL: &str = "claude-opus-4-6";
@@ -3203,7 +3391,8 @@ fn build_agent_runtime(
     let api_client = ProviderRuntimeClient::new(model, allowed_tools.clone())?;
     let permission_policy = agent_permission_policy();
     let tool_executor = SubagentToolExecutor::new(allowed_tools)
-        .with_enforcer(PermissionEnforcer::new(permission_policy.clone()));
+        .with_enforcer(PermissionEnforcer::new(permission_policy.clone()))
+        .with_agent_id(job.manifest.agent_id.clone());
     Ok(ConversationRuntime::new(
         Session::new(),
         api_client,
@@ -3601,6 +3790,7 @@ impl ApiClient for ProviderRuntimeClient {
 struct SubagentToolExecutor {
     allowed_tools: BTreeSet<String>,
     enforcer: Option<PermissionEnforcer>,
+    agent_id: Option<String>,
 }
 
 impl SubagentToolExecutor {
@@ -3608,11 +3798,19 @@ impl SubagentToolExecutor {
         Self {
             allowed_tools,
             enforcer: None,
+            agent_id: None,
         }
     }
 
     fn with_enforcer(mut self, enforcer: PermissionEnforcer) -> Self {
         self.enforcer = Some(enforcer);
+        self
+    }
+
+    /// Run tool calls on behalf of `agent_id`, so per-agent state such as the
+    /// todo list stays separate from other agents and the session.
+    fn with_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        self.agent_id = Some(agent_id.into());
         self
     }
 }
@@ -3626,6 +3824,7 @@ impl ToolExecutor for SubagentToolExecutor {
         }
         let value = serde_json::from_str(input)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+        let _scope = self.agent_id.as_deref().map(AgentToolScope::enter);
         execute_tool_with_enforcer(self.enforcer.as_ref(), tool_name, &value)
             .map_err(ToolError::new)
     }
@@ -3887,15 +4086,14 @@ fn canonical_tool_token(value: &str) -> String {
     canonical
 }
 
+/// Where sub-agent manifests and transcripts live: `CLAWD_AGENT_STORE`, or
+/// `<cwd>/.claw/agents`. Never a directory above the workspace.
 fn agent_store_dir() -> Result<std::path::PathBuf, String> {
     if let Ok(path) = std::env::var("CLAWD_AGENT_STORE") {
         return Ok(std::path::PathBuf::from(path));
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    if let Some(workspace_root) = cwd.ancestors().nth(2) {
-        return Ok(workspace_root.join(".clawd-agents"));
-    }
-    Ok(cwd.join(".clawd-agents"))
+    Ok(cwd.join(".claw").join("agents"))
 }
 
 fn make_agent_id() -> String {
@@ -4390,51 +4588,196 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
     let runtime = resolve_repl_runtime(&input.language)?;
     let started = Instant::now();
     let mut process = Command::new(runtime.program);
-    process
-        .args(runtime.args)
-        .arg(&input.code)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    process.args(runtime.args).arg(&input.code);
 
-    let output = if let Some(timeout_ms) = input.timeout_ms {
-        let mut child = process.spawn().map_err(|error| error.to_string())?;
-        loop {
-            if child
-                .try_wait()
-                .map_err(|error| error.to_string())?
-                .is_some()
-            {
-                break child
-                    .wait_with_output()
-                    .map_err(|error| error.to_string())?;
-            }
-            if started.elapsed() >= Duration::from_millis(timeout_ms) {
-                child.kill().map_err(|error| error.to_string())?;
-                child
-                    .wait_with_output()
-                    .map_err(|error| error.to_string())?;
-                return Err(format!(
-                    "REPL execution exceeded timeout of {timeout_ms} ms"
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    } else {
-        process
-            .spawn()
-            .map_err(|error| error.to_string())?
-            .wait_with_output()
-            .map_err(|error| error.to_string())?
-    };
+    let timeout_ms = effective_subprocess_timeout_ms(input.timeout_ms);
+    let run = run_captured_with_timeout(&mut process, Duration::from_millis(timeout_ms))
+        .map_err(|error| error.to_string())?;
+    if run.timed_out {
+        return Err(format!(
+            "REPL execution exceeded timeout of {timeout_ms} ms"
+        ));
+    }
 
     Ok(ReplOutput {
         language: input.language,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code().unwrap_or(1),
+        stdout: run.stdout,
+        stderr: run.stderr,
+        exit_code: run.status.and_then(|status| status.code()).unwrap_or(1),
         duration_ms: started.elapsed().as_millis(),
     })
+}
+
+/// Timeout for REPL and PowerShell runs that do not ask for one (matches bash).
+const DEFAULT_SUBPROCESS_TIMEOUT_MS: u64 = 120_000;
+/// Longest timeout a REPL or PowerShell run may request (matches bash).
+const MAX_SUBPROCESS_TIMEOUT_MS: u64 = 600_000;
+/// Bytes kept per output stream; the rest is drained and dropped so a chatty
+/// process cannot grow memory without bound. A marker at the end of the
+/// stream says how much was dropped.
+const MAX_SUBPROCESS_CAPTURE_BYTES: usize = 1024 * 1024;
+
+fn effective_subprocess_timeout_ms(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_SUBPROCESS_TIMEOUT_MS)
+        .min(MAX_SUBPROCESS_TIMEOUT_MS)
+}
+
+struct CapturedRun {
+    status: Option<std::process::ExitStatus>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+}
+
+/// Run `command` with stdin closed, draining stdout and stderr on reader
+/// threads so a full pipe cannot stall the child. The run must exit and close
+/// its pipes before `timeout`; otherwise its whole process group is killed.
+fn run_captured_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<CapturedRun> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // Lead a fresh process group so a timeout also reaches background jobs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+
+    let mut child = command.spawn()?;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let stdout = drain_pipe(child.stdout.take(), done_tx.clone());
+    let stderr = drain_pipe(child.stderr.take(), done_tx);
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut drained = 0;
+    let timed_out = loop {
+        if status.is_none() {
+            status = match child.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    kill_process_tree(&mut child);
+                    return Err(error);
+                }
+            };
+        }
+        while done_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        if status.is_some() && drained == 2 {
+            break false;
+        }
+        if Instant::now() >= deadline {
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    if timed_out {
+        kill_process_tree(&mut child);
+        if status.is_none() {
+            status = child.wait().ok();
+        }
+        // The kill closes the pipes; give the readers a moment to finish.
+        let grace = Instant::now() + Duration::from_millis(500);
+        while drained < 2
+            && done_rx
+                .recv_timeout(grace.saturating_duration_since(Instant::now()))
+                .is_ok()
+        {
+            drained += 1;
+        }
+    }
+
+    Ok(CapturedRun {
+        status,
+        stdout: take_captured(&stdout),
+        stderr: take_captured(&stderr),
+        timed_out,
+    })
+}
+
+#[derive(Default)]
+struct CapturedStream {
+    /// The first `MAX_SUBPROCESS_CAPTURE_BYTES` bytes of the stream.
+    kept: Vec<u8>,
+    /// Bytes read after that and dropped.
+    dropped: usize,
+}
+
+type CapturedBytes = std::sync::Arc<std::sync::Mutex<CapturedStream>>;
+
+fn drain_pipe<R>(pipe: Option<R>, done: std::sync::mpsc::Sender<()>) -> CapturedBytes
+where
+    R: std::io::Read + Send + 'static,
+{
+    let captured = CapturedBytes::default();
+    let sink = std::sync::Arc::clone(&captured);
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let mut buffer = sink
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let room = MAX_SUBPROCESS_CAPTURE_BYTES.saturating_sub(buffer.kept.len());
+                        let kept = read.min(room);
+                        buffer.kept.extend_from_slice(&chunk[..kept]);
+                        buffer.dropped += read - kept;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    captured
+}
+
+/// The captured text of a stream, ending in a truncation marker when bytes
+/// past the capture limit were dropped.
+fn take_captured(captured: &CapturedBytes) -> String {
+    use std::fmt::Write as _;
+
+    let stream = std::mem::take(
+        &mut *captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let mut text = String::from_utf8_lossy(&stream.kept).into_owned();
+    if stream.dropped > 0 {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let _ = write!(
+            text,
+            "[output truncated after {MAX_SUBPROCESS_CAPTURE_BYTES} bytes; {} more bytes dropped]",
+            stream.dropped
+        );
+    }
+    text
+}
+
+/// Kill the child's process group (it leads one, see
+/// `run_captured_with_timeout`), then the child itself, and reap it.
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 struct ReplRuntime {
@@ -4888,76 +5231,44 @@ fn execute_shell_command(
         .arg("-NonInteractive")
         .arg("-Command")
         .arg(command);
-    process
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
 
-    if let Some(timeout_ms) = timeout {
-        let mut child = process.spawn()?;
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let output = child.wait_with_output()?;
-                return Ok(runtime::BashCommandOutput {
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                    raw_output_path: None,
-                    interrupted: false,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: None,
-                    return_code_interpretation: status
-                        .code()
-                        .filter(|code| *code != 0)
-                        .map(|code| format!("exit_code:{code}")),
-                    no_output_expected: Some(output.stdout.is_empty() && output.stderr.is_empty()),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: None,
-                });
-            }
-            if started.elapsed() >= Duration::from_millis(timeout_ms) {
-                let _ = child.kill();
-                let output = child.wait_with_output()?;
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                let stderr = if stderr.trim().is_empty() {
-                    format!("Command exceeded timeout of {timeout_ms} ms")
-                } else {
-                    format!(
-                        "{}
+    let timeout_ms = effective_subprocess_timeout_ms(timeout);
+    let run = run_captured_with_timeout(&mut process, Duration::from_millis(timeout_ms))?;
+    let stdout = run.stdout;
+    let stderr = run.stderr;
+    if run.timed_out {
+        let stderr = if stderr.trim().is_empty() {
+            format!("Command exceeded timeout of {timeout_ms} ms")
+        } else {
+            format!(
+                "{}
 Command exceeded timeout of {timeout_ms} ms",
-                        stderr.trim_end()
-                    )
-                };
-                return Ok(runtime::BashCommandOutput {
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr,
-                    raw_output_path: None,
-                    interrupted: true,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: None,
-                    return_code_interpretation: Some(String::from("timeout")),
-                    no_output_expected: Some(false),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: None,
-                });
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+                stderr.trim_end()
+            )
+        };
+        return Ok(runtime::BashCommandOutput {
+            stdout,
+            stderr,
+            raw_output_path: None,
+            interrupted: true,
+            is_image: None,
+            background_task_id: None,
+            backgrounded_by_user: None,
+            assistant_auto_backgrounded: None,
+            dangerously_disable_sandbox: None,
+            return_code_interpretation: Some(String::from("timeout")),
+            no_output_expected: Some(false),
+            structured_content: None,
+            persisted_output_path: None,
+            persisted_output_size: None,
+            sandbox_status: None,
+        });
     }
 
-    let output = process.output()?;
     Ok(runtime::BashCommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        no_output_expected: Some(stdout.is_empty() && stderr.is_empty()),
+        stdout,
+        stderr,
         raw_output_path: None,
         interrupted: false,
         is_image: None,
@@ -4965,12 +5276,11 @@ Command exceeded timeout of {timeout_ms} ms",
         backgrounded_by_user: None,
         assistant_auto_backgrounded: None,
         dangerously_disable_sandbox: None,
-        return_code_interpretation: output
+        return_code_interpretation: run
             .status
-            .code()
+            .and_then(|status| status.code())
             .filter(|code| *code != 0)
             .map(|code| format!("exit_code:{code}")),
-        no_output_expected: Some(output.stdout.is_empty() && output.stderr.is_empty()),
         structured_content: None,
         persisted_output_path: None,
         persisted_output_size: None,
@@ -5396,6 +5706,127 @@ mod tests {
     }
 
     #[test]
+    fn worker_observe_completion_tool_classifies_provider_failures() {
+        let names = mvp_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"WorkerObserveCompletion"));
+
+        let start_worker = |cwd: &str| {
+            let created: serde_json::Value = serde_json::from_str(
+                &execute_tool("WorkerCreate", &json!({ "cwd": cwd }))
+                    .expect("WorkerCreate should succeed"),
+            )
+            .expect("json");
+            let worker_id = created["worker_id"]
+                .as_str()
+                .expect("worker id")
+                .to_string();
+            execute_tool(
+                "WorkerObserve",
+                &json!({ "worker_id": worker_id, "screen_text": "Ready for input\n>" }),
+            )
+            .expect("worker should become ready");
+            execute_tool(
+                "WorkerSendPrompt",
+                &json!({ "worker_id": worker_id, "prompt": "Run the suite" }),
+            )
+            .expect("prompt send should succeed");
+            worker_id
+        };
+
+        let degraded = start_worker("/tmp/repo/worker-degraded");
+        let failed: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "WorkerObserveCompletion",
+                &json!({ "worker_id": degraded, "finish_reason": "unknown", "tokens_output": 0 }),
+            )
+            .expect("WorkerObserveCompletion should succeed"),
+        )
+        .expect("json");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["last_error"]["kind"], "provider");
+
+        let healthy = start_worker("/tmp/repo/worker-healthy");
+        let finished: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "WorkerObserveCompletion",
+                &json!({ "worker_id": healthy, "finish_reason": "stop", "tokens_output": 42 }),
+            )
+            .expect("WorkerObserveCompletion should succeed"),
+        )
+        .expect("json");
+        assert_eq!(finished["status"], "finished");
+        assert!(finished["last_error"].is_null());
+
+        let missing = execute_tool(
+            "WorkerObserveCompletion",
+            &json!({ "worker_id": "worker_missing", "finish_reason": "stop", "tokens_output": 1 }),
+        )
+        .expect_err("unknown worker should fail");
+        assert!(missing.contains("worker not found"));
+    }
+
+    #[test]
+    fn worker_observe_completion_needs_the_same_mode_as_terminate() {
+        let permission_of = |name: &str| {
+            mvp_tool_specs()
+                .into_iter()
+                .find(|spec| spec.name == name)
+                .unwrap_or_else(|| panic!("{name} should be registered"))
+                .required_permission
+        };
+        assert_eq!(
+            permission_of("WorkerObserveCompletion"),
+            PermissionMode::DangerFullAccess
+        );
+        assert_eq!(
+            permission_of("WorkerObserveCompletion"),
+            permission_of("WorkerTerminate")
+        );
+
+        // A failed worker cannot be relabelled as finished through the tool.
+        let created: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "WorkerCreate",
+                &json!({ "cwd": "/tmp/repo/worker-relabel" }),
+            )
+            .expect("WorkerCreate should succeed"),
+        )
+        .expect("json");
+        let worker_id = created["worker_id"].as_str().expect("worker id");
+        execute_tool(
+            "WorkerObserve",
+            &json!({ "worker_id": worker_id, "screen_text": "Ready for input\n>" }),
+        )
+        .expect("worker should become ready");
+        execute_tool(
+            "WorkerSendPrompt",
+            &json!({ "worker_id": worker_id, "prompt": "Run the suite" }),
+        )
+        .expect("prompt send should succeed");
+        execute_tool(
+            "WorkerObserveCompletion",
+            &json!({ "worker_id": worker_id, "finish_reason": "error", "tokens_output": 0 }),
+        )
+        .expect("provider failure should be classified");
+        let relabel = execute_tool(
+            "WorkerObserveCompletion",
+            &json!({ "worker_id": worker_id, "finish_reason": "stop", "tokens_output": 5 }),
+        )
+        .expect_err("a failed worker must not be relabelled");
+        assert!(relabel.contains("current status: failed"), "{relabel}");
+        let current: serde_json::Value = serde_json::from_str(
+            &execute_tool("WorkerGet", &json!({ "worker_id": worker_id }))
+                .expect("WorkerGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(current["status"], "failed");
+        assert_eq!(current["last_error"]["kind"], "provider");
+    }
+
+    #[test]
     fn workspace_write_enforcer_blocks_file_escapes_and_config_escalation() {
         let _guard = env_lock()
             .lock()
@@ -5584,6 +6015,78 @@ mod tests {
         let titled_output: serde_json::Value = serde_json::from_str(&titled).expect("valid json");
         let titled_summary = titled_output["result"].as_str().expect("result string");
         assert!(titled_summary.contains("Title: Ignored"));
+    }
+
+    #[test]
+    fn web_fetch_title_survives_unicode_case_folding() {
+        // 'İ' lowercases to a longer byte sequence, which used to shift the
+        // title offsets into the middle of a multibyte character.
+        let page = "<html><head><meta name=\"x\" content=\"İİİ\"><TITLE>Größe – Ü</TITLE></head><body>Inhalt</body></html>";
+        assert_eq!(
+            super::extract_title("Inhalt", page, "text/html"),
+            Some("Größe – Ü".to_string())
+        );
+
+        let server = TestServer::spawn(Arc::new(move |request_line: &str| {
+            assert!(request_line.starts_with("GET /unicode "));
+            HttpResponse::html(200, "OK", page)
+        }));
+        let titled = execute_tool(
+            "WebFetch",
+            &json!({
+                "url": format!("http://{}/unicode", server.addr()),
+                "prompt": "What is the title?"
+            }),
+        )
+        .expect("WebFetch title query should succeed");
+        let output: serde_json::Value = serde_json::from_str(&titled).expect("valid json");
+        assert!(output["result"]
+            .as_str()
+            .expect("result")
+            .contains("Title: Größe – Ü"));
+    }
+
+    #[test]
+    fn web_search_skips_unterminated_anchor_with_multibyte_text() {
+        let html = r#"<a class="result__a" href="https://a.test/">é never closed"#;
+        assert!(super::extract_search_hits(html).is_empty());
+
+        let html = r#"<a class="result__a" href="https://a.test/">"#;
+        assert!(super::extract_search_hits(html).is_empty());
+    }
+
+    #[test]
+    fn remote_trigger_truncates_multibyte_body_at_a_char_boundary() {
+        // 8191 ASCII bytes, then two-byte characters straddling byte 8192.
+        let body = format!("{}{}", "a".repeat(8191), "é".repeat(10));
+        let response_body = body.clone();
+        let server = TestServer::spawn(Arc::new(move |request_line: &str| {
+            assert!(request_line.starts_with("GET /hook "));
+            HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "text/plain; charset=utf-8",
+                body: response_body.clone(),
+            }
+        }));
+
+        let result = execute_tool(
+            "RemoteTrigger",
+            &json!({ "url": format!("http://{}/hook", server.addr()) }),
+        )
+        .expect("RemoteTrigger should succeed");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
+        assert_eq!(output["status_code"], 200);
+        let truncated = output["body"].as_str().expect("body");
+        assert!(truncated.starts_with(&"a".repeat(8191)));
+        assert!(!truncated.contains('é'));
+        assert!(truncated.ends_with(&format!(
+            "[response truncated — {} bytes total]",
+            body.len()
+        )));
+
+        let short = super::truncate_remote_trigger_body("ünïcödé".to_string());
+        assert_eq!(short, "ünïcödé");
     }
 
     #[test]
@@ -5829,6 +6332,101 @@ mod tests {
     }
 
     #[test]
+    fn todo_write_keeps_each_sub_agent_list_separate_and_atomic() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("todo-scopes");
+        let main_store = root.join("session").join("todos.json");
+        let agent_store = root.join("agents");
+        std::env::set_var("CLAWD_TODO_STORE", &main_store);
+        std::env::set_var("CLAWD_AGENT_STORE", &agent_store);
+        let todo = |content: &str| {
+            json!({ "todos": [
+                {"content": content, "activeForm": content, "status": "in_progress"}
+            ] })
+        };
+        let old_contents = |output: &str| -> Vec<String> {
+            let output: serde_json::Value = serde_json::from_str(output).expect("json");
+            output["oldTodos"]
+                .as_array()
+                .expect("oldTodos")
+                .iter()
+                .map(|item| item["content"].as_str().expect("content").to_string())
+                .collect()
+        };
+        let allowed = ["TodoWrite".to_string()]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+
+        execute_tool("TodoWrite", &todo("session task")).expect("session write");
+        let mut agent = SubagentToolExecutor::new(allowed.clone()).with_agent_id("agent-one");
+        let agent_first = agent
+            .execute("TodoWrite", &todo("agent task").to_string())
+            .expect("agent write");
+        assert!(old_contents(&agent_first).is_empty());
+        let session_second =
+            execute_tool("TodoWrite", &todo("session task 2")).expect("session write");
+        assert_eq!(old_contents(&session_second), vec!["session task"]);
+
+        let handles = (0..6)
+            .map(|worker| {
+                let allowed = allowed.clone();
+                thread::spawn(move || {
+                    let mut agent = SubagentToolExecutor::new(allowed)
+                        .with_agent_id(format!("agent-par-{worker}"));
+                    for round in 0..20 {
+                        let content = format!("worker {worker} round {round}");
+                        let output = agent
+                            .execute(
+                                "TodoWrite",
+                                &json!({ "todos": [
+                                    {"content": content, "activeForm": "Working", "status": "pending"}
+                                ] })
+                                .to_string(),
+                            )
+                            .expect("concurrent agent write");
+                        let output: serde_json::Value =
+                            serde_json::from_str(&output).expect("json");
+                        if round > 0 {
+                            assert_eq!(
+                                output["oldTodos"][0]["content"],
+                                format!("worker {worker} round {}", round - 1)
+                            );
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().expect("agent thread");
+        }
+
+        let session_list: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&main_store).expect("session store"))
+                .expect("session json");
+        assert_eq!(session_list[0]["content"], "session task 2");
+        for worker in 0..6 {
+            let path = agent_store.join(format!("agent-par-{worker}.todos.json"));
+            let list: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).expect("agent store"))
+                    .expect("agent json");
+            assert_eq!(list[0]["content"], format!("worker {worker} round 19"));
+        }
+        let leftovers = [main_store.parent().expect("parent"), agent_store.as_path()]
+            .iter()
+            .flat_map(|dir| fs::read_dir(dir).expect("read dir"))
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        std::env::remove_var("CLAWD_TODO_STORE");
+        std::env::remove_var("CLAWD_AGENT_STORE");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn todo_write_rejects_invalid_payloads_and_sets_verification_nudge() {
         let _guard = env_lock()
             .lock()
@@ -5887,7 +6485,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = temp_path("skills-home");
-        let skill_dir = home.join(".agents").join("skills").join("help");
+        let skill_dir = home.join(".claude").join("skills").join("help");
         fs::create_dir_all(&skill_dir).expect("skill dir should exist");
         fs::write(
             skill_dir.join("SKILL.md"),
@@ -5938,6 +6536,97 @@ mod tests {
             std::env::remove_var("HOME");
         }
         fs::remove_dir_all(home).expect("temp home should clean up");
+    }
+
+    #[test]
+    fn skill_tool_searches_the_same_roots_as_the_skills_command() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("skill-roots");
+        let workspace = root.join("workspace");
+        let nested = workspace.join("crates").join("app");
+        let home = root.join("home");
+        let write_skill = |dir: &std::path::Path, body: &str| {
+            fs::create_dir_all(dir).expect("skill dir");
+            fs::write(dir.join("SKILL.md"), body).expect("skill file");
+        };
+        write_skill(
+            &workspace.join(".claude").join("skills").join("review"),
+            "---\nname: review\ndescription: Project review checklist\n---\nReview carefully.\n",
+        );
+        write_skill(
+            &workspace
+                .join(".codex")
+                .join("skills")
+                .join("release-notes"),
+            "---\nname: changelog\ndescription: Write release notes\n---\nSummarize.\n",
+        );
+        fs::create_dir_all(workspace.join(".claude").join("commands")).expect("commands dir");
+        fs::write(
+            workspace.join(".claude").join("commands").join("deploy.md"),
+            "---\ndescription: Legacy deploy command\n---\nDeploy it.\n",
+        )
+        .expect("legacy command");
+        write_skill(
+            &home.join(".claude").join("skills").join("review"),
+            "---\nname: review\n---\nUser-level review (shadowed).\n",
+        );
+        write_skill(
+            &home.join(".codex").join("escape"),
+            "outside any skills root\n",
+        );
+        fs::create_dir_all(&nested).expect("nested dir");
+
+        let original_dir = std::env::current_dir().expect("cwd");
+        let original_home = std::env::var_os("HOME");
+        let original_codex_home = std::env::var_os("CODEX_HOME");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("CODEX_HOME");
+        std::env::set_current_dir(&nested).expect("set cwd");
+
+        let resolve = |name: &str| {
+            execute_tool("Skill", &json!({ "skill": name })).map(|output| {
+                let output: serde_json::Value = serde_json::from_str(&output).expect("json");
+                output["path"].as_str().expect("path").to_string()
+            })
+        };
+        let review = resolve("review");
+        let renamed = resolve("$changelog");
+        let legacy = resolve("/deploy");
+        let escape = resolve("../escape");
+        let listing = commands::handle_skills_slash_command(None, &nested).expect("/skills");
+
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
+        match original_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        if let Some(value) = original_codex_home {
+            std::env::set_var("CODEX_HOME", value);
+        }
+
+        let workspace = workspace.canonicalize().expect("canonical workspace");
+        let review = PathBuf::from(review.expect("project skill should resolve"));
+        assert!(review.starts_with(workspace.join(".claude").join("skills")));
+        assert!(
+            PathBuf::from(renamed.expect("frontmatter name should resolve"))
+                .ends_with("release-notes/SKILL.md")
+        );
+        assert!(
+            PathBuf::from(legacy.expect("legacy command should resolve"))
+                .ends_with(".claude/commands/deploy.md")
+        );
+        assert!(escape
+            .expect_err("path-like names must not escape the skill roots")
+            .contains("unknown skill"));
+        for name in ["review", "changelog", "deploy"] {
+            assert!(
+                listing.contains(name),
+                "/skills should list {name}: {listing}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -5999,7 +6688,6 @@ mod tests {
             },
         )
         .expect("Agent should succeed");
-        std::env::remove_var("CLAWD_AGENT_STORE");
 
         assert_eq!(manifest.name, "ship-audit");
         assert_eq!(manifest.subagent_type.as_deref(), Some("Explore"));
@@ -6052,6 +6740,8 @@ mod tests {
         .expect("Agent should normalize explicit names");
         let named_output: serde_json::Value = serde_json::from_str(&named).expect("valid json");
         assert_eq!(named_output["name"], "ship-audit");
+        // Keep the override until here so the Agent calls above stay in `dir`.
+        std::env::remove_var("CLAWD_AGENT_STORE");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6321,6 +7011,48 @@ mod tests {
             )));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn agent_store_defaults_inside_the_workspace() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("agent-store-default");
+        let workspace = root.join("outer").join("middle").join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let workspace = workspace.canonicalize().expect("canonical workspace");
+        let original_dir = std::env::current_dir().expect("cwd");
+        let original_store = std::env::var_os("CLAWD_AGENT_STORE");
+        std::env::remove_var("CLAWD_AGENT_STORE");
+        std::env::set_current_dir(&workspace).expect("set cwd");
+
+        let result = execute_agent_with_spawn(
+            AgentInput {
+                description: "Locate the store".to_string(),
+                prompt: "Nothing to do.".to_string(),
+                subagent_type: None,
+                name: None,
+                model: None,
+            },
+            |_job| Ok(()),
+        );
+
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
+        if let Some(store) = original_store {
+            std::env::set_var("CLAWD_AGENT_STORE", store);
+        }
+        let manifest = result.expect("Agent should succeed");
+        let store = workspace.join(".claw").join("agents");
+        assert!(
+            PathBuf::from(&manifest.manifest_file).starts_with(&store),
+            "manifest {} should live under {}",
+            manifest.manifest_file,
+            store.display()
+        );
+        assert!(PathBuf::from(&manifest.output_file).starts_with(&store));
+        assert!(!root.join("outer").join(".clawd-agents").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -7010,6 +7742,162 @@ mod tests {
     }
 
     #[test]
+    fn subprocess_tools_apply_default_and_maximum_timeouts() {
+        assert_eq!(super::effective_subprocess_timeout_ms(None), 120_000);
+        assert_eq!(super::effective_subprocess_timeout_ms(Some(250)), 250);
+        assert_eq!(
+            super::effective_subprocess_timeout_ms(Some(u64::MAX)),
+            600_000
+        );
+    }
+
+    #[test]
+    fn subprocess_capture_is_capped_while_draining() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let source = std::io::Cursor::new(vec![b'x'; super::MAX_SUBPROCESS_CAPTURE_BYTES + 4096]);
+        let captured = super::drain_pipe(Some(source), done_tx);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader should finish");
+        let text = super::take_captured(&captured);
+        assert_eq!(
+            text.matches('x').count(),
+            super::MAX_SUBPROCESS_CAPTURE_BYTES
+        );
+        assert!(text.ends_with(&format!(
+            "\n[output truncated after {} bytes; 4096 more bytes dropped]",
+            super::MAX_SUBPROCESS_CAPTURE_BYTES
+        )));
+
+        // Output under the limit is returned as is, without a marker.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let captured = super::drain_pipe(Some(std::io::Cursor::new(b"short\n".to_vec())), done_tx);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader should finish");
+        assert_eq!(super::take_captured(&captured), "short\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_drains_output_larger_than_a_pipe_buffer() {
+        let result = execute_tool(
+            "REPL",
+            &json!({
+                "language": "sh",
+                "code": "head -c 300000 /dev/zero | tr '\\0' x",
+                "timeout_ms": 3000
+            }),
+        )
+        .expect("REPL with large output should finish");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("json");
+        assert_eq!(output["exitCode"], 0);
+        assert_eq!(output["stdout"].as_str().expect("stdout").len(), 300_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_marks_output_cut_at_the_capture_limit() {
+        let limit = super::MAX_SUBPROCESS_CAPTURE_BYTES;
+        let result = execute_tool(
+            "REPL",
+            &json!({
+                "language": "sh",
+                "code": format!("head -c {} /dev/zero | tr '\\0' x", limit + 100),
+                "timeout_ms": 20000
+            }),
+        )
+        .expect("REPL with oversized output should finish");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("json");
+        let stdout = output["stdout"].as_str().expect("stdout");
+        assert_eq!(stdout.matches('x').count(), limit);
+        assert!(
+            stdout.ends_with(&format!(
+                "\n[output truncated after {limit} bytes; 100 more bytes dropped]"
+            )),
+            "stdout tail: {:?}",
+            &stdout[stdout.len().saturating_sub(120)..]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_timeout_kills_background_children() {
+        let marker = temp_path("repl-timeout-marker");
+        let started = std::time::Instant::now();
+        let error = execute_tool(
+            "REPL",
+            &json!({
+                "language": "sh",
+                "code": format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+                "timeout_ms": 200
+            }),
+        )
+        .expect_err("REPL should time out");
+        assert!(error.contains("exceeded timeout of 200 ms"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the timed-out REPL kept running"
+        );
+    }
+
+    #[cfg(unix)]
+    fn stub_powershell(name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_path(name);
+        fs::create_dir_all(&dir).expect("create stub dir");
+        let script = dir.join("pwsh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nwhile [ \"$1\" != \"-Command\" ] && [ $# -gt 0 ]; do shift; done\nshift\nexec sh -c \"$1\"\n",
+        )
+        .expect("write stub");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn powershell_drains_large_output_and_kills_timed_out_children() {
+        let shell = stub_powershell("pwsh-drain");
+        let shell_path = shell.display().to_string();
+
+        let large = super::execute_shell_command(
+            &shell_path,
+            "head -c 300000 /dev/zero | tr '\\0' x",
+            Some(3000),
+            None,
+        )
+        .expect("large output should finish");
+        assert!(!large.interrupted, "large output must not time out");
+        assert_eq!(large.stdout.len(), 300_000);
+
+        let marker = temp_path("pwsh-timeout-marker");
+        let started = std::time::Instant::now();
+        let timed_out = super::execute_shell_command(
+            &shell_path,
+            &format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+            Some(200),
+            None,
+        )
+        .expect("timed out command still returns output");
+        assert!(timed_out.interrupted);
+        assert_eq!(
+            timed_out.return_code_interpretation.as_deref(),
+            Some("timeout")
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the timed-out command kept running"
+        );
+        let _ = fs::remove_dir_all(shell.parent().expect("stub dir"));
+    }
+
+    #[test]
     fn powershell_runs_via_stub_shell() {
         let _guard = env_lock()
             .lock()
@@ -7350,5 +8238,164 @@ printf 'pwsh:%s' "$1"
             )
             .into_bytes()
         }
+    }
+
+    #[test]
+    fn team_create_records_a_task_per_prompt_entry() {
+        let existing: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskCreate", &json!({ "prompt": "already recorded" }))
+                .expect("TaskCreate should succeed"),
+        )
+        .expect("json");
+        let existing_id = existing["task_id"].as_str().expect("task id").to_string();
+
+        let team: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "TeamCreate",
+                &json!({
+                    "name": "parsers",
+                    "tasks": [
+                        { "prompt": "Port the lexer", "description": "lexer" },
+                        { "prompt": "Port the parser" },
+                        { "task_id": existing_id }
+                    ]
+                }),
+            )
+            .expect("TeamCreate should succeed"),
+        )
+        .expect("json");
+        assert_eq!(team["task_count"], 3);
+        assert_eq!(team["executed"], false);
+        let team_id = team["team_id"].as_str().expect("team id");
+        let task_ids = team["task_ids"].as_array().expect("task ids");
+        assert_eq!(task_ids[2], existing_id.as_str());
+
+        let first: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskGet", &json!({ "task_id": task_ids[0] }))
+                .expect("TaskGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(first["prompt"], "Port the lexer");
+        assert_eq!(first["description"], "lexer");
+        assert_eq!(first["team_id"], team_id);
+        let referenced: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskGet", &json!({ "task_id": existing_id }))
+                .expect("TaskGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(referenced["team_id"], team_id);
+
+        for (tasks, expected) in [
+            (json!([{ "description": "no prompt" }]), "needs a prompt"),
+            (json!([{ "task_id": "task_missing" }]), "unknown task"),
+            (json!([{ "prompt": 7 }]), "must be a string"),
+            (
+                json!([{ "prompt": "a", "task_id": "task_missing" }]),
+                "unknown task",
+            ),
+            (
+                json!([{ "prompt": 7, "task_id": existing_id }]),
+                "must be a string",
+            ),
+        ] {
+            let error = execute_tool("TeamCreate", &json!({ "name": "bad", "tasks": tasks }))
+                .expect_err("invalid team entry should fail");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn team_create_uses_the_task_id_when_an_entry_also_has_a_prompt() {
+        let existing: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskCreate", &json!({ "prompt": "recorded earlier" }))
+                .expect("TaskCreate should succeed"),
+        )
+        .expect("json");
+        let existing_id = existing["task_id"].as_str().expect("task id").to_string();
+
+        let team: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "TeamCreate",
+                &json!({
+                    "name": "mixed",
+                    "tasks": [{ "prompt": "restated prompt", "task_id": existing_id }]
+                }),
+            )
+            .expect("an entry with a task_id and a prompt should be accepted"),
+        )
+        .expect("json");
+        assert_eq!(team["task_count"], 1);
+        assert_eq!(team["task_ids"][0], existing_id.as_str());
+
+        let referenced: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskGet", &json!({ "task_id": existing_id }))
+                .expect("TaskGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(referenced["prompt"], "recorded earlier");
+        assert_eq!(referenced["team_id"], team["team_id"]);
+    }
+
+    #[test]
+    fn task_and_cron_tools_are_honest_about_recording_only() {
+        let specs = mvp_tool_specs();
+        let description = |name: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .map(|spec| spec.description)
+                .expect("spec should exist")
+        };
+        for name in ["TaskCreate", "TeamCreate", "CronCreate"] {
+            assert!(
+                description(name).contains("not executed"),
+                "{name}: {}",
+                description(name)
+            );
+        }
+        assert!(!description("TaskCreate").contains("runs in a separate subprocess"));
+        assert!(!description("TeamDelete").contains("stop all its running tasks"));
+
+        let task: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskCreate", &json!({ "prompt": "write docs" }))
+                .expect("TaskCreate should succeed"),
+        )
+        .expect("json");
+        assert_eq!(task["executed"], false);
+        assert!(task["note"]
+            .as_str()
+            .expect("note")
+            .contains("Recorded only"));
+
+        let cron: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "CronCreate",
+                &json!({ "schedule": "*/10 * * * *", "prompt": "check CI" }),
+            )
+            .expect("valid cron should be recorded"),
+        )
+        .expect("json");
+        assert_eq!(cron["scheduled"], false);
+        assert!(cron["note"]
+            .as_str()
+            .expect("note")
+            .contains("no cron scheduler"));
+
+        for invalid in ["every 10 minutes", "61 * * * *", "* * * *"] {
+            let error = execute_tool(
+                "CronCreate",
+                &json!({ "schedule": invalid, "prompt": "never stored" }),
+            )
+            .expect_err("invalid cron should be rejected");
+            assert!(error.contains("invalid cron expression"), "{error}");
+        }
+        let listed: serde_json::Value =
+            serde_json::from_str(&execute_tool("CronList", &json!({})).expect("CronList"))
+                .expect("json");
+        assert!(!listed["crons"]
+            .as_array()
+            .expect("crons")
+            .iter()
+            .any(|entry| entry["prompt"] == "never stored"));
     }
 }

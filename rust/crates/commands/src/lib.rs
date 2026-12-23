@@ -2016,6 +2016,64 @@ fn discover_skill_roots(cwd: &Path) -> Vec<SkillRoot> {
     roots
 }
 
+/// Resolve a skill invocation name to its markdown file, searching the same
+/// roots in the same order as `/skills` (project `.codex`/`.claude` ancestors
+/// first, then `$CODEX_HOME`, `~/.codex` and `~/.claude`). A skill matches by
+/// its frontmatter name or its directory (or legacy command file) name,
+/// case-insensitively; the first root wins, as in the `/skills` listing.
+#[must_use]
+pub fn resolve_skill_path(cwd: &Path, name: &str) -> Option<PathBuf> {
+    let requested = name.trim();
+    if requested.is_empty()
+        || requested == "."
+        || requested == ".."
+        || requested.contains(['/', '\\'])
+    {
+        return None;
+    }
+
+    for root in discover_skill_roots(cwd) {
+        let Ok(entries) = fs::read_dir(&root.path) else {
+            continue;
+        };
+        let mut entries = entries.flatten().collect::<Vec<_>>();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let markdown_path = if path.is_dir() {
+                path.join("SKILL.md")
+            } else if root.origin == SkillOrigin::LegacyCommandsDir
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("md"))
+            {
+                path.clone()
+            } else {
+                continue;
+            };
+            if !markdown_path.is_file() {
+                continue;
+            }
+            let entry_name = if path.is_dir() {
+                entry.file_name().to_string_lossy().to_string()
+            } else {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            };
+            let frontmatter_name = fs::read_to_string(&markdown_path)
+                .ok()
+                .and_then(|contents| parse_skill_frontmatter(&contents).0);
+            if entry_name.eq_ignore_ascii_case(requested)
+                || frontmatter_name.is_some_and(|name| name.eq_ignore_ascii_case(requested))
+            {
+                return Some(markdown_path);
+            }
+        }
+    }
+    None
+}
+
 fn install_skill(source: &str, cwd: &Path) -> std::io::Result<InstalledSkill> {
     let registry_root = default_skill_install_root()?;
     install_skill_into(source, cwd, &registry_root)
