@@ -2894,14 +2894,18 @@ impl LiveCli {
         self.run_internal_prompt_text_with_progress(prompt, enable_tools, None)
     }
 
-    fn run_bughunter(&self, scope: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    // The workflow commands below expand to a prompt template and run as a normal turn: the
+    // model does the work with the session's tools, under the usual permission prompts, and the
+    // turn streams, can be cancelled with Ctrl-C and is saved like any other.
+
+    fn run_bughunter(&mut self, scope: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_bughunter_report(scope));
-        Ok(())
+        self.run_turn(&bughunter_prompt(scope))
     }
 
-    fn run_ultraplan(&self, task: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_ultraplan(&mut self, task: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_ultraplan_report(task));
-        Ok(())
+        self.run_turn(&ultraplan_prompt(task))
     }
 
     fn run_teleport(target: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
@@ -2934,19 +2938,19 @@ impl LiveCli {
             "{}",
             format_commit_preflight_report(branch.as_deref(), summary)
         );
-        Ok(())
+        self.run_turn(&commit_prompt(branch.as_deref(), &status))
     }
 
-    fn run_pr(&self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_pr(&mut self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         let branch =
             resolve_git_branch_for(&env::current_dir()?).unwrap_or_else(|| "unknown".to_string());
         println!("{}", format_pr_report(&branch, context));
-        Ok(())
+        self.run_turn(&pr_prompt(&branch, context))
     }
 
-    fn run_issue(&self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_issue(&mut self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_issue_report(context));
-        Ok(())
+        self.run_turn(&issue_prompt(context))
     }
 }
 
@@ -3840,6 +3844,59 @@ fn validate_no_args(
         .into());
     }
     Ok(())
+}
+
+fn bughunter_prompt(scope: Option<&str>) -> String {
+    format!(
+        "You are running the /bughunter command.\nScope: {}\n\nInspect the scope for likely bugs \
+and correctness issues, reading and searching the code with your tools. Report concrete \
+findings only, most severe first, each with the file path and line, the severity, why it is \
+wrong and a suggested fix. Do not change any files.",
+        scope.unwrap_or("the current repository")
+    )
+}
+
+fn ultraplan_prompt(task: Option<&str>) -> String {
+    format!(
+        "You are running the /ultraplan command.\nTask: {}\n\nProduce a deep, multi-step \
+execution plan for the task. Inspect the repository with your tools first. Cover goals, risks, \
+the implementation sequence, verification steps and rollback. Do not change any files.",
+        task.unwrap_or("the current repo work")
+    )
+}
+
+fn commit_prompt(branch: Option<&str>, status: &str) -> String {
+    format!(
+        "You are running the /commit command.\nBranch: {}\n\n`git status --short --branch`:\n\
+{}\n\nCreate one git commit of the current workspace changes. Inspect them with `git diff` \
+and `git diff --cached`, stage the files that belong to the change (never files that look \
+like secrets, such as .env or credentials), then run `git commit` with a concise message: a \
+summary line, a blank line and a body that explains why. Do not push and do not rewrite \
+existing commits.",
+        branch.unwrap_or("unknown"),
+        truncate_for_prompt(status, 4_000)
+    )
+}
+
+fn pr_prompt(branch: &str, context: Option<&str>) -> String {
+    format!(
+        "You are running the /pr command.\nBranch: {branch}\nContext from the user: {}\n\n\
+Inspect the branch with `git log` and `git diff` against its base branch, then draft a pull \
+request: a title and a markdown body with a summary, the changes and how they were tested. \
+Only if the user's context asks you to create it and the `gh` CLI is available, create it with \
+`gh pr create`; otherwise print the draft.",
+        context.unwrap_or("none")
+    )
+}
+
+fn issue_prompt(context: Option<&str>) -> String {
+    format!(
+        "You are running the /issue command.\nContext from the user: {}\n\nDraft a GitHub issue \
+from this conversation and the context: a title and a markdown body with the problem, steps \
+to reproduce, expected and actual behaviour. Only if the user's context asks you to create it \
+and the `gh` CLI is available, create it with `gh issue create`; otherwise print the draft.",
+        context.unwrap_or("none")
+    )
 }
 
 fn format_bughunter_report(scope: Option<&str>) -> String {
@@ -6928,6 +6985,33 @@ mod tests {
         let issue = format_issue_report(Some("flaky test"));
         assert!(issue.contains("Context          flaky test"));
         assert!(issue.contains("draft or create a GitHub issue"));
+    }
+
+    #[test]
+    fn workflow_commands_expand_to_model_prompts() {
+        let bughunter = super::bughunter_prompt(Some("crates/runtime"));
+        assert!(bughunter
+            .starts_with("You are running the /bughunter command.\nScope: crates/runtime\n"));
+        assert!(bughunter.contains("file path and line") && bughunter.contains("Do not change"));
+        assert!(super::bughunter_prompt(None).contains("Scope: the current repository\n"));
+
+        let ultraplan = super::ultraplan_prompt(Some("ship the release"));
+        assert!(ultraplan.contains("\nTask: ship the release\n"));
+        assert!(ultraplan.contains("rollback") && ultraplan.contains("Do not change"));
+
+        let commit = super::commit_prompt(Some("feature/ux"), "## feature/ux\n M src/lib.rs\n");
+        assert!(commit.contains("\nBranch: feature/ux\n"));
+        assert!(commit.contains(" M src/lib.rs"));
+        assert!(commit.contains("run `git commit`") && commit.contains("Do not push"));
+        assert!(commit.contains(".env"));
+
+        let pr = super::pr_prompt("feature/ux", Some("ready for review"));
+        assert!(pr.contains("\nBranch: feature/ux\nContext from the user: ready for review\n"));
+        assert!(pr.contains("`gh pr create`") && pr.contains("otherwise print the draft"));
+
+        let issue = super::issue_prompt(None);
+        assert!(issue.contains("\nContext from the user: none\n"));
+        assert!(issue.contains("`gh issue create`") && issue.contains("otherwise print the draft"));
     }
 
     #[test]
