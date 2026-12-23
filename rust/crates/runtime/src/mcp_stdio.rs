@@ -1244,6 +1244,10 @@ pub struct McpStdioProcess {
     cancelled_requests: Vec<JsonRpcId>,
     /// The process group the server leads (unix), until it has been killed.
     process_group: Option<u32>,
+    /// Kills that process group once this process is gone (see
+    /// [`spawn_process_group_watcher`]). It is a member of the group, so the group id stays
+    /// taken (and the kill aimed at the right group) even after the server itself exited.
+    watcher: Option<std::process::Child>,
 }
 
 impl McpStdioProcess {
@@ -1256,13 +1260,15 @@ impl McpStdioProcess {
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
         // Lead a fresh process group: the terminal's Ctrl-C (which cancels the turn) must not
-        // kill the server, and stopping the server must also stop what it started.
+        // kill the server, and stopping the server must also stop what it started. The group
+        // is killed when the server is stopped and, by its watcher, when this process ends.
         #[cfg(unix)]
         command.process_group(0);
         apply_env(&mut command, &transport.env);
 
         let mut child = command.spawn()?;
         let process_group = child.id();
+        let watcher = process_group.and_then(spawn_process_group_watcher);
         let stdin = child
             .stdin
             .take()
@@ -1279,6 +1285,7 @@ impl McpStdioProcess {
             partial_line: Vec::new(),
             cancelled_requests: Vec::new(),
             process_group,
+            watcher,
         })
     }
 
@@ -1616,7 +1623,50 @@ impl McpStdioProcess {
         }
         #[cfg(not(unix))]
         let _ = process_group;
+        // The watcher was in the group, so it is dead too; reap it.
+        if let Some(mut watcher) = self.watcher.take() {
+            let _ = watcher.kill();
+            let _ = watcher.wait();
+        }
     }
+}
+
+/// Starts the watcher that kills process group `process_group` (an MCP server and everything
+/// it started) once this process is gone, however it goes: `std::process::exit` (the second
+/// Ctrl-C) runs no destructors, and a signal such as SIGHUP (the terminal closed), SIGTERM or
+/// SIGINT before the Ctrl-C handler is installed ends the process at once. The servers lead
+/// their own process groups, so these signals no longer reach them from the terminal either.
+///
+/// The watcher is a `sh` in the server's group that reads a pipe whose only write end this
+/// process holds (close-on-exec, so no child inherits it). When this process ends, the kernel
+/// closes that end, the read returns, and the watcher kills the group, itself included. Without
+/// a watcher (none could be started) the server is still stopped on every orderly exit.
+#[cfg(unix)]
+fn spawn_process_group_watcher(process_group: u32) -> Option<std::process::Child> {
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::OnceLock;
+
+    static LIFELINE: OnceLock<Option<(io::PipeReader, io::PipeWriter)>> = OnceLock::new();
+    let (lifeline, _write_end) = LIFELINE.get_or_init(|| io::pipe().ok()).as_ref()?;
+    let pgid = i32::try_from(process_group).ok()?;
+    std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"read -r _; kill -s KILL -- "-$1""#,
+            "claw-mcp-watcher",
+        ])
+        .arg(process_group.to_string())
+        .stdin(lifeline.try_clone().ok()?)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(pgid)
+        .spawn()
+        .ok()
+}
+
+#[cfg(not(unix))]
+fn spawn_process_group_watcher(_process_group: u32) -> Option<std::process::Child> {
+    None
 }
 
 impl Drop for McpStdioProcess {
@@ -3304,6 +3354,115 @@ mod tests {
             manager.shutdown().await.expect("shutdown");
             cleanup_script(&script_path);
         });
+    }
+
+    /// Set in the client process that
+    /// `a_busy_server_does_not_outlive_a_client_that_ends_without_cleanup` starts; the value
+    /// says how that client ends.
+    #[cfg(target_os = "linux")]
+    const ORPHAN_TEST_CLIENT_MODE: &str = "CLAW_MCP_ORPHAN_TEST_CLIENT_MODE";
+    #[cfg(target_os = "linux")]
+    const ORPHAN_TEST_SCRIPT: &str = "CLAW_MCP_ORPHAN_TEST_SCRIPT";
+
+    /// The client process of that test: it starts the `block` call (the server starts a helper
+    /// and stays busy), then ends without running destructors. `exit` is the second Ctrl-C
+    /// (`std::process::exit(130)`); `killed` waits for SIGKILL, which stands for every signal
+    /// that ends the process at once (SIGHUP when the terminal closes, SIGTERM).
+    #[cfg(target_os = "linux")]
+    fn run_orphan_test_client(mode: &str) {
+        let script_path = PathBuf::from(std::env::var(ORPHAN_TEST_SCRIPT).expect("script path"));
+        let log_path = script_path.parent().expect("script parent").join("log");
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let mut manager = cancellable_server_manager(&script_path, &log_path, false);
+            manager.discover_tools().await.expect("discover tools");
+            let _call = tokio::spawn(async move {
+                let _ = manager
+                    .call_tool(&mcp_tool_name("cancellable", "block"), None)
+                    .await;
+            });
+            while logged_values(&read_log_lines(&log_path), "helper:").is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if mode == "exit" {
+                std::process::exit(130);
+            }
+            tokio::time::sleep(Duration::from_mins(1)).await;
+        });
+    }
+
+    /// MCP servers lead their own process groups, so neither the terminal's signals nor the
+    /// end of the client reach a busy server or what it started. They must not outlive the
+    /// client however it ends, also when it runs no destructors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_server_does_not_outlive_a_client_that_ends_without_cleanup() {
+        if let Ok(mode) = std::env::var(ORPHAN_TEST_CLIENT_MODE) {
+            run_orphan_test_client(&mode);
+            return;
+        }
+        for mode in ["exit", "killed"] {
+            let script_path = write_cancellable_mcp_server_script();
+            let log_path = script_path.parent().expect("script parent").join("log");
+            let mut client = std::process::Command::new(std::env::current_exe().expect("exe"))
+                .args([
+                    "--exact",
+                    "mcp_stdio::tests::a_busy_server_does_not_outlive_a_client_that_ends_without_cleanup",
+                    "--test-threads=1",
+                ])
+                .env(ORPHAN_TEST_CLIENT_MODE, mode)
+                .env(ORPHAN_TEST_SCRIPT, &script_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start the client");
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while logged_values(&read_log_lines(&log_path), "helper:").is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{mode}: the busy call never started"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if mode == "killed" {
+                client.kill().expect("kill the client");
+            }
+            let status = client.wait().expect("the client ends");
+            let lines = read_log_lines(&log_path);
+            let server = logged_values(&lines, "start:")[0].to_string();
+            let helper = logged_values(&lines, "helper:")[0].to_string();
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while (process_is_running(&server) || process_is_running(&helper))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let orphans = [&server, &helper]
+                .into_iter()
+                .filter(|pid| process_is_running(pid))
+                .cloned()
+                .collect::<Vec<_>>();
+            for pid in &orphans {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", pid])
+                    .status();
+            }
+            match mode {
+                "exit" => assert_eq!(status.code(), Some(130), "{status:?}"),
+                _ => assert!(!status.success(), "{status:?}"),
+            }
+            assert!(
+                orphans.is_empty(),
+                "{mode}: still running after the client ended: {orphans:?} (server {server}, \
+                 helper {helper})"
+            );
+            cleanup_script(&script_path);
+        }
     }
 
     #[test]
