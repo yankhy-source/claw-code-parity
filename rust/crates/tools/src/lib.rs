@@ -3228,48 +3228,16 @@ fn current_agent_id() -> Option<String> {
     CURRENT_AGENT_ID.with(|current| current.borrow().clone())
 }
 
+/// Find a skill in the same roots `/skills` lists, so the tool and the
+/// slash command agree on what exists.
 fn resolve_skill_path(skill: &str) -> Result<std::path::PathBuf, String> {
     let requested = skill.trim().trim_start_matches('/').trim_start_matches('$');
     if requested.is_empty() {
         return Err(String::from("skill must not be empty"));
     }
-
-    let mut candidates = Vec::new();
-    if let Ok(codex_home) = std::env::var("CODEX_HOME") {
-        candidates.push(std::path::PathBuf::from(codex_home).join("skills"));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let home = std::path::PathBuf::from(home);
-        candidates.push(home.join(".agents").join("skills"));
-        candidates.push(home.join(".config").join("opencode").join("skills"));
-        candidates.push(home.join(".codex").join("skills"));
-    }
-    candidates.push(std::path::PathBuf::from("/home/bellman/.codex/skills"));
-
-    for root in candidates {
-        let direct = root.join(requested).join("SKILL.md");
-        if direct.exists() {
-            return Ok(direct);
-        }
-
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path().join("SKILL.md");
-                if !path.exists() {
-                    continue;
-                }
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(requested)
-                {
-                    return Ok(path);
-                }
-            }
-        }
-    }
-
-    Err(format!("unknown skill: {requested}"))
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    commands::resolve_skill_path(&cwd, requested)
+        .ok_or_else(|| format!("unknown skill: {requested}"))
 }
 
 const DEFAULT_AGENT_MODEL: &str = "claude-opus-4-6";
@@ -6333,7 +6301,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = temp_path("skills-home");
-        let skill_dir = home.join(".agents").join("skills").join("help");
+        let skill_dir = home.join(".claude").join("skills").join("help");
         fs::create_dir_all(&skill_dir).expect("skill dir should exist");
         fs::write(
             skill_dir.join("SKILL.md"),
@@ -6384,6 +6352,97 @@ mod tests {
             std::env::remove_var("HOME");
         }
         fs::remove_dir_all(home).expect("temp home should clean up");
+    }
+
+    #[test]
+    fn skill_tool_searches_the_same_roots_as_the_skills_command() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("skill-roots");
+        let workspace = root.join("workspace");
+        let nested = workspace.join("crates").join("app");
+        let home = root.join("home");
+        let write_skill = |dir: &std::path::Path, body: &str| {
+            fs::create_dir_all(dir).expect("skill dir");
+            fs::write(dir.join("SKILL.md"), body).expect("skill file");
+        };
+        write_skill(
+            &workspace.join(".claude").join("skills").join("review"),
+            "---\nname: review\ndescription: Project review checklist\n---\nReview carefully.\n",
+        );
+        write_skill(
+            &workspace
+                .join(".codex")
+                .join("skills")
+                .join("release-notes"),
+            "---\nname: changelog\ndescription: Write release notes\n---\nSummarize.\n",
+        );
+        fs::create_dir_all(workspace.join(".claude").join("commands")).expect("commands dir");
+        fs::write(
+            workspace.join(".claude").join("commands").join("deploy.md"),
+            "---\ndescription: Legacy deploy command\n---\nDeploy it.\n",
+        )
+        .expect("legacy command");
+        write_skill(
+            &home.join(".claude").join("skills").join("review"),
+            "---\nname: review\n---\nUser-level review (shadowed).\n",
+        );
+        write_skill(
+            &home.join(".codex").join("escape"),
+            "outside any skills root\n",
+        );
+        fs::create_dir_all(&nested).expect("nested dir");
+
+        let original_dir = std::env::current_dir().expect("cwd");
+        let original_home = std::env::var_os("HOME");
+        let original_codex_home = std::env::var_os("CODEX_HOME");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("CODEX_HOME");
+        std::env::set_current_dir(&nested).expect("set cwd");
+
+        let resolve = |name: &str| {
+            execute_tool("Skill", &json!({ "skill": name })).map(|output| {
+                let output: serde_json::Value = serde_json::from_str(&output).expect("json");
+                output["path"].as_str().expect("path").to_string()
+            })
+        };
+        let review = resolve("review");
+        let renamed = resolve("$changelog");
+        let legacy = resolve("/deploy");
+        let escape = resolve("../escape");
+        let listing = commands::handle_skills_slash_command(None, &nested).expect("/skills");
+
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
+        match original_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        if let Some(value) = original_codex_home {
+            std::env::set_var("CODEX_HOME", value);
+        }
+
+        let workspace = workspace.canonicalize().expect("canonical workspace");
+        let review = PathBuf::from(review.expect("project skill should resolve"));
+        assert!(review.starts_with(workspace.join(".claude").join("skills")));
+        assert!(
+            PathBuf::from(renamed.expect("frontmatter name should resolve"))
+                .ends_with("release-notes/SKILL.md")
+        );
+        assert!(
+            PathBuf::from(legacy.expect("legacy command should resolve"))
+                .ends_with(".claude/commands/deploy.md")
+        );
+        assert!(escape
+            .expect_err("path-like names must not escape the skill roots")
+            .contains("unknown skill"));
+        for name in ["review", "changelog", "deploy"] {
+            assert!(
+                listing.contains(name),
+                "/skills should list {name}: {listing}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
