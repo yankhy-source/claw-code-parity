@@ -4017,15 +4017,14 @@ fn canonical_tool_token(value: &str) -> String {
     canonical
 }
 
+/// Where sub-agent manifests and transcripts live: `CLAWD_AGENT_STORE`, or
+/// `<cwd>/.claw/agents`. Never a directory above the workspace.
 fn agent_store_dir() -> Result<std::path::PathBuf, String> {
     if let Ok(path) = std::env::var("CLAWD_AGENT_STORE") {
         return Ok(std::path::PathBuf::from(path));
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    if let Some(workspace_root) = cwd.ancestors().nth(2) {
-        return Ok(workspace_root.join(".clawd-agents"));
-    }
-    Ok(cwd.join(".clawd-agents"))
+    Ok(cwd.join(".claw").join("agents"))
 }
 
 fn make_agent_id() -> String {
@@ -6264,7 +6263,6 @@ mod tests {
             },
         )
         .expect("Agent should succeed");
-        std::env::remove_var("CLAWD_AGENT_STORE");
 
         assert_eq!(manifest.name, "ship-audit");
         assert_eq!(manifest.subagent_type.as_deref(), Some("Explore"));
@@ -6317,6 +6315,8 @@ mod tests {
         .expect("Agent should normalize explicit names");
         let named_output: serde_json::Value = serde_json::from_str(&named).expect("valid json");
         assert_eq!(named_output["name"], "ship-audit");
+        // Keep the override until here so the Agent calls above stay in `dir`.
+        std::env::remove_var("CLAWD_AGENT_STORE");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6586,6 +6586,48 @@ mod tests {
             )));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn agent_store_defaults_inside_the_workspace() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("agent-store-default");
+        let workspace = root.join("outer").join("middle").join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let workspace = workspace.canonicalize().expect("canonical workspace");
+        let original_dir = std::env::current_dir().expect("cwd");
+        let original_store = std::env::var_os("CLAWD_AGENT_STORE");
+        std::env::remove_var("CLAWD_AGENT_STORE");
+        std::env::set_current_dir(&workspace).expect("set cwd");
+
+        let result = execute_agent_with_spawn(
+            AgentInput {
+                description: "Locate the store".to_string(),
+                prompt: "Nothing to do.".to_string(),
+                subagent_type: None,
+                name: None,
+                model: None,
+            },
+            |_job| Ok(()),
+        );
+
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
+        if let Some(store) = original_store {
+            std::env::set_var("CLAWD_AGENT_STORE", store);
+        }
+        let manifest = result.expect("Agent should succeed");
+        let store = workspace.join(".claw").join("agents");
+        assert!(
+            PathBuf::from(&manifest.manifest_file).starts_with(&store),
+            "manifest {} should live under {}",
+            manifest.manifest_file,
+            store.display()
+        );
+        assert!(PathBuf::from(&manifest.output_file).starts_with(&store));
+        assert!(!root.join("outer").join(".clawd-agents").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
