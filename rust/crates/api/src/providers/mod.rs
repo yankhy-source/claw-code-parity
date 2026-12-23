@@ -240,16 +240,22 @@ fn is_openai_model(model: &str) -> bool {
 
 /// Picks the provider for `model`. Explicit families win first (`claude*` and the Anthropic
 /// aliases go to Anthropic, `grok*` to xAI). Known `OpenAI` models go to the OpenAI-compatible
-/// client when `OPENAI_API_KEY` is set, even if Anthropic credentials exist too. Anything else
+/// client when `OPENAI_API_KEY` is set, even if Anthropic credentials exist too; without it they
+/// keep the Anthropic fallback (an Anthropic-compatible gateway may serve them) but are never
+/// sent to xAI, so a missing key surfaces as a missing `OPENAI_API_KEY` error. Anything else
 /// keeps the credential-based fallback order: Anthropic, `OpenAI`, xAI.
 #[must_use]
 pub fn detect_provider_kind(model: &str) -> ProviderKind {
     if let Some(metadata) = metadata_for_model(model) {
         return metadata.provider;
     }
-    if is_openai_model(&resolve_model_alias(model)) && openai_compat::has_api_key("OPENAI_API_KEY")
-    {
-        return ProviderKind::OpenAi;
+    if is_openai_model(&resolve_model_alias(model)) {
+        if openai_compat::has_api_key("OPENAI_API_KEY")
+            || !anthropic::has_auth_from_env_or_saved().unwrap_or(false)
+        {
+            return ProviderKind::OpenAi;
+        }
+        return ProviderKind::Anthropic;
     }
     if anthropic::has_auth_from_env_or_saved().unwrap_or(false) {
         return ProviderKind::Anthropic;
@@ -480,6 +486,28 @@ mod tests {
         let _env = ProviderEnv::new(&[("ANTHROPIC_API_KEY", Some("anthropic-key"))]);
 
         assert_eq!(detect_provider_kind("gpt-4o"), ProviderKind::Anthropic);
+    }
+
+    #[test]
+    fn openai_models_are_never_sent_to_xai() {
+        let _lock = crate::test_env_lock();
+        let _env = ProviderEnv::new(&[("XAI_API_KEY", Some("xai-key"))]);
+
+        // Only an xAI key: OpenAI models must surface the missing OPENAI_API_KEY instead of
+        // being sent to api.x.ai, while grok and unknown names keep using xAI.
+        for model in ["gpt-4o", "chatgpt-4o-latest", "o3-mini"] {
+            assert_eq!(detect_provider_kind(model), ProviderKind::OpenAi, "{model}");
+        }
+        assert_eq!(detect_provider_kind("grok-3"), ProviderKind::Xai);
+        assert_eq!(detect_provider_kind("llama-3.3-70b"), ProviderKind::Xai);
+
+        // No credentials at all: the error should name the OpenAI key, not Anthropic's.
+        std::env::remove_var("XAI_API_KEY");
+        assert_eq!(detect_provider_kind("gpt-4o"), ProviderKind::OpenAi);
+        assert_eq!(
+            detect_provider_kind("llama-3.3-70b"),
+            ProviderKind::Anthropic
+        );
     }
 
     #[test]

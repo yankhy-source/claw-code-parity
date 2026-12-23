@@ -57,6 +57,29 @@ fn provider_client_routes_openai_models_to_openai_even_with_anthropic_credential
 }
 
 #[test]
+fn provider_client_reports_missing_openai_key_instead_of_using_xai_for_openai_models() {
+    let _lock = env_lock();
+    let config_home =
+        std::env::temp_dir().join(format!("api-provider-client-openai-{}", std::process::id()));
+    let _config_home = EnvVarGuard::set("CLAW_CONFIG_HOME", config_home.to_str());
+    let _anthropic_api_key = EnvVarGuard::set("ANTHROPIC_API_KEY", None);
+    let _anthropic_auth_token = EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", None);
+    let _openai_api_key = EnvVarGuard::set("OPENAI_API_KEY", None);
+    let _xai_api_key = EnvVarGuard::set("XAI_API_KEY", Some("xai-test-key"));
+
+    let error = ProviderClient::from_model("gpt-4o")
+        .expect_err("gpt-4o must not be sent to xAI without OPENAI_API_KEY");
+
+    match error {
+        ApiError::MissingCredentials { provider, env_vars } => {
+            assert_eq!(provider, "OpenAI");
+            assert_eq!(env_vars, &["OPENAI_API_KEY"]);
+        }
+        other => panic!("expected missing OpenAI credentials, got {other:?}"),
+    }
+}
+
+#[test]
 fn read_xai_base_url_prefers_env_override() {
     let _lock = env_lock();
     let _xai_base_url = EnvVarGuard::set("XAI_BASE_URL", Some("https://example.xai.test/v1"));
