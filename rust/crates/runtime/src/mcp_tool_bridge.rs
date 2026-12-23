@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::hooks::{current_tool_abort_signal, HookAbortSignal};
 use crate::mcp::mcp_tool_name;
 use crate::mcp_stdio::McpServerManager;
 use serde::{Deserialize, Serialize};
@@ -178,6 +179,7 @@ impl McpToolRegistry {
         server_name: String,
         tool_name: String,
         arguments: Option<serde_json::Value>,
+        abort_signal: Option<HookAbortSignal>,
     ) -> Result<serde_json::Value, String> {
         let join_handle = std::thread::Builder::new()
             .name(format!(
@@ -203,7 +205,11 @@ impl McpToolRegistry {
                         // name would reach another server's tool when two names collide.
                         let response = match manager.qualified_tool_name(&server_name, &tool_name) {
                             Some(qualified_tool_name) => manager
-                                .call_tool(&qualified_tool_name, arguments)
+                                .call_tool_with_abort_signal(
+                                    &qualified_tool_name,
+                                    arguments,
+                                    abort_signal.as_ref(),
+                                )
                                 .await
                                 .map_err(|error| error.to_string()),
                             None => Err(manager
@@ -291,11 +297,13 @@ impl McpToolRegistry {
             .cloned()
             .ok_or_else(|| "MCP server manager is not configured".to_string())?;
 
+        // The call runs on its own thread, which does not see this thread's tool abort signal.
         Self::spawn_tool_call(
             manager,
             server_name.to_string(),
             tool_name.to_string(),
             (!arguments.is_null()).then(|| arguments.clone()),
+            current_tool_abort_signal(),
         )
     }
 
@@ -428,6 +436,8 @@ mod tests {
             "        })",
             "    elif method == 'tools/call':",
             "        args = request['params'].get('arguments') or {}",
+            "        if args.get('hang'):",
+            "            continue",
             "        text = args.get('text', '')",
             "        send_message({",
             "            'jsonrpc': '2.0',",
@@ -474,6 +484,63 @@ mod tests {
                 tool_call_timeout_ms: Some(1_000),
             }),
         }
+    }
+
+    /// The bridge runs a call on its own thread; the turn's abort signal must still reach it.
+    #[test]
+    fn a_cancelled_turn_stops_waiting_for_a_bridged_tool_call() {
+        let script_path = write_bridge_mcp_server_script();
+        let log_path = script_path
+            .parent()
+            .expect("script parent")
+            .join("bridge-cancel.log");
+        let mut config = manager_server_config(&script_path, "alpha", &log_path);
+        if let McpServerConfig::Stdio(stdio) = &mut config.config {
+            stdio.tool_call_timeout_ms = Some(10_000);
+        }
+        let manager = Arc::new(Mutex::new(McpServerManager::from_servers(&BTreeMap::from(
+            [("alpha".to_string(), config)],
+        ))));
+        let registry = McpToolRegistry::new();
+        registry.register_server(
+            "alpha",
+            McpConnectionStatus::Connected,
+            vec![McpToolInfo {
+                name: "echo".into(),
+                description: None,
+                input_schema: None,
+            }],
+            vec![],
+            None,
+        );
+        registry
+            .set_manager(manager)
+            .expect("manager should only be set once");
+        let signal = crate::HookAbortSignal::new();
+        let trigger = signal.clone();
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            trigger.abort();
+        });
+        let started = std::time::Instant::now();
+
+        let error = crate::with_tool_abort_signal(&signal, || {
+            registry.call_tool(
+                "alpha",
+                "echo",
+                &serde_json::json!({"text": "stuck", "hang": true}),
+            )
+        })
+        .expect_err("a cancelled bridged call must fail");
+        let elapsed = started.elapsed();
+        aborter.join().expect("aborter thread");
+
+        assert!(error.contains("cancelled by user"), "{error}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the call took {elapsed:?} to stop"
+        );
+        cleanup_script(&script_path);
     }
 
     #[test]

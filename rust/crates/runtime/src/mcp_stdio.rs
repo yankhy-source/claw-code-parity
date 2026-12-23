@@ -12,6 +12,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
 use crate::config::{McpTransport, RuntimeConfig, ScopedMcpServerConfig};
+use crate::hooks::HookAbortSignal;
 use crate::mcp::mcp_tool_name;
 use crate::mcp_client::{McpClientBootstrap, McpClientTransport, McpStdioTransport};
 
@@ -27,6 +28,18 @@ const MCP_INITIALIZE_TIMEOUT_MS: u64 = 10_000;
 const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 5_000;
 #[cfg(not(test))]
 const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 30_000;
+
+/// How long a server gets, once a tool call was cancelled, to take the `notifications/cancelled`
+/// and answer a `ping`. A server that does not (it is still busy with the cancelled call, or
+/// hangs) is restarted, so the next call does not queue behind the cancelled one.
+const MCP_CANCEL_GRACE_MS: u64 = 1_000;
+
+/// `reason` of the `notifications/cancelled` sent for a request the user cancelled (Ctrl-C).
+const MCP_CANCEL_REASON: &str = "cancelled by user";
+
+/// Request ids remembered per server after their cancellation, so that a late answer is skipped.
+/// Ids only grow, so the oldest entries are the ones that matter least.
+const MAX_REMEMBERED_CANCELLED_REQUESTS: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
@@ -312,6 +325,19 @@ pub enum McpServerManagerError {
     UnknownServer {
         server_name: String,
     },
+    /// The turn's abort signal (Ctrl-C) fired before the server answered `method`.
+    Cancelled {
+        server_name: String,
+        method: &'static str,
+    },
+}
+
+impl McpServerManagerError {
+    /// Whether the request was given up because the user cancelled the turn.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled { .. })
+    }
 }
 
 impl std::fmt::Display for McpServerManagerError {
@@ -355,6 +381,13 @@ impl std::fmt::Display for McpServerManagerError {
                 write!(f, "unknown MCP tool `{qualified_name}`")
             }
             Self::UnknownServer { server_name } => write!(f, "unknown MCP server `{server_name}`"),
+            Self::Cancelled {
+                server_name,
+                method,
+            } => write!(
+                f,
+                "MCP server `{server_name}`: {method} cancelled by user before the server answered"
+            ),
         }
     }
 }
@@ -368,7 +401,8 @@ impl std::error::Error for McpServerManagerError {
             | Self::InvalidResponse { .. }
             | Self::Timeout { .. }
             | Self::UnknownTool { .. }
-            | Self::UnknownServer { .. } => None,
+            | Self::UnknownServer { .. }
+            | Self::Cancelled { .. } => None,
         }
     }
 }
@@ -594,6 +628,21 @@ impl McpServerManager {
         qualified_tool_name: &str,
         arguments: Option<JsonValue>,
     ) -> Result<JsonRpcResponse<McpToolCallResult>, McpServerManagerError> {
+        self.call_tool_with_abort_signal(qualified_tool_name, arguments, None)
+            .await
+    }
+
+    /// [`McpServerManager::call_tool`] that stops waiting as soon as `abort_signal` (the turn's
+    /// Ctrl-C) fires and returns [`McpServerManagerError::Cancelled`]. The server is sent the MCP
+    /// `notifications/cancelled` for the request and is kept when it then answers a `ping`
+    /// within a second; otherwise it is restarted (its whole process group is killed and the
+    /// next call starts it again). A call of an already cancelled turn is never sent.
+    pub async fn call_tool_with_abort_signal(
+        &mut self,
+        qualified_tool_name: &str,
+        arguments: Option<JsonValue>,
+        abort_signal: Option<&HookAbortSignal>,
+    ) -> Result<JsonRpcResponse<McpToolCallResult>, McpServerManagerError> {
         let route = self
             .tool_index
             .get(qualified_tool_name)
@@ -603,8 +652,30 @@ impl McpServerManager {
             })?;
 
         let timeout_ms = self.tool_call_timeout_ms(&route.server_name)?;
+        let cancelled = |method| McpServerManagerError::Cancelled {
+            server_name: route.server_name.clone(),
+            method,
+        };
+        if abort_signal.is_some_and(HookAbortSignal::is_aborted) {
+            return Err(cancelled("tools/call"));
+        }
 
-        self.ensure_server_ready(&route.server_name).await?;
+        // Starting a server can take seconds (`npx` fetching a package), so it is cancellable
+        // too; a server cancelled halfway through `initialize` is stopped, not reused.
+        let ready = match abort_signal {
+            Some(signal) => tokio::select! {
+                biased;
+                ready = self.ensure_server_ready(&route.server_name) => Some(ready),
+                () = signal.aborted() => None,
+            },
+            None => Some(self.ensure_server_ready(&route.server_name).await),
+        };
+        let Some(ready) = ready else {
+            self.reset_server(&route.server_name).await?;
+            return Err(cancelled("initialize"));
+        };
+        ready?;
+
         let request_id = self.take_request_id();
         let response =
             {
@@ -616,21 +687,33 @@ impl McpServerManager {
                         details: "server process missing after initialization".to_string(),
                     }
                 })?;
-                Self::run_process_request(
+                let request = Self::run_process_request(
                     &route.server_name,
                     "tools/call",
                     timeout_ms,
                     process.call_tool(
-                        request_id,
+                        request_id.clone(),
                         McpToolCallParams {
-                            name: route.raw_name,
+                            name: route.raw_name.clone(),
                             arguments,
                             meta: None,
                         },
                     ),
-                )
-                .await
+                );
+                match abort_signal {
+                    Some(signal) => tokio::select! {
+                        biased;
+                        response = request => Some(response),
+                        () = signal.aborted() => None,
+                    },
+                    None => Some(request.await),
+                }
             };
+        let Some(response) = response else {
+            self.abandon_cancelled_request(&route.server_name, request_id)
+                .await?;
+            return Err(cancelled("tools/call"));
+        };
 
         if let Err(error) = &response {
             if Self::should_reset_server(error) {
@@ -639,6 +722,37 @@ impl McpServerManager {
         }
 
         response
+    }
+
+    /// Follows up on request `request_id` of `server_name` that the client stopped waiting for:
+    /// the server is told with `notifications/cancelled` (MCP cancellation) and must then answer
+    /// a `ping` within [`MCP_CANCEL_GRACE_MS`]. A server that does not is restarted, so the next
+    /// request is not stuck behind the cancelled one. A late answer to the cancelled request is
+    /// skipped by the reader (see [`McpStdioProcess::cancel_request`]).
+    async fn abandon_cancelled_request(
+        &mut self,
+        server_name: &str,
+        request_id: JsonRpcId,
+    ) -> Result<(), McpServerManagerError> {
+        let ping_id = self.take_request_id();
+        let responsive = {
+            let server = self.server_mut(server_name)?;
+            match server.process.as_mut() {
+                Some(process) => timeout(Duration::from_millis(MCP_CANCEL_GRACE_MS), async {
+                    process
+                        .cancel_request(request_id, MCP_CANCEL_REASON)
+                        .await?;
+                    process.ping(ping_id).await
+                })
+                .await
+                .is_ok_and(|answer| answer.is_ok()),
+                None => false,
+            }
+        };
+        if !responsive {
+            self.reset_server(server_name).await?;
+        }
+        Ok(())
     }
 
     pub async fn list_resources(
@@ -1122,6 +1236,14 @@ pub struct McpStdioProcess {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// The start of a line whose read was cut short (a request given up on Ctrl-C or a
+    /// timeout). The next read continues the same line instead of starting mid-message.
+    partial_line: Vec<u8>,
+    /// Requests this client cancelled. A server may still answer them (it can have sent the
+    /// answer before it saw the cancellation); such answers are skipped.
+    cancelled_requests: Vec<JsonRpcId>,
+    /// The process group the server leads (unix), until it has been killed.
+    process_group: Option<u32>,
 }
 
 impl McpStdioProcess {
@@ -1131,10 +1253,16 @@ impl McpStdioProcess {
             .args(&transport.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        // Lead a fresh process group: the terminal's Ctrl-C (which cancels the turn) must not
+        // kill the server, and stopping the server must also stop what it started.
+        #[cfg(unix)]
+        command.process_group(0);
         apply_env(&mut command, &transport.env);
 
         let mut child = command.spawn()?;
+        let process_group = child.id();
         let stdin = child
             .stdin
             .take()
@@ -1148,6 +1276,9 @@ impl McpStdioProcess {
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            partial_line: Vec::new(),
+            cancelled_requests: Vec::new(),
+            process_group,
         })
     }
 
@@ -1166,18 +1297,29 @@ impl McpStdioProcess {
     }
 
     pub async fn read_line(&mut self) -> io::Result<String> {
-        let mut line = String::new();
-        let bytes_read = self.stdout.read_line(&mut line).await?;
-        if bytes_read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "MCP stdio stream closed while reading line",
-            ));
+        self.read_text_line("MCP stdio stream closed while reading line")
+            .await
+    }
+
+    /// Reads the next line (with its newline, if any). Unlike `read_line` on the reader itself
+    /// this is cancel-safe: bytes read before the future is dropped stay in `partial_line`, and
+    /// the next call continues that line.
+    async fn read_text_line(&mut self, eof_message: &'static str) -> io::Result<String> {
+        let bytes_read = self
+            .stdout
+            .read_until(b'\n', &mut self.partial_line)
+            .await?;
+        if bytes_read == 0 && self.partial_line.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_message));
         }
-        Ok(line)
+        String::from_utf8(std::mem::take(&mut self.partial_line))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     pub async fn read_available(&mut self) -> io::Result<Vec<u8>> {
+        if !self.partial_line.is_empty() {
+            return Ok(std::mem::take(&mut self.partial_line));
+        }
         let mut buffer = vec![0_u8; 4096];
         let read = self.stdout.read(&mut buffer).await?;
         buffer.truncate(read);
@@ -1203,14 +1345,9 @@ impl McpStdioProcess {
         mut content_length: Option<usize>,
     ) -> io::Result<Vec<u8>> {
         loop {
-            let mut line = String::new();
-            let bytes_read = self.stdout.read_line(&mut line).await?;
-            if bytes_read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "MCP stdio stream closed while reading headers",
-                ));
-            }
+            let line = self
+                .read_text_line("MCP stdio stream closed while reading headers")
+                .await?;
             let header = line.trim_end_matches(['\r', '\n']);
             if header.is_empty() {
                 break;
@@ -1234,14 +1371,9 @@ impl McpStdioProcess {
     /// stdout) are skipped.
     async fn read_message_payload(&mut self) -> io::Result<Vec<u8>> {
         loop {
-            let mut line = String::new();
-            let bytes_read = self.stdout.read_line(&mut line).await?;
-            if bytes_read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "MCP stdio stream closed while reading message",
-                ));
-            }
+            let line = self
+                .read_text_line("MCP stdio stream closed while reading message")
+                .await?;
             let trimmed = line.trim();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 return Ok(trimmed.as_bytes().to_vec());
@@ -1332,6 +1464,10 @@ impl McpStdioProcess {
                 }
                 continue;
             }
+            // A late answer to a request this client cancelled is not ours to return.
+            if self.take_cancelled_answer(&message) {
+                continue;
+            }
             break serde_json::from_value(message)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         };
@@ -1357,6 +1493,48 @@ impl McpStdioProcess {
         }
 
         Ok(response)
+    }
+
+    /// Whether `message` answers a request this client cancelled; the id is forgotten then,
+    /// since a request is answered at most once.
+    fn take_cancelled_answer(&mut self, message: &JsonValue) -> bool {
+        let Some(id) = message
+            .get("id")
+            .and_then(|id| serde_json::from_value::<JsonRpcId>(id.clone()).ok())
+        else {
+            return false;
+        };
+        match self
+            .cancelled_requests
+            .iter()
+            .position(|cancelled| *cancelled == id)
+        {
+            Some(position) => {
+                self.cancelled_requests.remove(position);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Tells the server that the client no longer waits for request `id` (the MCP
+    /// `notifications/cancelled` notification) and remembers the id, so that an answer the
+    /// server sends anyway is skipped instead of being taken for the answer to a later request.
+    pub async fn cancel_request(&mut self, id: JsonRpcId, reason: &str) -> io::Result<()> {
+        if self.cancelled_requests.len() >= MAX_REMEMBERED_CANCELLED_REQUESTS {
+            self.cancelled_requests.remove(0);
+        }
+        self.cancelled_requests.push(id.clone());
+        self.send_notification(
+            "notifications/cancelled",
+            Some(serde_json::json!({ "requestId": id, "reason": reason })),
+        )
+        .await
+    }
+
+    /// Sends the MCP `ping` request; a responsive server answers it at once.
+    pub async fn ping(&mut self, id: JsonRpcId) -> io::Result<JsonRpcResponse<JsonValue>> {
+        self.request(id, "ping", None::<JsonValue>).await
     }
 
     pub async fn initialize(
@@ -1400,6 +1578,7 @@ impl McpStdioProcess {
     }
 
     pub async fn terminate(&mut self) -> io::Result<()> {
+        self.kill_process_group();
         self.child.kill().await
     }
 
@@ -1412,6 +1591,7 @@ impl McpStdioProcess {
     }
 
     async fn shutdown(&mut self) -> io::Result<()> {
+        self.kill_process_group();
         if self.child.try_wait()?.is_none() {
             match self.child.kill().await {
                 Ok(()) => {}
@@ -1421,6 +1601,30 @@ impl McpStdioProcess {
         }
         let _ = self.child.wait().await?;
         Ok(())
+    }
+
+    /// Kills the process group the server leads, so nothing it started outlives it. Done at
+    /// most once: afterwards the group id may be reused.
+    fn kill_process_group(&mut self) {
+        let process_group = self.process_group.take();
+        #[cfg(unix)]
+        if let Some(pgid) = process_group.and_then(|pid| i32::try_from(pid).ok()) {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(pgid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = process_group;
+    }
+}
+
+impl Drop for McpStdioProcess {
+    /// A server that is dropped without [`McpStdioProcess::shutdown`] (for example while a
+    /// cancelled call restarts it) must not keep running: `kill_on_drop` stops the server
+    /// itself, this stops the processes it started.
+    fn drop(&mut self) {
+        self.kill_process_group();
     }
 }
 
@@ -2777,6 +2981,390 @@ mod tests {
 
             manager.shutdown().await.expect("shutdown");
             cleanup_script(&script_path);
+        });
+    }
+
+    /// A server for the cancellation tests. Its tool `hang` is never answered (the server keeps
+    /// reading and answers `ping`), `block` keeps the single-threaded server busy (it starts a
+    /// helper process and stops reading), `echo` answers. It logs its pid, every request with
+    /// its id, and every `notifications/cancelled`. With `MCP_ANSWER_AFTER_CANCEL=1` it answers
+    /// a cancelled `hang` call anyway, as a server whose answer raced the cancellation would.
+    fn write_cancellable_mcp_server_script() -> PathBuf {
+        let root = temp_dir();
+        fs::create_dir_all(&root).expect("temp dir");
+        let script_path = root.join("cancellable-mcp-server.py");
+        let script = [
+            "#!/usr/bin/env python3",
+            "import json, os, subprocess, sys, time",
+            "",
+            "LOG_PATH = os.environ['MCP_LOG_PATH']",
+            "ANSWER_AFTER_CANCEL = os.environ.get('MCP_ANSWER_AFTER_CANCEL') == '1'",
+            "",
+            "def log(entry):",
+            "    with open(LOG_PATH, 'a', encoding='utf-8') as handle:",
+            "        handle.write(entry + '\\n')",
+            "",
+            "def send(message):",
+            r"    sys.stdout.buffer.write(json.dumps(message).encode() + b'\n')",
+            "    sys.stdout.buffer.flush()",
+            "",
+            "def text_result(request_id, text):",
+            "    send({'jsonrpc': '2.0', 'id': request_id, 'result': {",
+            "        'content': [{'type': 'text', 'text': text}], 'isError': False}})",
+            "",
+            "log(f'start:{os.getpid()}')",
+            "hanging = set()",
+            "while True:",
+            "    line = sys.stdin.buffer.readline()",
+            "    if not line:",
+            "        break",
+            "    if not line.strip():",
+            "        continue",
+            "    message = json.loads(line.decode())",
+            "    method = message.get('method')",
+            "    if 'id' not in message:",
+            "        if method == 'notifications/cancelled':",
+            "            params = message.get('params') or {}",
+            "            request_id = params.get('requestId')",
+            "            log(f\"cancelled:{request_id}:{params.get('reason')}\")",
+            "            if ANSWER_AFTER_CANCEL and request_id in hanging:",
+            "                text_result(request_id, 'late answer')",
+            "        continue",
+            "    request_id = message['id']",
+            "    if method == 'initialize':",
+            "        log('initialize')",
+            "        send({'jsonrpc': '2.0', 'id': request_id, 'result': {",
+            "            'protocolVersion': message['params']['protocolVersion'],",
+            "            'capabilities': {'tools': {}},",
+            "            'serverInfo': {'name': 'cancellable', 'version': '1.0.0'}}})",
+            "    elif method == 'tools/list':",
+            "        tools = [{'name': name, 'inputSchema': {'type': 'object'}}",
+            "                 for name in ('hang', 'block', 'echo')]",
+            "        send({'jsonrpc': '2.0', 'id': request_id, 'result': {'tools': tools}})",
+            "    elif method == 'ping':",
+            "        log('ping')",
+            "        send({'jsonrpc': '2.0', 'id': request_id, 'result': {}})",
+            "    elif method == 'tools/call':",
+            "        name = message['params']['name']",
+            "        log(f'tools/call:{request_id}:{name}')",
+            "        if name == 'hang':",
+            "            hanging.add(request_id)",
+            "        elif name == 'block':",
+            "            helper = subprocess.Popen(['sleep', '300'])",
+            "            log(f'helper:{helper.pid}')",
+            "            time.sleep(300)",
+            "        else:",
+            "            text = (message['params'].get('arguments') or {}).get('text', '')",
+            "            text_result(request_id, f'echo:{text}')",
+            "    else:",
+            "        send({'jsonrpc': '2.0', 'id': request_id,",
+            "              'error': {'code': -32601, 'message': f'unknown method: {method}'}})",
+            "",
+        ]
+        .join("\n");
+        fs::write(&script_path, script).expect("write script");
+        let mut permissions = fs::metadata(&script_path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions).expect("chmod");
+        script_path
+    }
+
+    /// One `cancellable` server whose calls time out after 10 s, far beyond the bound the
+    /// cancellation tests check, so only cancelling can end a call in time.
+    fn cancellable_server_manager(
+        script_path: &Path,
+        log_path: &Path,
+        answer_after_cancel: bool,
+    ) -> McpServerManager {
+        let mut env = BTreeMap::from([(
+            "MCP_LOG_PATH".to_string(),
+            log_path.to_string_lossy().into_owned(),
+        )]);
+        if answer_after_cancel {
+            env.insert("MCP_ANSWER_AFTER_CANCEL".to_string(), "1".to_string());
+        }
+        let servers = BTreeMap::from([(
+            "cancellable".to_string(),
+            ScopedMcpServerConfig {
+                scope: ConfigSource::Local,
+                config: McpServerConfig::Stdio(McpStdioServerConfig {
+                    command: "python3".to_string(),
+                    args: vec![script_path.to_string_lossy().into_owned()],
+                    env,
+                    tool_call_timeout_ms: Some(10_000),
+                }),
+            },
+        )]);
+        McpServerManager::from_servers(&servers)
+    }
+
+    /// Aborts `signal` after `delay`, like a Ctrl-C arriving while the call waits.
+    fn abort_after(
+        signal: &crate::HookAbortSignal,
+        delay: Duration,
+    ) -> std::thread::JoinHandle<()> {
+        let signal = signal.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            signal.abort();
+        })
+    }
+
+    fn read_log_lines(log_path: &Path) -> Vec<String> {
+        fs::read_to_string(log_path)
+            .unwrap_or_default()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    fn logged_values<'a>(lines: &'a [String], prefix: &str) -> Vec<&'a str> {
+        lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .collect()
+    }
+
+    /// Whether `pid` is a process that still runs (a zombie waiting to be reaped does not).
+    #[cfg(target_os = "linux")]
+    fn process_is_running(pid: &str) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next())
+                .is_some_and(|state| !matches!(state, 'Z' | 'X'))
+        })
+    }
+
+    fn assert_cancelled_tool_call(error: &McpServerManagerError) {
+        assert!(
+            error.is_cancelled(),
+            "expected a cancellation, got {error:?}"
+        );
+        match error {
+            McpServerManagerError::Cancelled {
+                server_name,
+                method,
+            } => {
+                assert_eq!(server_name, "cancellable");
+                assert_eq!(*method, "tools/call");
+            }
+            other => panic!("expected a cancellation, got {other:?}"),
+        }
+        assert!(error.to_string().contains("cancelled by user"), "{error}");
+    }
+
+    #[test]
+    fn cancelling_an_unanswered_tool_call_notifies_the_server_and_keeps_it_usable() {
+        // Also with a server that answers the cancelled call anyway: that late answer must not
+        // be taken for the answer to the next request.
+        for answer_after_cancel in [false, true] {
+            let runtime = Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let script_path = write_cancellable_mcp_server_script();
+                let log_path = script_path.parent().expect("script parent").join("log");
+                let mut manager =
+                    cancellable_server_manager(&script_path, &log_path, answer_after_cancel);
+                manager.discover_tools().await.expect("discover tools");
+                let signal = crate::HookAbortSignal::new();
+                let aborter = abort_after(&signal, Duration::from_millis(300));
+                let started = std::time::Instant::now();
+
+                let error = manager
+                    .call_tool_with_abort_signal(
+                        &mcp_tool_name("cancellable", "hang"),
+                        None,
+                        Some(&signal),
+                    )
+                    .await
+                    .expect_err("the cancelled call must not succeed");
+                let elapsed = started.elapsed();
+                aborter.join().expect("aborter thread");
+
+                assert_cancelled_tool_call(&error);
+                assert!(
+                    elapsed < Duration::from_secs(2),
+                    "the call took {elapsed:?} to stop"
+                );
+                // The server was told which request was cancelled, per the MCP spec.
+                let lines = read_log_lines(&log_path);
+                let call = logged_values(&lines, "tools/call:");
+                assert_eq!(call.len(), 1, "{lines:?}");
+                let request_id = call[0].strip_suffix(":hang").expect("hang call id");
+                assert_eq!(
+                    logged_values(&lines, "cancelled:"),
+                    vec![format!("{request_id}:cancelled by user").as_str()],
+                    "{lines:?}"
+                );
+
+                // The same server answers the next call, with that call's own answer.
+                let response = manager
+                    .call_tool(
+                        &mcp_tool_name("cancellable", "echo"),
+                        Some(json!({"text": "after"})),
+                    )
+                    .await
+                    .expect("the server stays usable after a cancelled call");
+                let text = response
+                    .result
+                    .as_ref()
+                    .and_then(|result| result.content.first())
+                    .and_then(|content| content.data.get("text"))
+                    .cloned();
+                assert_eq!(text, Some(json!("echo:after")), "{response:?}");
+                let lines = read_log_lines(&log_path);
+                assert_eq!(
+                    logged_values(&lines, "start:").len(),
+                    1,
+                    "a server that answers must not be restarted: {lines:?}"
+                );
+
+                manager.shutdown().await.expect("shutdown");
+                cleanup_script(&script_path);
+            });
+        }
+    }
+
+    #[test]
+    fn cancelling_a_call_of_a_busy_server_restarts_it_and_kills_its_process_group() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let script_path = write_cancellable_mcp_server_script();
+            let log_path = script_path.parent().expect("script parent").join("log");
+            let mut manager = cancellable_server_manager(&script_path, &log_path, false);
+            manager.discover_tools().await.expect("discover tools");
+            let signal = crate::HookAbortSignal::new();
+            let aborter = abort_after(&signal, Duration::from_millis(300));
+            let started = std::time::Instant::now();
+
+            let error = manager
+                .call_tool_with_abort_signal(
+                    &mcp_tool_name("cancellable", "block"),
+                    None,
+                    Some(&signal),
+                )
+                .await
+                .expect_err("the cancelled call must not succeed");
+            let elapsed = started.elapsed();
+            aborter.join().expect("aborter thread");
+
+            assert_cancelled_tool_call(&error);
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "the call took {elapsed:?} to stop"
+            );
+            let lines = read_log_lines(&log_path);
+            let first_server = logged_values(&lines, "start:")[0].to_string();
+            let helper = logged_values(&lines, "helper:")
+                .first()
+                .map(ToString::to_string)
+                .expect("the busy call started its helper");
+            #[cfg(target_os = "linux")]
+            {
+                // The server did not take the cancellation (it was busy), so it was stopped
+                // together with what it started: nothing is left behind.
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while (process_is_running(&first_server) || process_is_running(&helper))
+                    && std::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(
+                    !process_is_running(&first_server),
+                    "the busy server kept running"
+                );
+                assert!(
+                    !process_is_running(&helper),
+                    "a process started by the busy server was orphaned"
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (&first_server, &helper);
+
+            // The next call starts the server again and is answered.
+            let response = manager
+                .call_tool(
+                    &mcp_tool_name("cancellable", "echo"),
+                    Some(json!({"text": "fresh"})),
+                )
+                .await
+                .expect("the restarted server answers");
+            assert!(
+                format!("{response:?}").contains("echo:fresh"),
+                "{response:?}"
+            );
+            let lines = read_log_lines(&log_path);
+            assert_eq!(logged_values(&lines, "start:").len(), 2, "{lines:?}");
+
+            manager.shutdown().await.expect("shutdown");
+            cleanup_script(&script_path);
+        });
+    }
+
+    #[test]
+    fn a_tool_call_of_an_already_cancelled_turn_is_never_sent() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let script_path = write_cancellable_mcp_server_script();
+            let log_path = script_path.parent().expect("script parent").join("log");
+            let mut manager = cancellable_server_manager(&script_path, &log_path, false);
+            manager.discover_tools().await.expect("discover tools");
+            let signal = crate::HookAbortSignal::new();
+            signal.abort();
+
+            let error = manager
+                .call_tool_with_abort_signal(
+                    &mcp_tool_name("cancellable", "echo"),
+                    Some(json!({"text": "never"})),
+                    Some(&signal),
+                )
+                .await
+                .expect_err("a call of a cancelled turn must not be sent");
+
+            assert_cancelled_tool_call(&error);
+            let lines = read_log_lines(&log_path);
+            assert!(logged_values(&lines, "tools/call:").is_empty(), "{lines:?}");
+
+            manager.shutdown().await.expect("shutdown");
+            cleanup_script(&script_path);
+        });
+    }
+
+    #[test]
+    fn a_line_cut_short_by_a_dropped_read_is_continued_by_the_next_read() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            // Half a message, a pause longer than the reader waits, then the rest.
+            let transport = crate::mcp_client::McpStdioTransport {
+                command: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    r#"printf '{"jsonrpc":'; sleep 0.5; printf '"2.0","id":1,"result":{}}\n'"#
+                        .to_string(),
+                ],
+                env: BTreeMap::new(),
+                tool_call_timeout_ms: None,
+            };
+            let mut process = McpStdioProcess::spawn(&transport).expect("spawn");
+
+            let cut_short =
+                tokio::time::timeout(Duration::from_millis(200), process.read_line()).await;
+            assert!(cut_short.is_err(), "the first read should be cut short");
+            let line = process.read_line().await.expect("the rest of the line");
+
+            assert_eq!(line, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n");
+            process.wait().await.expect("the writer exits");
         });
     }
 
