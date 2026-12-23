@@ -59,15 +59,15 @@ Hashes below come from `git log --oneline`. Merge line counts come from `git sho
 | **TodoWrite** | `tools` | todo/note persistence — **moderate parity** |
 | **Skill** | `tools` | skill discovery/install — **moderate parity** |
 | **Agent** | `tools` | agent delegation — **moderate parity** |
-| **TaskCreate** | `runtime::task_registry` + `tools` | in-memory task creation wired into tool dispatch — **good parity** |
+| **TaskCreate** | `runtime::task_registry` + `tools` | in-memory task record; tasks are recorded, not executed — **partial parity** |
 | **TaskGet** | `runtime::task_registry` + `tools` | task lookup + metadata payload — **good parity** |
 | **TaskList** | `runtime::task_registry` + `tools` | registry-backed task listing — **good parity** |
 | **TaskStop** | `runtime::task_registry` + `tools` | terminal-state stop handling — **good parity** |
 | **TaskUpdate** | `runtime::task_registry` + `tools` | registry-backed message updates — **good parity** |
 | **TaskOutput** | `runtime::task_registry` + `tools` | output capture retrieval — **good parity** |
-| **TeamCreate** | `runtime::team_cron_registry` + `tools` | team lifecycle + task assignment — **good parity** |
+| **TeamCreate** | `runtime::team_cron_registry` + `tools` | team record; each `{prompt, description}` entry becomes a recorded task — **partial parity** (nothing runs them) |
 | **TeamDelete** | `runtime::team_cron_registry` + `tools` | team delete lifecycle — **good parity** |
-| **CronCreate** | `runtime::team_cron_registry` + `tools` | cron entry creation — **good parity** |
+| **CronCreate** | `runtime::team_cron_registry` + `tools` | validated cron entry record; no scheduler runs it — **partial parity** |
 | **CronDelete** | `runtime::team_cron_registry` + `tools` | cron entry removal — **good parity** |
 | **CronList** | `runtime::team_cron_registry` + `tools` | registry-backed cron listing — **good parity** |
 | **LSP** | `runtime::lsp_client` + `tools` | registry + dispatch for diagnostics, hover, definition, references, completion, symbols, formatting — **good parity** |
