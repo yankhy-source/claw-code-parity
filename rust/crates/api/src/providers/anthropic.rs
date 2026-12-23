@@ -400,6 +400,7 @@ impl AnthropicClient {
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
         let mut attempts = 0;
+        let mut waited = Duration::ZERO;
         let mut last_error: Option<ApiError>;
 
         loop {
@@ -451,9 +452,13 @@ impl AnthropicClient {
             }
 
             let backoff = self.backoff_for_attempt(attempts)?;
-            let delay = last_error
+            let Some(delay) = last_error
                 .as_ref()
-                .map_or(backoff, |error| retry_delay(error, backoff));
+                .map_or(Some(backoff), |error| retry_delay(error, backoff, waited))
+            else {
+                break;
+            };
+            waited += delay;
             tokio::time::sleep(delay).await;
         }
 

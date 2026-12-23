@@ -160,6 +160,7 @@ impl OpenAiCompatClient {
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
         let mut attempts = 0;
+        let mut waited = Duration::ZERO;
 
         let last_error = loop {
             attempts += 1;
@@ -178,7 +179,11 @@ impl OpenAiCompatClient {
             }
 
             let backoff = self.backoff_for_attempt(attempts)?;
-            tokio::time::sleep(retry_delay(&retryable_error, backoff)).await;
+            let Some(delay) = retry_delay(&retryable_error, backoff, waited) else {
+                break retryable_error;
+            };
+            waited += delay;
+            tokio::time::sleep(delay).await;
         };
 
         Err(ApiError::RetriesExhausted {

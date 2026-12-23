@@ -12,15 +12,17 @@ pub mod openai_compat;
 
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ApiError>> + Send + 'a>>;
 
-/// Default retry policy shared by every provider client: five attempts with waits of roughly
-/// 0.5 s, 1 s, 2 s and 4 s (each jittered down by up to a quarter) between them, so transient
-/// overload or rate limiting gets a few seconds to clear before the caller sees an error.
+/// Default retry policy shared by every provider client: up to five attempts. Without a server
+/// hint the waits between them are roughly 0.5 s, 1 s, 2 s and 4 s (each jittered down by up to
+/// a quarter), at most 7.5 s in total. A server `retry-after` replaces the backoff for that
+/// wait, and all waits of one request together stay within [`MAX_TOTAL_RETRY_WAIT`].
 pub(crate) const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 pub(crate) const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(8);
 pub(crate) const DEFAULT_MAX_RETRIES: u32 = 4;
-/// Upper bound for a server-requested `retry-after` wait, so a bogus or huge header cannot
-/// stall the CLI indefinitely.
-pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_mins(1);
+/// Upper bound for the total time one request spends waiting between attempts. A wait that
+/// would go past it (for example a `retry-after` of several minutes, or repeated long hints) is
+/// not started: the caller gets the last error at once instead of a long silent stall.
+pub(crate) const MAX_TOTAL_RETRY_WAIT: Duration = Duration::from_mins(1);
 
 /// Reads the server's requested retry delay: `retry-after-ms` (milliseconds, sent by some
 /// OpenAI-compatible gateways) takes precedence over `retry-after` (seconds). The HTTP-date
@@ -44,13 +46,18 @@ fn non_negative_header_number(headers: &reqwest::header::HeaderMap, name: &str) 
         .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
-/// How long to wait before the next attempt: the server's `retry-after` (capped at
-/// [`MAX_RETRY_AFTER`]) when it sent one, otherwise the exponential `backoff` with jitter.
-pub(crate) fn retry_delay(error: &ApiError, backoff: Duration) -> Duration {
-    error.retry_after().map_or_else(
-        || jittered_backoff(backoff),
-        |retry_after| retry_after.min(MAX_RETRY_AFTER),
-    )
+/// How long to wait before the next attempt: the server's `retry-after` when it sent one,
+/// otherwise the exponential `backoff` with jitter. `None` when that wait, added to the time
+/// this request has already `waited`, would exceed [`MAX_TOTAL_RETRY_WAIT`]: stop retrying.
+pub(crate) fn retry_delay(
+    error: &ApiError,
+    backoff: Duration,
+    waited: Duration,
+) -> Option<Duration> {
+    let delay = error
+        .retry_after()
+        .unwrap_or_else(|| jittered_backoff(backoff));
+    (waited.saturating_add(delay) <= MAX_TOTAL_RETRY_WAIT).then_some(delay)
 }
 
 /// Spreads concurrent clients apart by shortening the delay by a random amount of up to 25 %,
@@ -286,7 +293,7 @@ mod tests {
 
     use super::{
         detect_provider_kind, jittered_backoff, max_tokens_for_model, resolve_model_alias,
-        retry_after_from_headers, retry_delay, ProviderKind, MAX_RETRY_AFTER,
+        retry_after_from_headers, retry_delay, ProviderKind, MAX_TOTAL_RETRY_WAIT,
     };
     use crate::error::ApiError;
 
@@ -345,17 +352,45 @@ mod tests {
     }
 
     #[test]
-    fn retry_delay_honours_server_retry_after_up_to_the_cap() {
+    fn retry_delay_honours_server_retry_after_within_the_total_wait_budget() {
         let backoff = Duration::from_millis(500);
+        let none = Duration::ZERO;
         assert_eq!(
-            retry_delay(&rate_limited(Some(Duration::from_secs(5))), backoff),
-            Duration::from_secs(5)
+            retry_delay(&rate_limited(Some(Duration::from_secs(5))), backoff, none),
+            Some(Duration::from_secs(5))
         );
         assert_eq!(
-            retry_delay(&rate_limited(Some(Duration::from_hours(1))), backoff),
-            MAX_RETRY_AFTER
+            retry_delay(&rate_limited(Some(MAX_TOTAL_RETRY_WAIT)), backoff, none),
+            Some(MAX_TOTAL_RETRY_WAIT)
         );
-        let fallback = retry_delay(&rate_limited(None), backoff);
+        // A wait longer than the whole budget is not started at all.
+        assert_eq!(
+            retry_delay(&rate_limited(Some(Duration::from_hours(1))), backoff, none),
+            None
+        );
+        // Earlier waits of the same request count against the budget.
+        let waited = Duration::from_secs(40);
+        assert_eq!(
+            retry_delay(
+                &rate_limited(Some(Duration::from_secs(20))),
+                backoff,
+                waited
+            ),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            retry_delay(
+                &rate_limited(Some(Duration::from_secs(30))),
+                backoff,
+                waited
+            ),
+            None
+        );
+        assert_eq!(
+            retry_delay(&rate_limited(None), backoff, MAX_TOTAL_RETRY_WAIT),
+            None
+        );
+        let fallback = retry_delay(&rate_limited(None), backoff, none).expect("within budget");
         assert!(fallback <= backoff && fallback >= backoff * 3 / 4);
     }
 

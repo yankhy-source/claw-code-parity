@@ -587,6 +587,50 @@ async fn retry_waits_for_server_retry_after_header() {
 }
 
 #[tokio::test]
+async fn retry_gives_up_at_once_when_retry_after_exceeds_the_wait_budget() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response_with_headers(
+                "429 Too Many Requests",
+                "application/json",
+                "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"quota exhausted\"}}",
+                &[("retry-after", "3600")],
+            ),
+            http_response(
+                "200 OK",
+                "application/json",
+                "{\"id\":\"msg_too_early\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Too early\"}],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}",
+            ),
+        ],
+    )
+    .await;
+
+    let client = ApiClient::new("test-key")
+        .with_base_url(server.base_url())
+        .with_retry_policy(4, Duration::from_millis(1), Duration::from_millis(2));
+
+    let started = std::time::Instant::now();
+    let error = client
+        .send_message(&sample_request(false))
+        .await
+        .expect_err("an hour-long retry-after must not be waited for");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "client stalled for {:?}",
+        started.elapsed()
+    );
+    assert_eq!(state.lock().await.len(), 1);
+    assert_eq!(error.retry_after(), Some(Duration::from_hours(1)));
+    match error {
+        ApiError::RetriesExhausted { attempts, .. } => assert_eq!(attempts, 1),
+        other => panic!("expected the rate-limit error after one attempt, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn provider_client_dispatches_anthropic_requests() {
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let server = spawn_server(

@@ -390,6 +390,53 @@ async fn retries_honour_retry_after_seconds_header() {
     );
 }
 
+#[tokio::test]
+async fn retries_give_up_at_once_when_retry_after_exceeds_the_wait_budget() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response_with_headers(
+                "429 Too Many Requests",
+                "application/json",
+                "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"quota exhausted\"}}",
+                &[("retry-after-ms", "3600000")],
+            ),
+            http_response(
+                "200 OK",
+                "application/json",
+                "{\"id\":\"chatcmpl_too_early\",\"model\":\"grok-3\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Too early\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}",
+            ),
+        ],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("xai-test-key", OpenAiCompatConfig::xai())
+        .with_base_url(server.base_url())
+        .with_retry_policy(
+            4,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+        );
+
+    let started = std::time::Instant::now();
+    let error = client
+        .send_message(&sample_request(false))
+        .await
+        .expect_err("an hour-long retry-after must not be waited for");
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "client stalled for {:?}",
+        started.elapsed()
+    );
+    assert_eq!(state.lock().await.len(), 1);
+    match error {
+        ApiError::RetriesExhausted { attempts, .. } => assert_eq!(attempts, 1),
+        other => panic!("expected the rate-limit error after one attempt, got {other:?}"),
+    }
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn provider_client_dispatches_xai_requests_from_env() {
