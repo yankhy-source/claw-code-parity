@@ -926,6 +926,10 @@ pub struct PluginManagerConfig {
     pub install_root: Option<PathBuf>,
     pub registry_path: Option<PathBuf>,
     pub bundled_root: Option<PathBuf>,
+    /// Settings files merged *before* the user settings file (e.g. the legacy
+    /// `~/.claw.json`). They cannot override what enable/disable write, but when one
+    /// defines `plugins.enabled` the merged config reads plugin states only from there.
+    pub base_settings_paths: Vec<PathBuf>,
     /// Settings files merged *after* the user settings file, lowest precedence first
     /// (e.g. a project's `.claw.json`, `.claw/settings.json`, `.claw/settings.local.json`).
     /// A plugin state they pin overrides what enable/disable write to user settings.
@@ -945,6 +949,7 @@ impl PluginManagerConfig {
             install_root: None,
             registry_path: None,
             bundled_root: None,
+            base_settings_paths: Vec::new(),
             override_settings_paths: Vec::new(),
             local_settings_path: None,
         }
@@ -1333,7 +1338,12 @@ impl PluginManager {
     /// The merged config reads plugin states from `plugins.enabled` as soon as any
     /// scope defines it (ignoring `enabledPlugins` entirely), else from `enabledPlugins`.
     fn enabled_state_key_path(&self) -> EnabledStateKey {
-        let uses_plugins_enabled = std::iter::once(self.settings_path())
+        let uses_plugins_enabled = self
+            .config
+            .base_settings_paths
+            .iter()
+            .cloned()
+            .chain(std::iter::once(self.settings_path()))
             .chain(self.config.override_settings_paths.iter().cloned())
             .any(|path| {
                 read_settings_object(&path).is_some_and(|root| {
@@ -4040,6 +4050,35 @@ mod tests {
         let user = read_json(&manager.settings_path());
         assert_eq!(user["plugins"]["enabled"]["starter@bundled"], true);
         assert!(user.get("enabledPlugins").is_none(), "{user}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_toggles_use_plugins_enabled_when_a_base_scope_defines_it() {
+        // given: only the legacy user file (merged before settings.json) uses it
+        let root = temp_dir("scope-base-plugins-enabled");
+        let legacy = root.join("legacy.claw.json");
+        write_file(
+            &legacy,
+            r#"{"plugins":{"enabled":{"other@external":true}}}"#,
+        );
+        let mut manager = scoped_manager(&root, "{}", true);
+        manager.config.base_settings_paths = vec![legacy.clone()];
+
+        // when
+        let disabled = manager.disable("starter@bundled").expect("disable");
+
+        // then
+        assert_eq!(disabled.settings_path, manager.settings_path());
+        let user = read_json(&manager.settings_path());
+        assert_eq!(user["plugins"]["enabled"]["starter@bundled"], false);
+        assert!(user.get("enabledPlugins").is_none(), "{user}");
+        assert_eq!(
+            fs::read_to_string(&legacy).expect("legacy"),
+            r#"{"plugins":{"enabled":{"other@external":true}}}"#,
+            "the lower-precedence file is only read"
+        );
 
         let _ = fs::remove_dir_all(root);
     }

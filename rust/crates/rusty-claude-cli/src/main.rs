@@ -4062,8 +4062,16 @@ fn build_plugin_manager(
         .map(|path| resolve_plugin_path(cwd, loader.config_home(), path));
     // Project and local settings are merged after the user settings file that
     // enable/disable write to, so they can override it (see PluginManager::enable).
-    let scoped_entries = loader
-        .discover()
+    // Other user files (the legacy `~/.claw.json`) are merged before it and only
+    // decide which key the merged config reads plugin states from.
+    let discovered = loader.discover();
+    let user_settings_path = loader.config_home().join("settings.json");
+    plugin_config.base_settings_paths = discovered
+        .iter()
+        .filter(|entry| entry.source == ConfigSource::User && entry.path != user_settings_path)
+        .map(|entry| entry.path.clone())
+        .collect();
+    let scoped_entries = discovered
         .into_iter()
         .filter(|entry| matches!(entry.source, ConfigSource::Project | ConfigSource::Local))
         .collect::<Vec<_>>();
@@ -7680,6 +7688,51 @@ UU conflicted.rs",
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn plugin_toggles_take_effect_when_the_legacy_user_config_uses_plugins_enabled() {
+        // Nested so the legacy `<config_home>/../.claw.json` is private to this test.
+        let root = temp_dir();
+        let config_home = root.join("config");
+        let workspace = root.join("workspace");
+        let source_root = root.join("source");
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        write_plugin_fixture(&source_root, "legacy-demo", false, false);
+        PluginManager::new(PluginManagerConfig::new(&config_home))
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        // Any scope defining `plugins.enabled` makes the merged config ignore
+        // `enabledPlugins`, including the legacy `~/.claw.json`.
+        fs::write(
+            root.join(".claw.json"),
+            r#"{"plugins":{"enabled":{"legacy-demo@external":true}}}"#,
+        )
+        .expect("write legacy user config");
+        let effective_state = || {
+            ConfigLoader::new(&workspace, &config_home)
+                .load()
+                .expect("config should load")
+                .plugins()
+                .enabled_plugins()
+                .get("legacy-demo@external")
+                .copied()
+        };
+        assert_eq!(effective_state(), Some(true));
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("config should load");
+        let mut manager = super::build_plugin_manager(&workspace, &loader, &runtime_config);
+        let disabled =
+            super::handle_plugins_slash_command(Some("disable"), Some("legacy-demo"), &mut manager)
+                .expect("disable should succeed")
+                .message;
+
+        assert_eq!(effective_state(), Some(false), "{disabled}");
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
