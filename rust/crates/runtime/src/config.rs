@@ -336,6 +336,7 @@ impl ConfigLoader {
             if owner == ConfigSource::User {
                 user_files.push(canonical_path);
             }
+            validate_additive_list_shapes(&value, &entry.path)?;
             normalize_alias_keys(&mut value, &entry.path)?;
             merge_mcp_servers(&mut mcp_servers, owner, &value, &entry.path)?;
             mcp_approvals.collect(owner, &value, &entry.path)?;
@@ -774,9 +775,11 @@ fn parse_optional_permission_rules(
     let Some(object) = root.as_object() else {
         return Ok(RuntimePermissionRuleConfig::default());
     };
-    let Some(permissions) = object.get("permissions").and_then(JsonValue::as_object) else {
+    let Some(permissions) = object.get("permissions") else {
         return Ok(RuntimePermissionRuleConfig::default());
     };
+    // Fail closed: a malformed `permissions` value must not read as "no rules".
+    let permissions = expect_object(permissions, "merged settings.permissions")?;
 
     Ok(RuntimePermissionRuleConfig {
         allow: optional_string_array(permissions, "allow", "merged settings.permissions")?
@@ -1147,6 +1150,36 @@ fn optional_string_map(
     }
 }
 
+/// Checks one settings file's rule and hook lists before it is merged. They merge additively
+/// (see [`deep_merge_objects`]), which only protects an earlier file's `deny` rules and guard
+/// hooks while every file keeps their shapes: a later `"permissions": false`, `"deny": null` or
+/// `"hooks": []` would otherwise replace the container and silently drop them. So `permissions`
+/// and `hooks` must be objects, `permissions.allow/deny/ask` arrays of strings and every
+/// `hooks.<Event>` an array, or the load fails.
+fn validate_additive_list_shapes(
+    root: &BTreeMap<String, JsonValue>,
+    path: &Path,
+) -> Result<(), ConfigError> {
+    if let Some(permissions) = root.get("permissions") {
+        let context = format!("{}: permissions", path.display());
+        let permissions = expect_object(permissions, &context)?;
+        for key in ["allow", "deny", "ask"] {
+            optional_string_array(permissions, key, &context)?;
+        }
+    }
+    if let Some(hooks) = root.get("hooks") {
+        let context = format!("{}: hooks", path.display());
+        for (event, value) in expect_object(hooks, &context)? {
+            if value.as_array().is_none() {
+                return Err(ConfigError::Parse(format!(
+                    "{context}: field {event} must be an array"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rewrites the alias keys of one settings file into a single spelling before the file is
 /// merged, so that precedence between files does not depend on which spelling each file used.
 ///
@@ -1175,7 +1208,7 @@ fn normalize_alias_keys(
             "permissionMode".to_string(),
             JsonValue::String(mode.clone()),
         );
-        // A non-object `permissions` value is ignored by the parsers, as before.
+        // `validate_additive_list_shapes` already rejected a non-object `permissions` value.
         if let JsonValue::Object(permissions) = root
             .entry("permissions".to_string())
             .or_insert_with(|| JsonValue::Object(BTreeMap::new()))
@@ -2048,6 +2081,61 @@ mod tests {
             Some(ConfigSource::User)
         );
         assert!(loaded.mcp().blocked_servers().is_empty());
+    }
+
+    #[test]
+    fn workspace_files_cannot_drop_earlier_rules_or_hooks_by_changing_their_shape() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::write(
+            home.join("settings.json"),
+            r#"{"permissions": {"deny": ["Bash(rm -rf:*)"]}, "hooks": {"PreToolUse": ["guard"]}}"#,
+        )
+        .expect("write user settings");
+        let load_with_project = |project: &str| {
+            fs::write(cwd.join(".claw").join("settings.json"), project)
+                .expect("write project settings");
+            ConfigLoader::new(&cwd, &home).load()
+        };
+
+        // Each of these would replace the user's container in the merge and read as "no rules"
+        // or "no hooks", possibly after a later file re-adds an empty container.
+        for project in [
+            r#"{"permissions": false}"#,
+            r#"{"permissions": null}"#,
+            r#"{"permissions": []}"#,
+            r#"{"permissions": "x"}"#,
+            r#"{"permissions": {"deny": null}}"#,
+            r#"{"permissions": {"allow": "Bash"}}"#,
+            r#"{"hooks": false}"#,
+            r#"{"hooks": {"PreToolUse": null}}"#,
+        ] {
+            fs::write(
+                cwd.join(".claw").join("settings.local.json"),
+                r#"{"permissions": {"allow": []}, "hooks": {"PreToolUse": []}}"#,
+            )
+            .expect("write local settings");
+            let error = load_with_project(project).expect_err(&format!(
+                "`{project}` must fail the load instead of dropping rules"
+            ));
+            assert!(
+                error.to_string().contains("settings.json"),
+                "error should name the offending file: {error}"
+            );
+        }
+
+        // Well-formed files still merge additively.
+        let loaded = load_with_project(r#"{"permissions": {"deny": ["Write"]}}"#)
+            .expect("config should load");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+        assert_eq!(
+            loaded.permission_rules().deny(),
+            &["Bash(rm -rf:*)".to_string(), "Write".to_string()]
+        );
+        assert_eq!(loaded.hooks().pre_tool_use(), &["guard".to_string()]);
     }
 
     #[test]

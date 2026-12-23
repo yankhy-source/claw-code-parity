@@ -41,10 +41,11 @@ Settings are merged in this order, later files winning: `~/.claw.json`, `~/.claw
 (user), `.claw.json`, `.claw/settings.json` (project), `.claw/settings.local.json` (local).
 Objects merge key by key. The rule and hook lists `permissions.allow`, `permissions.deny`,
 `permissions.ask` and `hooks.<Event>` are additive: later files append to them (duplicates
-removed) and cannot drop earlier entries. All other values, including other arrays, are replaced
-by the later file. The aliases `permissionMode` / `permissions.defaultMode` and `enabledPlugins` /
-`plugins.enabled` are resolved per file, so the file with the higher precedence wins whichever
-spelling it uses.
+removed) and cannot drop earlier entries; `permissions` and `hooks` must therefore be objects of
+arrays in every file, and a file that spells them otherwise fails to load. All other values,
+including other arrays, are replaced by the later file. The aliases `permissionMode` /
+`permissions.defaultMode` and `enabledPlugins` / `plugins.enabled` are resolved per file, so the
+file with the higher precedence wins whichever spelling it uses.
 
 MCP servers defined in project files (`.claw.json`, `.claw/settings.json`) come from the
 repository and are not started until you approve them, either by trusting the workspace in your
