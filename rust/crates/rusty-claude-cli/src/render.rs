@@ -115,6 +115,38 @@ impl Spinner {
     }
 }
 
+/// Writer for a model response that follows [`Spinner::tick`]. The spinner draws its label on
+/// the current line and puts the cursor back at the start of that line, so the first byte of the
+/// response would be drawn over the label. This clears the line once, before the first write.
+pub struct SpinnerClearingWriter<W: Write> {
+    inner: W,
+    line_cleared: bool,
+}
+
+impl<W: Write> SpinnerClearingWriter<W> {
+    #[must_use]
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            line_cleared: false,
+        }
+    }
+}
+
+impl<W: Write> Write for SpinnerClearingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.line_cleared && !buf.is_empty() {
+            queue!(self.inner, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+            self.line_cleared = true;
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ListKind {
     Unordered,
@@ -602,15 +634,23 @@ pub struct MarkdownStreamState {
 }
 
 impl MarkdownStreamState {
+    /// Renders the complete blocks buffered so far. A chunk always ends at a block boundary (a
+    /// blank line or a closed code fence), and [`TerminalRenderer::markdown_to_ansi`] trims the
+    /// trailing newlines, so the blank line between blocks is put back here; without it the next
+    /// chunk would be glued onto the end of this one.
     #[must_use]
     pub fn push(&mut self, renderer: &TerminalRenderer, delta: &str) -> Option<String> {
         self.pending.push_str(delta);
         let split = find_stream_safe_boundary(&self.pending)?;
         let ready = self.pending[..split].to_string();
         self.pending.drain(..split);
-        Some(renderer.markdown_to_ansi(&ready))
+        let blocks = renderer.markdown_to_ansi(&ready);
+        (!blocks.is_empty()).then(|| format!("{blocks}\n\n"))
     }
 
+    /// Renders whatever is still buffered at the end of a text block. The result ends with a
+    /// newline so the cursor leaves the last line of text: whatever is drawn next (a tool call,
+    /// the spinner's final status, which clears the current line) cannot overwrite it.
     #[must_use]
     pub fn flush(&mut self, renderer: &TerminalRenderer) -> Option<String> {
         if self.pending.trim().is_empty() {
@@ -618,7 +658,8 @@ impl MarkdownStreamState {
             None
         } else {
             let pending = std::mem::take(&mut self.pending);
-            Some(renderer.markdown_to_ansi(&pending))
+            let text = renderer.markdown_to_ansi(&pending);
+            (!text.is_empty()).then(|| format!("{text}\n"))
         }
     }
 }
@@ -692,7 +733,128 @@ fn strip_ansi(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_ansi, MarkdownStreamState, Spinner, TerminalRenderer};
+    use super::{
+        strip_ansi, MarkdownStreamState, Spinner, SpinnerClearingWriter, TerminalRenderer,
+    };
+    use std::io::Write;
+
+    /// Replays terminal output the way a terminal draws it (`\r`, `\n`, cursor save/restore,
+    /// move-to-column, clear-line) and returns the visible lines; colours are dropped.
+    fn screen(output: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(output);
+        let mut lines: Vec<Vec<char>> = vec![Vec::new()];
+        let (mut row, mut col) = (0_usize, 0_usize);
+        let mut saved = (0_usize, 0_usize);
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\n' => {
+                    row += 1;
+                    col = 0;
+                }
+                '\r' => col = 0,
+                '\u{1b}' => match chars.next() {
+                    Some('7') => saved = (row, col),
+                    Some('8') => (row, col) = saved,
+                    Some('[') => {
+                        let mut params = String::new();
+                        let mut command = None;
+                        for next in chars.by_ref() {
+                            if next.is_ascii_alphabetic() {
+                                command = Some(next);
+                                break;
+                            }
+                            params.push(next);
+                        }
+                        match command {
+                            Some('G') => col = params.parse::<usize>().unwrap_or(1) - 1,
+                            Some('K') if params == "2" => {
+                                if let Some(line) = lines.get_mut(row) {
+                                    line.clear();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {
+                    while lines.len() <= row {
+                        lines.push(Vec::new());
+                    }
+                    let line = &mut lines[row];
+                    while line.len() < col {
+                        line.push(' ');
+                    }
+                    if col < line.len() {
+                        line[col] = ch;
+                    } else {
+                        line.push(ch);
+                    }
+                    col += 1;
+                }
+            }
+        }
+        let mut lines = lines
+            .into_iter()
+            .map(|line| line.into_iter().collect::<String>().trim_end().to_string())
+            .collect::<Vec<_>>();
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines
+    }
+
+    #[test]
+    fn streamed_paragraphs_stay_apart_and_survive_the_spinner() {
+        let renderer = TerminalRenderer::new();
+        let theme = *renderer.color_theme();
+        let mut terminal = Vec::new();
+        let mut spinner = Spinner::new();
+        spinner
+            .tick("Thinking...", &theme, &mut terminal)
+            .expect("tick succeeds");
+        {
+            let mut out = SpinnerClearingWriter::new(&mut terminal);
+            let mut state = MarkdownStreamState::default();
+            for delta in ["First para", "graph.\n\nSecond ", "paragraph."] {
+                if let Some(rendered) = state.push(&renderer, delta) {
+                    write!(out, "{rendered}").expect("write chunk");
+                }
+            }
+            if let Some(rendered) = state.flush(&renderer) {
+                write!(out, "{rendered}").expect("write rest");
+            }
+        }
+        spinner
+            .finish("Done", &theme, &mut terminal)
+            .expect("finish succeeds");
+
+        assert_eq!(
+            screen(&terminal),
+            vec!["First paragraph.", "", "Second paragraph.", "✔ Done"]
+        );
+    }
+
+    #[test]
+    fn stream_chunks_keep_block_separators_and_end_their_last_line() {
+        let renderer = TerminalRenderer::new();
+        let mut state = MarkdownStreamState::default();
+
+        let chunk = state
+            .push(&renderer, "- one\n- two\n\n")
+            .expect("list block");
+        assert!(strip_ansi(&chunk).ends_with("• two\n\n"), "{chunk:?}");
+        let code = state
+            .push(&renderer, "```\nlet x = 1;\n```\n")
+            .expect("closed fence");
+        assert!(strip_ansi(&code).ends_with("╰─\n\n"), "{code:?}");
+        assert_eq!(state.push(&renderer, "\n"), None);
+        assert_eq!(state.push(&renderer, "tail"), None);
+        let rest = state.flush(&renderer).expect("pending text");
+        assert_eq!(strip_ansi(&rest), "tail\n");
+        assert_eq!(state.flush(&renderer), None);
+    }
 
     #[test]
     fn renders_markdown_with_styling_and_lists() {

@@ -37,7 +37,7 @@ use commands::{
 use compat_harness::{extract_manifest, UpstreamPaths};
 use init::initialize_repo;
 use plugins::{PluginHooks, PluginManager, PluginManagerConfig, PluginRegistry};
-use render::{MarkdownStreamState, Spinner, TerminalRenderer};
+use render::{MarkdownStreamState, Spinner, SpinnerClearingWriter, TerminalRenderer};
 use runtime::{
     clear_oauth_credentials, current_date, format_usd, generate_pkce_pair, generate_state,
     load_system_prompt, parse_oauth_callback_request_target, pricing_for_model,
@@ -4626,7 +4626,7 @@ impl ApiClient for AnthropicRuntimeClient {
                 .stream_message(&message_request)
                 .await
                 .map_err(|error| RuntimeError::new(error.to_string()))?;
-            let mut stdout = io::stdout();
+            let mut stdout = SpinnerClearingWriter::new(io::stdout());
             let mut sink = io::sink();
             let out: &mut dyn Write = if self.emit_output {
                 &mut stdout
@@ -5340,7 +5340,14 @@ fn push_output_block(
         OutputContentBlock::Text { text } => {
             if !text.is_empty() {
                 let rendered = TerminalRenderer::new().markdown_to_ansi(&text);
-                write!(out, "{rendered}")
+                // A complete (non-streamed) text block ends its line, so the spinner's final
+                // status, which clears the current line, cannot erase it.
+                let line_end = if streaming_tool_input || rendered.is_empty() {
+                    ""
+                } else {
+                    "\n"
+                };
+                write!(out, "{rendered}{line_end}")
                     .and_then(|()| out.flush())
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
                 events.push(AssistantEvent::TextDelta(text));
