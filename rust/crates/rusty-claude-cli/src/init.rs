@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 /// project file that picked one would override a stricter mode from the user's own settings.
 const STARTER_CLAW_JSON: &str = concat!("{\n", "  \"permissions\": {}\n", "}\n",);
 const GITIGNORE_COMMENT: &str = "# Claw Code local artifacts";
-/// Machine-local files the runtime writes: local settings, saved sessions and tool state (such
-/// as the plan-mode flag of `EnterPlanMode`).
-const GITIGNORE_ENTRIES: [&str; 3] = [
+/// Machine-local files the runtime writes: local settings, saved sessions, tool state (such
+/// as the plan-mode flag of `EnterPlanMode`) and the lock files of `claw cron run-due`.
+const GITIGNORE_ENTRIES: [&str; 5] = [
     ".claw/settings.local.json",
     ".claw/sessions/",
     ".claw/tool-state/",
+    ".claw/crons.lock",
+    ".claw/cron-locks/",
 ];
 /// Local files of older releases that used `.claude/`; kept out of git when they still exist.
 const LEGACY_GITIGNORE_ENTRIES: [(&str, &str); 2] = [
@@ -390,6 +392,8 @@ mod tests {
         assert!(gitignore.contains(".claw/settings.local.json"));
         assert!(gitignore.contains(".claw/sessions/"));
         assert!(gitignore.contains(".claw/tool-state/"));
+        assert!(gitignore.contains(".claw/crons.lock"));
+        assert!(gitignore.contains(".claw/cron-locks/"));
         assert!(!gitignore.contains(".claude/"), "{gitignore}");
         let claude_md = fs::read_to_string(root.join("CLAUDE.md")).expect("read claude md");
         assert!(claude_md.contains("Languages: Rust."));
@@ -469,6 +473,8 @@ mod tests {
             ".claw/settings.local.json",
             ".claw/sessions/",
             ".claw/tool-state/",
+            ".claw/crons.lock",
+            ".claw/cron-locks/",
             ".claude/sessions/",
         ] {
             assert_eq!(

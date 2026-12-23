@@ -6,6 +6,7 @@
     clippy::unnecessary_wraps,
     clippy::unused_self
 )]
+mod cron_cmd;
 mod init;
 mod input;
 mod render;
@@ -141,6 +142,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         CliAction::Login => run_login()?,
         CliAction::Logout => run_logout()?,
         CliAction::Init => run_init()?,
+        CliAction::Cron {
+            command,
+            output_format,
+            model,
+            permission_mode,
+        } => cron_cmd::run_cron_command(command, output_format, &model, permission_mode)?,
         CliAction::Repl {
             model,
             allowed_tools,
@@ -188,6 +195,13 @@ enum CliAction {
     Login,
     Logout,
     Init,
+    Cron {
+        command: cron_cmd::CronCommand,
+        output_format: CliOutputFormat,
+        model: String,
+        /// Set only by an explicit `--permission-mode` / `--dangerously-skip-permissions`.
+        permission_mode: Option<PermissionMode>,
+    },
     Repl {
         model: String,
         allowed_tools: Option<AllowedToolSet>,
@@ -220,6 +234,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut model = DEFAULT_MODEL.to_string();
     let mut output_format = CliOutputFormat::Text;
     let mut permission_mode = default_permission_mode();
+    let mut explicit_permission_mode = None;
     let mut wants_help = false;
     let mut wants_version = false;
     let mut allowed_tool_values = Vec::new();
@@ -259,6 +274,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     .get(index + 1)
                     .ok_or_else(|| "missing value for --permission-mode".to_string())?;
                 permission_mode = parse_permission_mode_arg(value)?;
+                explicit_permission_mode = Some(permission_mode);
                 index += 2;
             }
             flag if flag.starts_with("--output-format=") => {
@@ -267,10 +283,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             flag if flag.starts_with("--permission-mode=") => {
                 permission_mode = parse_permission_mode_arg(&flag[18..])?;
+                explicit_permission_mode = Some(permission_mode);
                 index += 1;
             }
             "--dangerously-skip-permissions" => {
                 permission_mode = PermissionMode::DangerFullAccess;
+                explicit_permission_mode = Some(permission_mode);
                 index += 1;
             }
             "-p" => {
@@ -366,6 +384,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "login" => Ok(CliAction::Login),
         "logout" => Ok(CliAction::Logout),
         "init" => Ok(CliAction::Init),
+        "cron" => Ok(CliAction::Cron {
+            command: cron_cmd::parse_cron_args(&rest[1..])?,
+            output_format,
+            model,
+            permission_mode: explicit_permission_mode,
+        }),
         "prompt" => {
             let prompt = rest[1..].join(" ");
             if prompt.trim().is_empty() {
@@ -423,6 +447,7 @@ fn bare_slash_command_guidance(command_name: &str) -> Option<String> {
             | "login"
             | "logout"
             | "init"
+            | "cron"
             | "prompt"
     ) {
         return None;
@@ -648,13 +673,17 @@ fn permission_mode_from_resolved(mode: ResolvedPermissionMode) -> PermissionMode
 }
 
 fn default_permission_mode() -> PermissionMode {
+    env_permission_mode()
+        .or_else(config_permission_mode_for_current_dir)
+        .unwrap_or(PermissionMode::DangerFullAccess)
+}
+
+fn env_permission_mode() -> Option<PermissionMode> {
     env::var("RUSTY_CLAUDE_PERMISSION_MODE")
         .ok()
         .as_deref()
         .and_then(normalize_permission_mode)
         .map(permission_mode_from_label)
-        .or_else(config_permission_mode_for_current_dir)
-        .unwrap_or(PermissionMode::DangerFullAccess)
 }
 
 fn config_permission_mode_for_current_dir() -> Option<PermissionMode> {
@@ -6342,6 +6371,16 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "  claw login")?;
     writeln!(out, "  claw logout")?;
     writeln!(out, "  claw init")?;
+    writeln!(out, "  claw cron [list]")?;
+    writeln!(
+        out,
+        "      List this project's cron entries (.claw/crons.json)"
+    )?;
+    writeln!(out, "  claw cron run-due [--dry-run] [--now TIME]")?;
+    writeln!(
+        out,
+        "      Run every due cron entry once; drive it from cron, launchd or systemd"
+    )?;
     writeln!(out)?;
     writeln!(out, "Flags:")?;
     writeln!(
@@ -6924,6 +6963,65 @@ mod tests {
                 date: "2026-04-01".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn parses_cron_subcommands_with_their_global_flags() {
+        let _guard = env_lock();
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse_args(&args(&["cron"])).expect("cron should parse"),
+            CliAction::Cron {
+                command: super::cron_cmd::CronCommand::List,
+                output_format: CliOutputFormat::Text,
+                model: DEFAULT_MODEL.to_string(),
+                permission_mode: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "--output-format",
+                "json",
+                "--model",
+                "sonnet",
+                "--permission-mode",
+                "read-only",
+                "cron",
+                "run-due",
+                "--dry-run",
+                "--now",
+                "2026-03-29T10:00:00Z",
+            ]))
+            .expect("cron run-due should parse"),
+            CliAction::Cron {
+                command: super::cron_cmd::CronCommand::RunDue {
+                    dry_run: true,
+                    now: Some(1_774_778_400),
+                },
+                output_format: CliOutputFormat::Json,
+                model: "claude-sonnet-4-6".to_string(),
+                permission_mode: Some(PermissionMode::ReadOnly),
+            }
+        );
+        assert!(matches!(
+            parse_args(&args(&[
+                "--dangerously-skip-permissions",
+                "cron",
+                "run-due"
+            ])),
+            Ok(CliAction::Cron {
+                permission_mode: Some(PermissionMode::DangerFullAccess),
+                ..
+            })
+        ));
+        let error = parse_args(&args(&["cron", "run-due", "--now", "0"]))
+            .expect_err("--now needs --dry-run");
+        assert!(error.contains("only accepted with --dry-run"), "{error}");
     }
 
     #[test]
