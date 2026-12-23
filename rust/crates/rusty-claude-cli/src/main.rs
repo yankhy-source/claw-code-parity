@@ -1996,26 +1996,38 @@ fn mcp_wrapper_tool_definitions() -> Vec<RuntimeToolDefinition> {
     ]
 }
 
+/// Maps MCP tool annotations to the permission a call requires. Missing hints take the MCP
+/// spec defaults, which are the pessimistic ones: `readOnlyHint: false`, `destructiveHint: true`
+/// and `openWorldHint: true`. So a tool without annotations needs `danger-full-access`.
+///
+/// - `readOnlyHint: true` gives read-only, unless the tool also explicitly claims
+///   `destructiveHint: true` or `openWorldHint: true` (the destructive default is meaningless for
+///   read-only tools, so only explicit claims escalate them).
+/// - A tool that may write gets workspace-write only when it explicitly declares both
+///   `destructiveHint: false` and `openWorldHint: false`; otherwise danger-full-access.
 fn permission_mode_for_mcp_tool(tool: &McpTool) -> PermissionMode {
-    let read_only = mcp_annotation_flag(tool, "readOnlyHint");
+    let read_only = mcp_annotation_flag(tool, "readOnlyHint").unwrap_or(false);
     let destructive = mcp_annotation_flag(tool, "destructiveHint");
     let open_world = mcp_annotation_flag(tool, "openWorldHint");
 
-    if read_only && !destructive && !open_world {
-        PermissionMode::ReadOnly
-    } else if destructive || open_world {
+    if read_only {
+        if destructive == Some(true) || open_world == Some(true) {
+            PermissionMode::DangerFullAccess
+        } else {
+            PermissionMode::ReadOnly
+        }
+    } else if destructive.unwrap_or(true) || open_world.unwrap_or(true) {
         PermissionMode::DangerFullAccess
     } else {
         PermissionMode::WorkspaceWrite
     }
 }
 
-fn mcp_annotation_flag(tool: &McpTool, key: &str) -> bool {
+fn mcp_annotation_flag(tool: &McpTool, key: &str) -> Option<bool> {
     tool.annotations
         .as_ref()
         .and_then(|annotations| annotations.get(key))
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
 }
 
 struct HookAbortMonitor {
@@ -6476,6 +6488,56 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(names.contains(&"bash".to_string()));
         assert!(names.contains(&"plugin_echo".to_string()));
+    }
+
+    #[test]
+    fn mcp_tool_permissions_follow_the_pessimistic_spec_defaults() {
+        let tool = |annotations: Option<serde_json::Value>| runtime::McpTool {
+            name: "tool".to_string(),
+            description: None,
+            input_schema: None,
+            annotations,
+            meta: None,
+        };
+        let cases = [
+            (None, PermissionMode::DangerFullAccess),
+            (Some(json!({})), PermissionMode::DangerFullAccess),
+            (
+                Some(json!({"readOnlyHint": false})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"destructiveHint": false})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"destructiveHint": false, "openWorldHint": false})),
+                PermissionMode::WorkspaceWrite,
+            ),
+            (
+                Some(json!({"readOnlyHint": true})),
+                PermissionMode::ReadOnly,
+            ),
+            (
+                Some(json!({"readOnlyHint": true, "openWorldHint": true})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"readOnlyHint": true, "destructiveHint": true})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"readOnlyHint": "yes"})),
+                PermissionMode::DangerFullAccess,
+            ),
+        ];
+        for (annotations, expected) in cases {
+            assert_eq!(
+                super::permission_mode_for_mcp_tool(&tool(annotations.clone())),
+                expected,
+                "annotations: {annotations:?}"
+            );
+        }
     }
 
     #[test]
