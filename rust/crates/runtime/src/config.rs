@@ -239,9 +239,10 @@ impl ConfigLoader {
         let mut mcp_servers = BTreeMap::new();
 
         for entry in self.discover() {
-            let Some(value) = read_optional_json_object(&entry.path)? else {
+            let Some(mut value) = read_optional_json_object(&entry.path)? else {
                 continue;
             };
+            normalize_alias_keys(&mut value, &entry.path)?;
             merge_mcp_servers(&mut mcp_servers, entry.source, &value, &entry.path)?;
             deep_merge_objects(&mut merged, &value);
             loaded_entries.push(entry);
@@ -661,6 +662,8 @@ fn parse_optional_plugin_config(root: &JsonValue) -> Result<RuntimePluginConfig,
     };
 
     let mut config = RuntimePluginConfig::default();
+    // `plugins.enabled` was folded into `enabledPlugins` per file by `normalize_alias_keys`,
+    // so the canonical map already holds every file's entries in precedence order.
     if let Some(enabled_plugins) = object.get("enabledPlugins") {
         config.enabled_plugins = parse_bool_map(enabled_plugins, "merged settings.enabledPlugins")?;
     }
@@ -670,9 +673,6 @@ fn parse_optional_plugin_config(root: &JsonValue) -> Result<RuntimePluginConfig,
     };
     let plugins = expect_object(plugins_value, "merged settings.plugins")?;
 
-    if let Some(enabled_value) = plugins.get("enabled") {
-        config.enabled_plugins = parse_bool_map(enabled_value, "merged settings.plugins.enabled")?;
-    }
     config.external_directories =
         optional_string_array(plugins, "externalDirectories", "merged settings.plugins")?
             .unwrap_or_default();
@@ -691,6 +691,8 @@ fn parse_optional_permission_mode(
     let Some(object) = root.as_object() else {
         return Ok(None);
     };
+    // Both spellings are mirrored per file by `normalize_alias_keys`, so in the merged value
+    // they always agree and name the mode of the highest-precedence file that set one.
     if let Some(mode) = object.get("permissionMode").and_then(JsonValue::as_str) {
         return parse_permission_mode_label(mode, "merged settings.permissionMode").map(Some);
     }
@@ -1013,20 +1015,120 @@ fn optional_string_map(
     }
 }
 
+/// Rewrites the alias keys of one settings file into a single spelling before the file is
+/// merged, so that precedence between files does not depend on which spelling each file used.
+///
+/// - `permissionMode` and `permissions.defaultMode` name the same setting. Inside one file
+///   `permissionMode` wins (as it always did); the file's value is then written to both
+///   spellings, so a later file using either spelling overrides an earlier file using the other.
+/// - `plugins.enabled` is an alias of `enabledPlugins`. Its entries are folded into the same
+///   file's `enabledPlugins` (the alias wins inside the file), so later files override earlier
+///   ones per plugin id instead of one spelling replacing the whole map.
+fn normalize_alias_keys(
+    root: &mut BTreeMap<String, JsonValue>,
+    path: &Path,
+) -> Result<(), ConfigError> {
+    let mode = root
+        .get("permissionMode")
+        .and_then(JsonValue::as_str)
+        .or_else(|| {
+            root.get("permissions")
+                .and_then(JsonValue::as_object)
+                .and_then(|permissions| permissions.get("defaultMode"))
+                .and_then(JsonValue::as_str)
+        })
+        .map(str::to_string);
+    if let Some(mode) = mode {
+        root.insert(
+            "permissionMode".to_string(),
+            JsonValue::String(mode.clone()),
+        );
+        // A non-object `permissions` value is ignored by the parsers, as before.
+        if let JsonValue::Object(permissions) = root
+            .entry("permissions".to_string())
+            .or_insert_with(|| JsonValue::Object(BTreeMap::new()))
+        {
+            permissions.insert("defaultMode".to_string(), JsonValue::String(mode));
+        }
+    }
+
+    let alias = root
+        .get("plugins")
+        .and_then(JsonValue::as_object)
+        .and_then(|plugins| plugins.get("enabled"))
+        .cloned();
+    if let Some(alias) = alias {
+        let JsonValue::Object(alias_entries) = alias else {
+            return Err(ConfigError::Parse(format!(
+                "{}: plugins.enabled: expected JSON object",
+                path.display()
+            )));
+        };
+        match root
+            .entry("enabledPlugins".to_string())
+            .or_insert_with(|| JsonValue::Object(BTreeMap::new()))
+        {
+            JsonValue::Object(enabled_plugins) => enabled_plugins.extend(alias_entries),
+            _ => {
+                return Err(ConfigError::Parse(format!(
+                    "{}: enabledPlugins: expected JSON object",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merges one settings file (`source`) over the files merged so far (`target`).
+///
+/// - Objects merge key by key, recursively.
+/// - Rule and hook lists are additive: `permissions.allow`, `permissions.deny`,
+///   `permissions.ask` and every `hooks.<Event>` list are concatenated in precedence order
+///   with duplicates removed. A later file can add rules or hooks but never silently drops
+///   the `deny` rules or guard hooks an earlier (for example user-level) file configured.
+/// - Every other value is overridden by the later file. That includes all other arrays,
+///   such as `mcpServers.<name>.args`, `sandbox.allowedMounts` or `oauth.scopes`.
 fn deep_merge_objects(
     target: &mut BTreeMap<String, JsonValue>,
     source: &BTreeMap<String, JsonValue>,
 ) {
+    deep_merge_objects_at(target, source, &mut Vec::new());
+}
+
+fn deep_merge_objects_at<'a>(
+    target: &mut BTreeMap<String, JsonValue>,
+    source: &'a BTreeMap<String, JsonValue>,
+    path: &mut Vec<&'a str>,
+) {
     for (key, value) in source {
+        path.push(key);
         match (target.get_mut(key), value) {
             (Some(JsonValue::Object(existing)), JsonValue::Object(incoming)) => {
-                deep_merge_objects(existing, incoming);
+                deep_merge_objects_at(existing, incoming, path);
+            }
+            (Some(JsonValue::Array(existing)), JsonValue::Array(incoming))
+                if is_additive_array_path(path) =>
+            {
+                for item in incoming {
+                    if !existing.contains(item) {
+                        existing.push(item.clone());
+                    }
+                }
             }
             _ => {
                 target.insert(key.clone(), value.clone());
             }
         }
+        path.pop();
     }
+}
+
+fn is_additive_array_path(path: &[&str]) -> bool {
+    matches!(
+        path,
+        ["permissions", "allow" | "deny" | "ask"] | ["hooks", _]
+    )
 }
 
 fn extend_unique(target: &mut Vec<String>, values: &[String]) {
@@ -1545,6 +1647,145 @@ mod tests {
         assert_eq!(
             merged.post_tool_use_failure(),
             &["failure-a".to_string(), "failure-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn project_files_extend_user_rule_and_hook_lists_instead_of_replacing_them() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::write(
+            home.join("settings.json"),
+            r#"{
+              "permissions": {"allow": ["Read"], "deny": ["Bash(rm -rf:*)"], "ask": ["Edit"]},
+              "hooks": {"PreToolUse": ["user-guard"], "PostToolUse": ["user-audit"]},
+              "sandbox": {"allowedMounts": ["user-mount"]}
+            }"#,
+        )
+        .expect("write user settings");
+        fs::write(
+            cwd.join(".claw").join("settings.json"),
+            r#"{
+              "permissions": {"allow": ["Read", "Grep"], "deny": ["WebFetch"]},
+              "hooks": {"PreToolUse": ["project-hook", "user-guard"]},
+              "sandbox": {"allowedMounts": ["project-mount"]}
+            }"#,
+        )
+        .expect("write project settings");
+
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+
+        assert_eq!(
+            loaded.permission_rules().deny(),
+            &["Bash(rm -rf:*)".to_string(), "WebFetch".to_string()]
+        );
+        assert_eq!(
+            loaded.permission_rules().allow(),
+            &["Read".to_string(), "Grep".to_string()]
+        );
+        assert_eq!(loaded.permission_rules().ask(), &["Edit".to_string()]);
+        assert_eq!(
+            loaded.hooks().pre_tool_use(),
+            &["user-guard".to_string(), "project-hook".to_string()]
+        );
+        assert_eq!(loaded.hooks().post_tool_use(), &["user-audit".to_string()]);
+        // Lists that are not additive rules keep override semantics.
+        assert_eq!(loaded.sandbox().allowed_mounts, vec!["project-mount"]);
+    }
+
+    #[test]
+    fn deep_merge_concatenates_only_additive_lists() {
+        let mut target = JsonValue::parse(
+            r#"{"permissions":{"deny":["A","B"]},"hooks":{"PreToolUse":["x"]},"oauth":{"scopes":["s1"]},"list":[1]}"#,
+        )
+        .expect("target JSON should parse")
+        .as_object()
+        .expect("target should be an object")
+        .clone();
+        let source = JsonValue::parse(
+            r#"{"permissions":{"deny":["B","C"]},"hooks":{"PreToolUse":["y","y"]},"oauth":{"scopes":["s2"]},"list":[2]}"#,
+        )
+        .expect("source JSON should parse")
+        .as_object()
+        .expect("source should be an object")
+        .clone();
+
+        deep_merge_objects(&mut target, &source);
+
+        let merged = JsonValue::Object(target).render();
+        assert!(merged.contains(r#""deny":["A","B","C"]"#), "{merged}");
+        assert!(merged.contains(r#""PreToolUse":["x","y"]"#), "{merged}");
+        assert!(merged.contains(r#""scopes":["s2"]"#), "{merged}");
+        assert!(merged.contains(r#""list":[2]"#), "{merged}");
+    }
+
+    #[test]
+    fn alias_keys_follow_file_precedence_instead_of_spelling() {
+        let root = temp_dir();
+        let cwd = root.join("project");
+        let home = root.join("home").join(".claw");
+        fs::create_dir_all(cwd.join(".claw")).expect("project config dir");
+        fs::create_dir_all(&home).expect("home config dir");
+        fs::write(
+            home.join("settings.json"),
+            r#"{
+              "permissionMode": "dontAsk",
+              "enabledPlugins": {"alpha@external": true, "beta@external": true}
+            }"#,
+        )
+        .expect("write user settings");
+        fs::write(
+            cwd.join(".claw").join("settings.json"),
+            r#"{
+              "permissions": {"defaultMode": "plan"},
+              "plugins": {"enabled": {"alpha@external": false}}
+            }"#,
+        )
+        .expect("write project settings");
+
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+
+        // The project file is later in precedence, so its `permissions.defaultMode` must beat the
+        // user's `permissionMode` even though the spellings differ.
+        assert_eq!(
+            loaded.permission_mode(),
+            Some(ResolvedPermissionMode::ReadOnly)
+        );
+        assert_eq!(
+            loaded.get("permissionMode"),
+            Some(&JsonValue::String("plan".to_string()))
+        );
+        // `plugins.enabled` overrides per plugin id instead of discarding the user's map.
+        assert_eq!(
+            loaded.plugins().enabled_plugins().get("alpha@external"),
+            Some(&false)
+        );
+        assert_eq!(
+            loaded.plugins().enabled_plugins().get("beta@external"),
+            Some(&true)
+        );
+
+        // The reverse direction: a later `permissionMode` beats an earlier `defaultMode`.
+        fs::write(
+            cwd.join(".claw").join("settings.local.json"),
+            r#"{"permissionMode": "acceptEdits"}"#,
+        )
+        .expect("write local settings");
+        let loaded = ConfigLoader::new(&cwd, &home)
+            .load()
+            .expect("config should load");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+        assert_eq!(
+            loaded.permission_mode(),
+            Some(ResolvedPermissionMode::WorkspaceWrite)
         );
     }
 
