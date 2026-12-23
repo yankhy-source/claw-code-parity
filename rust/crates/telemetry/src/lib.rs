@@ -104,6 +104,8 @@ impl AnthropicRequestProfile {
         headers
     }
 
+    /// Renders the request body. Betas travel only in the `anthropic-beta` header (see
+    /// [`Self::header_pairs`]); `/v1/messages` does not accept a top-level `betas` field.
     pub fn render_json_body<T: Serialize>(&self, request: &T) -> Result<Value, serde_json::Error> {
         let mut body = serde_json::to_value(request)?;
         let object = body.as_object_mut().ok_or_else(|| {
@@ -114,12 +116,6 @@ impl AnthropicRequestProfile {
         })?;
         for (key, value) in &self.extra_body {
             object.insert(key.clone(), value.clone());
-        }
-        if !self.betas.is_empty() {
-            object.insert(
-                "betas".to_string(),
-                Value::Array(self.betas.iter().cloned().map(Value::String).collect()),
-            );
         }
         Ok(body)
     }
@@ -462,14 +458,8 @@ mod tests {
             body["metadata"]["source"],
             Value::String("test".to_string())
         );
-        assert_eq!(
-            body["betas"],
-            serde_json::json!([
-                "claude-code-20250219",
-                "prompt-caching-scope-2026-01-05",
-                "tools-2026-04-01"
-            ])
-        );
+        // Betas are sent only as the `anthropic-beta` header asserted above.
+        assert!(body.get("betas").is_none());
     }
 
     #[test]
