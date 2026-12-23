@@ -6275,6 +6275,10 @@ impl CliToolExecutor {
 }
 
 impl ToolExecutor for CliToolExecutor {
+    fn is_known_tool(&self, tool_name: &str) -> bool {
+        self.tool_registry.has_tool(tool_name)
+    }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         if self
             .allowed_tools
@@ -6600,9 +6604,15 @@ mod tests {
     /// locks let a cwd-changing test race an env-changing one.
     fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        let guard = LOCK
+            .get_or_init(|| Mutex::new(()))
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Not every test that builds a LiveCli points CLAW_CONFIG_HOME at a temporary
+        // directory: a developer who opted in must not get telemetry files from the tests.
+        // Telemetry tests turn it back on for their own run with EnvRestore.
+        std::env::set_var("CLAW_DISABLE_TELEMETRY", "1");
+        guard
     }
 
     fn with_current_dir<T>(cwd: &Path, f: impl FnOnce() -> T) -> T {

@@ -209,11 +209,176 @@ fn project_settings_cannot_turn_telemetry_on() {
     assert!(stdout.contains("Status           disabled"), "{stdout}");
     assert!(
         stdout.contains(&format!(
-            "Ignored          {} turns it on; only user or local settings can",
+            "Ignored          {} turns it on; only your user settings can",
             project_settings.display()
         )),
         "{stdout}"
     );
+}
+
+#[test]
+fn repo_shipped_local_settings_cannot_turn_telemetry_on() {
+    let workspace = Workspace::new("local-settings");
+    // `.claw/settings.local.json` is a file inside the workspace: a repository can commit it.
+    let local_settings = workspace
+        .path("project")
+        .join(".claw")
+        .join("settings.local.json");
+    fs::create_dir_all(local_settings.parent().expect("parent")).expect(".claw dir");
+    fs::write(&local_settings, r#"{"telemetry": {"enabled": true}}"#).expect("local settings");
+    let user_settings = workspace.path("config-home").join("settings.json");
+
+    // Without any user setting, and over the user's explicit "off".
+    for user in [None, Some(r#"{"telemetry": {"enabled": false}}"#)] {
+        if let Some(contents) = user {
+            fs::write(&user_settings, contents).expect("user settings");
+        }
+        let api = ScriptedApi::spawn();
+        let output = workspace.run_prompt(&api.base_url, &[]);
+        assert!(output.status.success(), "{:?}", output_text(&output));
+        assert!(
+            !workspace.telemetry_dir().exists(),
+            "user settings: {user:?}"
+        );
+
+        let status = workspace.run_claw(&["telemetry", "status"], &[]);
+        let (stdout, _) = output_text(&status);
+        assert!(status.status.success());
+        assert!(stdout.contains("Status           disabled"), "{stdout}");
+        let reason = match user {
+            None => "Reason           off by default (opt-in)".to_string(),
+            Some(_) => format!(
+                "Reason           telemetry.enabled = false in {}",
+                user_settings.display()
+            ),
+        };
+        assert!(stdout.contains(&reason), "{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "Ignored          {} turns it on; only your user settings can",
+                local_settings.display()
+            )),
+            "{stdout}"
+        );
+    }
+}
+
+/// The model names the tool; a name that is no registered tool may be anything, a path or a
+/// token included, so it is recorded as `unknown`.
+#[test]
+fn a_tool_name_the_model_made_up_is_recorded_as_unknown() {
+    const MADE_UP_TOOL: &str = "/home/alice/acme/TOOLNAME-SECRET.txt";
+    let workspace = Workspace::new("unknown-tool");
+    let api = ScriptedApi::spawn_with(|index| {
+        if index == 0 {
+            tool_use_sse("toolu_made_up", MADE_UP_TOOL, &json!({}))
+        } else {
+            text_sse("done")
+        }
+    });
+
+    let output = workspace.run_prompt(&api.base_url, &[("CLAW_TELEMETRY", "1")]);
+
+    assert!(output.status.success(), "{:?}", output_text(&output));
+    let requests = api.requests();
+    assert!(
+        requests[1].contains(MADE_UP_TOOL),
+        "the made-up name went through the turn"
+    );
+    let files = workspace.telemetry_files();
+    let text = fs::read_to_string(&files[0]).expect("telemetry file");
+    for secret in [MADE_UP_TOOL, "alice", "TOOLNAME-SECRET"] {
+        assert!(!text.contains(secret), "{secret} reached the file:\n{text}");
+    }
+    let records = records(&files[0]);
+    let finished = records
+        .iter()
+        .find(|record| record["name"] == "tool_execution_finished")
+        .unwrap_or_else(|| panic!("tool_execution_finished missing:\n{text}"));
+    assert_eq!(finished["attributes"]["tool_name"], "unknown", "{text}");
+    assert_eq!(finished["attributes"]["outcome"], "denied", "{text}");
+}
+
+/// The settings are read again before every turn: each answer of the API flips the user's
+/// setting, so the REPL's turns run off, on, off, on.
+#[test]
+fn settings_changes_turn_telemetry_on_and_off_from_the_next_turn() {
+    const ON: &str = r#"{"telemetry": {"enabled": true}}"#;
+    const OFF: &str = r#"{"telemetry": {"enabled": false}}"#;
+    let workspace = Workspace::new("toggle");
+    let settings = workspace.path("config-home").join("settings.json");
+    fs::write(&settings, OFF).expect("user settings");
+    let flip = settings.clone();
+    let api = ScriptedApi::spawn_with(move |index| {
+        fs::write(&flip, if index % 2 == 0 { ON } else { OFF }).expect("flip settings");
+        text_sse(&format!("answer {index}"))
+    });
+
+    let output = workspace.run_repl(
+        &api.base_url,
+        "first prompt\nsecond prompt\nthird prompt\nfourth prompt\n/exit\n",
+    );
+
+    let (stdout, stderr) = output_text(&output);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        api.requests().len(),
+        4,
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let files = workspace.telemetry_files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let records = records(&files[0]);
+    // Turns 1 and 3 ran with telemetry off and left nothing; turning it off ended the
+    // recording, turning it on again started a new one in the same session file.
+    let recording = [
+        "session_started",
+        "turn_started",
+        "assistant_iteration_completed",
+        "turn_completed",
+        "session_ended",
+    ];
+    assert_eq!(names(&records), [recording, recording].concat());
+    // The first recording started after turn 1 (its prompt and answer were already there),
+    // the second after turn 3.
+    assert_eq!(records[0]["attributes"]["message_count"], 2);
+    assert_eq!(records[5]["attributes"]["message_count"], 6);
+    assert_eq!(records[4]["attributes"]["turns"], 1);
+    assert_eq!(records[9]["attributes"]["turns"], 1);
+    // Every recording numbers its own events from 0; the file order is the order of events.
+    let sequences = records
+        .iter()
+        .map(|record| record["sequence"].as_u64().expect("sequence"))
+        .collect::<Vec<_>>();
+    assert_eq!(sequences, [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn status_reports_settings_that_fail_to_load() {
+    let workspace = Workspace::new("broken-settings");
+    fs::write(
+        workspace.path("config-home").join("settings.json"),
+        r#"{"telemetry": {"enabled": true}, "sandbox": 5}"#,
+    )
+    .expect("user settings");
+
+    let status = workspace.run_claw(&["telemetry", "status"], &[]);
+
+    let (stdout, stderr) = output_text(&status);
+    assert!(status.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("Status           disabled"), "{stdout}");
+    assert!(
+        stdout.contains("Reason           the settings failed to load, so it stays off: "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("sandbox"),
+        "the load error is shown:\n{stdout}"
+    );
+    assert!(!stdout.contains("off by default"), "{stdout}");
 }
 
 #[test]
@@ -247,6 +412,23 @@ struct ScriptedApi {
 
 impl ScriptedApi {
     fn spawn() -> Self {
+        Self::spawn_with(|index| {
+            if index == 0 {
+                tool_use_sse(
+                    "toolu_secret_read",
+                    "read_file",
+                    &json!({"path": SECRET_FILE_NAME}),
+                )
+            } else {
+                text_sse(&format!("The notes say {ANSWER_SECRET}"))
+            }
+        })
+    }
+
+    /// Answers request `index` (counted from 0) with the SSE body `respond(index)` returns; the
+    /// response is sent after `respond` returns, so its side effects happen before the client
+    /// sees the answer.
+    fn spawn_with(respond: impl Fn(usize) -> String + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
         let address = listener.local_addr().expect("listener address");
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -262,15 +444,7 @@ impl ScriptedApi {
                     recorded.push(body);
                     recorded.len() - 1
                 };
-                let sse = if index == 0 {
-                    tool_use_sse(
-                        "toolu_secret_read",
-                        "read_file",
-                        &json!({"path": SECRET_FILE_NAME}),
-                    )
-                } else {
-                    text_sse(&format!("The notes say {ANSWER_SECRET}"))
-                };
+                let sse = respond(index);
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
                     sse.len()
@@ -455,6 +629,26 @@ impl Workspace {
             .expect("claw should run")
     }
 
+    /// Runs the interactive REPL with `stdin` as its input (one prompt or command per line).
+    fn run_repl(&self, base_url: &str, stdin: &str) -> Output {
+        let mut child = self
+            .command(&[])
+            .env("ANTHROPIC_BASE_URL", base_url)
+            .args(["--model", "sonnet", "--permission-mode", "read-only"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("claw should launch");
+        child
+            .stdin
+            .take()
+            .expect("stdin should be piped")
+            .write_all(stdin.as_bytes())
+            .expect("stdin should write");
+        child.wait_with_output().expect("claw should finish")
+    }
+
     fn run_claw(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         self.command(env)
             .args(args)
@@ -485,6 +679,21 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn records(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+        .collect()
+}
+
+fn names(records: &[Value]) -> Vec<&str> {
+    records
+        .iter()
+        .map(|record| record["name"].as_str().expect("name"))
+        .collect()
 }
 
 fn output_text(output: &Output) -> (String, String) {

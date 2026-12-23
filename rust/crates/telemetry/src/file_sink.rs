@@ -13,7 +13,7 @@
 //! callback and otherwise ignored.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -380,6 +380,9 @@ struct RotatingWriter {
     limits: FileSinkLimits,
     file: Option<File>,
     size: u64,
+    /// The file ends in a partial line (a failed write, or a process killed mid-write): the
+    /// next record starts with a line break so that it stays a line of its own.
+    needs_line_break: bool,
 }
 
 impl RotatingWriter {
@@ -389,13 +392,12 @@ impl RotatingWriter {
             limits,
             file: None,
             size: 0,
+            needs_line_break: false,
         }
     }
 
     fn append(&mut self, line: &str) -> io::Result<()> {
-        let mut bytes = line.as_bytes().to_vec();
-        bytes.push(b'\n');
-        let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let length = u64::try_from(line.len() + 1).unwrap_or(u64::MAX);
         if self.file.is_none() {
             self.open()?;
         }
@@ -403,16 +405,25 @@ impl RotatingWriter {
             self.rotate()?;
             self.open()?;
         }
+        let mut bytes = Vec::with_capacity(line.len() + 2);
+        if self.needs_line_break {
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
         let Some(file) = self.file.as_mut() else {
             return Err(io::Error::other("telemetry file is not open"));
         };
         match file.write_all(&bytes) {
             Ok(()) => {
-                self.size = self.size.saturating_add(length);
+                let written = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                self.size = self.size.saturating_add(written);
+                self.needs_line_break = false;
                 Ok(())
             }
             Err(error) => {
-                // Reopen on the next event instead of appending after a partial line.
+                // Part of the line may be in the file: reopen on the next event, which checks
+                // how the file ends and, after a partial line, starts on a new one.
                 self.file = None;
                 Err(error)
             }
@@ -423,8 +434,9 @@ impl RotatingWriter {
         if let Some(parent) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             create_private_dir(parent)?;
         }
-        let file = open_private_append(&self.path)?;
+        let mut file = open_private_append(&self.path)?;
         self.size = file.metadata()?.len();
+        self.needs_line_break = self.size > 0 && !ends_with_line_break(&mut file)?;
         self.file = Some(file);
         Ok(())
     }
@@ -454,6 +466,13 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+fn ends_with_line_break(file: &mut File) -> io::Result<bool> {
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0_u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] == b'\n')
+}
+
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -462,12 +481,23 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir)
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A directory created before (or by something else) may be listable by others, who
+        // would see the session ids and file sizes.
+        if fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
+/// Opened for reading too, to see how an existing file ends; writes always go to its end.
 fn open_private_append(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    options.read(true).create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -673,6 +703,52 @@ mod tests {
 
         let mode = fs::metadata(&path).expect("file").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tightens_an_existing_group_or_world_readable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("tighten-dir");
+        let dir = root.join("telemetry");
+        fs::create_dir_all(&dir).expect("dir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = dir.join("session-dir.jsonl");
+
+        let sink = Arc::new(FileTelemetrySink::new(&path));
+        SessionTracer::new("session-dir", sink.clone()).record("turn_started", Map::new());
+        assert!(sink.flush(Duration::from_secs(5)));
+
+        let mode = fs::metadata(&dir).expect("dir").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A line cut short (a write error, or the process killed mid-write) must not swallow the
+    /// next record: it starts on a line of its own.
+    #[test]
+    fn a_partial_last_line_does_not_merge_with_the_next_record() {
+        let dir = temp_dir("partial");
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("session-partial.jsonl");
+        fs::write(&path, "{\"type\":\"session_trace\",\"sess").expect("partial line");
+
+        let sink = Arc::new(FileTelemetrySink::new(&path));
+        let tracer = SessionTracer::new("session-partial", sink.clone());
+        tracer.record("turn_started", Map::new());
+        tracer.record("turn_started", Map::new());
+        assert!(sink.flush(Duration::from_secs(5)));
+
+        let text = fs::read_to_string(&path).expect("file");
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!(lines[0], "{\"type\":\"session_trace\",\"sess");
+        for line in &lines[1..] {
+            let record: Value = serde_json::from_str(line).expect("a whole record per line");
+            assert_eq!(record["name"], "turn_started");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

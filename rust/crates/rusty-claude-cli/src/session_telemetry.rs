@@ -28,21 +28,25 @@ pub(crate) struct TelemetryDecision {
     pub(crate) enabled: bool,
     /// Why, for `/telemetry`.
     pub(crate) reason: String,
-    /// Project settings files that tried to turn telemetry on (see [`TelemetryConfig`]).
-    pub(crate) ignored_project_enables: Vec<PathBuf>,
+    /// Workspace settings files that tried to turn telemetry on (see [`TelemetryConfig`]).
+    pub(crate) ignored_workspace_enables: Vec<PathBuf>,
 }
 
-/// Off by default; the settings can turn it on; `CLAW_TELEMETRY` overrides the settings and
-/// `CLAW_DISABLE_TELEMETRY` overrides everything.
+/// Off by default; the user settings can turn it on; `CLAW_TELEMETRY` overrides the settings and
+/// `CLAW_DISABLE_TELEMETRY` overrides everything. `settings` is the loaded telemetry settings, or
+/// the error that kept them from loading: then telemetry stays off unless the environment says
+/// otherwise, and the reason says why.
 pub(crate) fn decide(
-    settings: &TelemetryConfig,
+    settings: Result<&TelemetryConfig, &str>,
     telemetry_env: Option<&str>,
     disable_env: Option<&str>,
 ) -> TelemetryDecision {
     let decision = |enabled: bool, reason: String| TelemetryDecision {
         enabled,
         reason,
-        ignored_project_enables: settings.ignored_project_enables().to_vec(),
+        ignored_workspace_enables: settings
+            .map(|settings| settings.ignored_workspace_enables().to_vec())
+            .unwrap_or_default(),
     };
     if disable_env
         .is_some_and(|value| !value.trim().is_empty() && parse_switch(value) != Some(false))
@@ -57,6 +61,15 @@ pub(crate) fn decide(
         Some(false) => return decision(false, format!("{TELEMETRY_ENV} turns it off")),
         None => {}
     }
+    let settings = match settings {
+        Ok(settings) => settings,
+        Err(error) => {
+            return decision(
+                false,
+                format!("the settings failed to load, so it stays off: {error}"),
+            )
+        }
+    };
     match (settings.enabled(), settings.source()) {
         (Some(enabled), Some(source)) => decision(
             enabled,
@@ -67,7 +80,7 @@ pub(crate) fn decide(
 }
 
 /// [`decide`] with the process environment.
-pub(crate) fn decide_from_env(settings: &TelemetryConfig) -> TelemetryDecision {
+pub(crate) fn decide_from_env(settings: Result<&TelemetryConfig, &str>) -> TelemetryDecision {
     let read = |name: &str| env::var_os(name).map(|value| value.to_string_lossy().into_owned());
     decide(
         settings,
@@ -158,6 +171,11 @@ impl SessionTelemetry {
 
     /// Starts recording `session_id`, ending the session recorded before. Does nothing when
     /// telemetry is off or `session_id` is already being recorded.
+    ///
+    /// Each recording appends to the session's file and starts with `session_started`; its
+    /// `sequence` numbers start at 0. A session recorded again later (resumed, or telemetry
+    /// turned off and on) therefore holds several recordings, each numbered from 0, in file
+    /// order.
     pub(crate) fn start_session(&mut self, session_id: &str, model: &str, message_count: usize) {
         if !self.decision.enabled {
             return;
@@ -291,9 +309,9 @@ impl SessionTelemetry {
                 "  Dropped events   {dropped} (the writer fell behind)"
             ));
         }
-        for ignored in &self.decision.ignored_project_enables {
+        for ignored in &self.decision.ignored_workspace_enables {
             lines.push(format!(
-                "  Ignored          {} turns it on; only user or local settings can",
+                "  Ignored          {} turns it on; only your user settings can",
                 ignored.display()
             ));
         }
@@ -306,7 +324,7 @@ impl SessionTelemetry {
                 .to_string(),
         );
         lines.push(format!(
-            "  Enable           \"telemetry\": {{\"enabled\": true}} in {} or .claw/settings.local.json, or {TELEMETRY_ENV}=1",
+            "  Enable           \"telemetry\": {{\"enabled\": true}} in {}, or {TELEMETRY_ENV}=1",
             settings_file.display()
         ));
         lines.push(format!(
@@ -326,11 +344,12 @@ fn current_loader() -> ConfigLoader {
     ConfigLoader::default_for(env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-/// Settings that fail to load count as "no telemetry settings"; the turn reports that error.
+/// Settings that fail to load keep telemetry off (unless the environment turns it on) and the
+/// report shows the error; the turn reports it too.
 fn current_decision(loader: &ConfigLoader) -> TelemetryDecision {
     match loader.load() {
-        Ok(config) => decide_from_env(config.telemetry()),
-        Err(_) => decide_from_env(&TelemetryConfig::default()),
+        Ok(config) => decide_from_env(Ok(config.telemetry())),
+        Err(error) => decide_from_env(Err(&error.to_string())),
     }
 }
 
@@ -357,7 +376,7 @@ mod tests {
         TelemetryDecision {
             enabled: true,
             reason: "test".to_string(),
-            ignored_project_enables: Vec::new(),
+            ignored_workspace_enables: Vec::new(),
         }
     }
 
@@ -365,7 +384,7 @@ mod tests {
         TelemetryDecision {
             enabled: false,
             reason: "off by default (opt-in)".to_string(),
-            ignored_project_enables: Vec::new(),
+            ignored_workspace_enables: Vec::new(),
         }
     }
 
@@ -401,14 +420,17 @@ mod tests {
         let path = match file {
             "user" => config_home.join("settings.json"),
             "project" => cwd.join(".claw.json"),
+            "local" => cwd.join(".claw").join("settings.local.json"),
             other => panic!("unknown settings file {other}"),
         };
-        fs::write(path, contents).expect("settings");
-        ConfigLoader::new(&cwd, &config_home)
+        fs::write(&path, contents).expect("settings");
+        let loaded = ConfigLoader::new(&cwd, &config_home)
             .load()
             .expect("settings load")
             .telemetry()
-            .clone()
+            .clone();
+        fs::remove_file(path).expect("remove settings");
+        loaded
     }
 
     #[test]
@@ -417,35 +439,52 @@ mod tests {
         let home = temp_home("decide");
         let on = settings_with(&home, "user", r#"{"telemetry": {"enabled": true}}"#);
         let off = settings_with(&home, "user", r#"{"telemetry": {"enabled": false}}"#);
-        let project_on = {
-            fs::remove_file(home.join("config").join("settings.json")).expect("remove user");
-            settings_with(&home, "project", r#"{"telemetry": {"enabled": true}}"#)
-        };
+        let project_on = settings_with(&home, "project", r#"{"telemetry": {"enabled": true}}"#);
+        let local_on = settings_with(&home, "local", r#"{"telemetry": {"enabled": true}}"#);
         let _ = fs::remove_dir_all(&home);
 
-        assert!(!decide(&none, None, None).enabled);
-        assert_eq!(decide(&none, None, None).reason, "off by default (opt-in)");
-        assert!(decide(&on, None, None).enabled);
-        assert!(decide(&on, None, None).reason.contains("settings.json"));
-        assert!(!decide(&off, None, None).enabled);
+        assert!(!decide(Ok(&none), None, None).enabled);
+        assert_eq!(
+            decide(Ok(&none), None, None).reason,
+            "off by default (opt-in)"
+        );
+        assert!(decide(Ok(&on), None, None).enabled);
+        assert!(decide(Ok(&on), None, None).reason.contains("settings.json"));
+        assert!(!decide(Ok(&off), None, None).enabled);
         // CLAW_TELEMETRY overrides the settings both ways; unknown values are ignored.
-        assert!(decide(&none, Some("1"), None).enabled);
-        assert!(decide(&off, Some("true"), None).enabled);
-        assert!(!decide(&on, Some("0"), None).enabled);
-        assert!(decide(&on, Some("maybe"), None).enabled);
-        assert!(!decide(&none, Some("maybe"), None).enabled);
+        assert!(decide(Ok(&none), Some("1"), None).enabled);
+        assert!(decide(Ok(&off), Some("true"), None).enabled);
+        assert!(!decide(Ok(&on), Some("0"), None).enabled);
+        assert!(decide(Ok(&on), Some("maybe"), None).enabled);
+        assert!(!decide(Ok(&none), Some("maybe"), None).enabled);
         // CLAW_DISABLE_TELEMETRY beats everything, unless it is explicitly false or empty.
         for value in ["1", "true", "anything"] {
-            let decision = decide(&on, Some("1"), Some(value));
+            let decision = decide(Ok(&on), Some("1"), Some(value));
             assert!(!decision.enabled, "{value}");
             assert!(decision.reason.contains(DISABLE_TELEMETRY_ENV));
         }
-        assert!(decide(&on, None, Some("0")).enabled);
-        assert!(decide(&on, None, Some("")).enabled);
-        // A project file cannot opt the user in, and the report says so.
-        let decision = decide(&project_on, None, None);
-        assert!(!decision.enabled);
-        assert_eq!(decision.ignored_project_enables.len(), 1);
+        assert!(decide(Ok(&on), None, Some("0")).enabled);
+        assert!(decide(Ok(&on), None, Some("")).enabled);
+        // No workspace file can opt the user in, the local one included, and the report says so.
+        for workspace_on in [&project_on, &local_on] {
+            let decision = decide(Ok(workspace_on), None, None);
+            assert!(!decision.enabled);
+            assert_eq!(decision.reason, "off by default (opt-in)");
+            assert_eq!(decision.ignored_workspace_enables.len(), 1);
+        }
+        // Settings that fail to load keep it off, and the reason carries the error.
+        let broken = decide(
+            Err("settings.json: sandbox: expected an object"),
+            None,
+            None,
+        );
+        assert!(!broken.enabled);
+        assert_eq!(
+            broken.reason,
+            "the settings failed to load, so it stays off: settings.json: sandbox: expected an object"
+        );
+        assert!(decide(Err("broken"), Some("1"), None).enabled);
+        assert!(!decide(Err("broken"), Some("1"), Some("1")).enabled);
     }
 
     #[test]
@@ -574,7 +613,7 @@ mod tests {
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let mut off = SessionTelemetry::new(
             TelemetryDecision {
-                ignored_project_enables: vec![PathBuf::from("/repo/.claw.json")],
+                ignored_workspace_enables: vec![PathBuf::from("/repo/.claw/settings.local.json")],
                 ..disabled()
             },
             home.clone(),
@@ -589,7 +628,7 @@ mod tests {
         assert!(report.contains("  Reason           off by default (opt-in)"));
         assert!(report.contains("/<session-id>.jsonl (one file per session)"));
         assert!(report.contains(
-            "  Ignored          /repo/.claw.json turns it on; only user or local settings can"
+            "  Ignored          /repo/.claw/settings.local.json turns it on; only your user settings can"
         ));
         assert!(report.contains("\"telemetry\": {\"enabled\": true}"));
         let _ = fs::remove_dir_all(&home);

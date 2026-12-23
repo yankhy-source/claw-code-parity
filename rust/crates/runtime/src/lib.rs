@@ -54,7 +54,7 @@ pub use config::{
 pub use conversation::{
     auto_compaction_threshold_from_env, ApiClient, ApiRequest, AssistantEvent, AutoCompactionEvent,
     ConversationRuntime, PromptCacheEvent, RuntimeError, StaticToolExecutor, ToolError,
-    ToolExecutor, TurnSummary,
+    ToolExecutor, TurnSummary, UNKNOWN_TOOL_NAME,
 };
 pub use file_ops::{
     edit_file, edit_file_in_workspace, glob_search, grep_search, is_path_within_workspace,

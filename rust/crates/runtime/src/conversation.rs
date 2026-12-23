@@ -55,7 +55,17 @@ pub trait ApiClient {
 
 pub trait ToolExecutor {
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError>;
+
+    /// Whether `tool_name` names a tool this executor has. The name in a tool use comes from the
+    /// model and can be anything (a path, a token), so the session trace records it only when
+    /// this is `true` and writes [`UNKNOWN_TOOL_NAME`] otherwise. The default knows no tool.
+    fn is_known_tool(&self, _tool_name: &str) -> bool {
+        false
+    }
 }
+
+/// Recorded in the session trace in place of a tool name the executor does not know.
+pub const UNKNOWN_TOOL_NAME: &str = "unknown";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolError {
@@ -712,6 +722,16 @@ where
         session_tracer.record("assistant_iteration_completed", attributes);
     }
 
+    /// The name the trace records for `tool_name`: itself for a tool the executor has,
+    /// [`UNKNOWN_TOOL_NAME`] for a name the model made up.
+    fn traced_tool_name(&self, tool_name: &str) -> Value {
+        Value::from(if self.tool_executor.is_known_tool(tool_name) {
+            tool_name
+        } else {
+            UNKNOWN_TOOL_NAME
+        })
+    }
+
     fn record_tool_started(&self, iteration: usize, tool_name: &str) {
         let Some(session_tracer) = &self.session_tracer else {
             return;
@@ -719,10 +739,7 @@ where
 
         let mut attributes = Map::new();
         attributes.insert("iteration".to_string(), Value::from(iteration as u64));
-        attributes.insert(
-            "tool_name".to_string(),
-            Value::String(tool_name.to_string()),
-        );
+        attributes.insert("tool_name".to_string(), self.traced_tool_name(tool_name));
         session_tracer.record("tool_execution_started", attributes);
     }
 
@@ -750,7 +767,7 @@ where
 
         let mut attributes = Map::new();
         attributes.insert("iteration".to_string(), Value::from(iteration as u64));
-        attributes.insert("tool_name".to_string(), Value::String(tool_name.clone()));
+        attributes.insert("tool_name".to_string(), self.traced_tool_name(tool_name));
         attributes.insert("outcome".to_string(), Value::from(outcome));
         attributes.insert("is_error".to_string(), Value::Bool(*is_error));
         if let Some(duration) = duration {
@@ -1024,6 +1041,10 @@ impl ToolExecutor for StaticToolExecutor {
         self.handlers
             .get_mut(tool_name)
             .ok_or_else(|| ToolError::new(format!("unknown tool: {tool_name}")))?(input)
+    }
+
+    fn is_known_tool(&self, tool_name: &str) -> bool {
+        self.handlers.contains_key(tool_name)
     }
 }
 
@@ -1657,6 +1678,86 @@ mod tests {
             "\"error_kind\":\"api_request\"",
         ] {
             assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+    }
+
+    /// The tool names in a response come from the model, which may make one up (or be led to,
+    /// by a prompt injection): only names of tools the executor has reach the trace.
+    #[test]
+    fn made_up_tool_names_are_traced_as_unknown() {
+        const MADE_UP: &[&str] = &[
+            "ghp_abcdefghijklmnop0123456789",
+            "AKIAIOSFODNN7EXAMPLE",
+            "/home/alice/acme/secret.txt",
+        ];
+        struct MadeUpToolsApi {
+            calls: usize,
+        }
+        impl ApiClient for MadeUpToolsApi {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                if self.calls > 1 {
+                    return Ok(vec![
+                        AssistantEvent::TextDelta("done".to_string()),
+                        AssistantEvent::MessageStop,
+                    ]);
+                }
+                let mut events = MADE_UP
+                    .iter()
+                    .chain(std::iter::once(&"add"))
+                    .enumerate()
+                    .map(|(index, name)| AssistantEvent::ToolUse {
+                        id: format!("tool-{index}"),
+                        name: (*name).to_string(),
+                        input: "{}".to_string(),
+                    })
+                    .collect::<Vec<_>>();
+                events.push(AssistantEvent::MessageStop);
+                Ok(events)
+            }
+        }
+
+        for mode in [PermissionMode::DangerFullAccess, PermissionMode::ReadOnly] {
+            let sink = Arc::new(MemoryTelemetrySink::default());
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                MadeUpToolsApi { calls: 0 },
+                StaticToolExecutor::new().register("add", |_input| Ok("4".to_string())),
+                PermissionPolicy::new(mode).with_tool_requirement("add", PermissionMode::ReadOnly),
+                vec!["system".to_string()],
+            )
+            .with_session_tracer(SessionTracer::new("session-made-up", sink.clone()));
+
+            runtime
+                .run_turn("hi", None)
+                .expect("the turn should finish");
+
+            let records = trace_records(&sink);
+            let traced = |event: &str| {
+                records
+                    .iter()
+                    .filter(|record| record.name == event)
+                    .map(|record| record.attributes["tool_name"].as_str().expect("name"))
+                    .collect::<Vec<_>>()
+            };
+            // Allowed, the made-up tools run (and fail as unknown); denied, they do not start.
+            let started = match mode {
+                PermissionMode::ReadOnly => vec!["add"],
+                _ => vec!["unknown", "unknown", "unknown", "add"],
+            };
+            assert_eq!(traced("tool_execution_started"), started, "{mode:?}");
+            assert_eq!(
+                traced("tool_execution_finished"),
+                ["unknown", "unknown", "unknown", "add"],
+                "{mode:?}"
+            );
+            let trace = format!("{records:?}");
+            for name in MADE_UP {
+                assert!(!trace.contains(name), "{name} reached the trace: {trace}");
+            }
         }
     }
 
