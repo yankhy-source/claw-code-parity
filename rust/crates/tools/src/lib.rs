@@ -894,6 +894,21 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
+            name: "WorkerObserveCompletion",
+            description: "Report how a worker's session ended so the control plane can classify it: finish_reason \"error\", or \"unknown\" with zero output tokens, marks the worker failed with a provider error; anything else marks it finished.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "worker_id": { "type": "string" },
+                    "finish_reason": { "type": "string" },
+                    "tokens_output": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["worker_id", "finish_reason", "tokens_output"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
             name: "WorkerResolveTrust",
             description: "Resolve a detected trust prompt so worker boot can continue.",
             input_schema: json!({
@@ -1223,6 +1238,8 @@ fn execute_tool_with_enforcer(
         "WorkerCreate" => from_value::<WorkerCreateInput>(input).and_then(run_worker_create),
         "WorkerGet" => from_value::<WorkerIdInput>(input).and_then(run_worker_get),
         "WorkerObserve" => from_value::<WorkerObserveInput>(input).and_then(run_worker_observe),
+        "WorkerObserveCompletion" => from_value::<WorkerObserveCompletionInput>(input)
+            .and_then(run_worker_observe_completion),
         "WorkerResolveTrust" => {
             from_value::<WorkerIdInput>(input).and_then(run_worker_resolve_trust)
         }
@@ -1556,6 +1573,16 @@ fn run_worker_get(input: WorkerIdInput) -> Result<String, String> {
 #[allow(clippy::needless_pass_by_value)]
 fn run_worker_observe(input: WorkerObserveInput) -> Result<String, String> {
     let worker = global_worker_registry().observe(&input.worker_id, &input.screen_text)?;
+    to_pretty_json(worker)
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn run_worker_observe_completion(input: WorkerObserveCompletionInput) -> Result<String, String> {
+    let worker = global_worker_registry().observe_completion(
+        &input.worker_id,
+        &input.finish_reason,
+        input.tokens_output,
+    )?;
     to_pretty_json(worker)
 }
 
@@ -2205,6 +2232,13 @@ struct WorkerIdInput {
 struct WorkerObserveInput {
     worker_id: String,
     screen_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerObserveCompletionInput {
+    worker_id: String,
+    finish_reason: String,
+    tokens_output: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5383,6 +5417,69 @@ mod tests {
         let replayed_output: serde_json::Value = serde_json::from_str(&replayed).expect("json");
         assert_eq!(replayed_output["status"], "prompt_accepted");
         assert_eq!(replayed_output["prompt_delivery_attempts"], 2);
+    }
+
+    #[test]
+    fn worker_observe_completion_tool_classifies_provider_failures() {
+        let names = mvp_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"WorkerObserveCompletion"));
+
+        let start_worker = |cwd: &str| {
+            let created: serde_json::Value = serde_json::from_str(
+                &execute_tool("WorkerCreate", &json!({ "cwd": cwd }))
+                    .expect("WorkerCreate should succeed"),
+            )
+            .expect("json");
+            let worker_id = created["worker_id"]
+                .as_str()
+                .expect("worker id")
+                .to_string();
+            execute_tool(
+                "WorkerObserve",
+                &json!({ "worker_id": worker_id, "screen_text": "Ready for input\n>" }),
+            )
+            .expect("worker should become ready");
+            execute_tool(
+                "WorkerSendPrompt",
+                &json!({ "worker_id": worker_id, "prompt": "Run the suite" }),
+            )
+            .expect("prompt send should succeed");
+            worker_id
+        };
+
+        let degraded = start_worker("/tmp/repo/worker-degraded");
+        let failed: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "WorkerObserveCompletion",
+                &json!({ "worker_id": degraded, "finish_reason": "unknown", "tokens_output": 0 }),
+            )
+            .expect("WorkerObserveCompletion should succeed"),
+        )
+        .expect("json");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["last_error"]["kind"], "provider");
+
+        let healthy = start_worker("/tmp/repo/worker-healthy");
+        let finished: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "WorkerObserveCompletion",
+                &json!({ "worker_id": healthy, "finish_reason": "stop", "tokens_output": 42 }),
+            )
+            .expect("WorkerObserveCompletion should succeed"),
+        )
+        .expect("json");
+        assert_eq!(finished["status"], "finished");
+        assert!(finished["last_error"].is_null());
+
+        let missing = execute_tool(
+            "WorkerObserveCompletion",
+            &json!({ "worker_id": "worker_missing", "finish_reason": "stop", "tokens_output": 1 }),
+        )
+        .expect_err("unknown worker should fail");
+        assert!(missing.contains("worker not found"));
     }
 
     #[test]
