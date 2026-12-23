@@ -1766,9 +1766,11 @@ fn run_mcp_auth(input: McpAuthInput) -> Result<String, String> {
             "resource_count": state.resources.len()
         })),
         None => Err(format!(
-            "McpAuth cannot authenticate `{}`: claw has no interactive MCP OAuth flow. Stdio \
-             servers need no authentication; for remote servers set `headers` or \
-             `headersHelper` in the server's `mcpServers` entry. {MCP_BRIDGE_HINT}",
+            "McpAuth cannot authenticate `{}`: claw has no interactive MCP OAuth flow, and it \
+             only starts stdio MCP servers; remote transports (`sse`, `http`, `ws`, \
+             `claudeai-proxy`) are not supported yet, so their `headers`, `headersHelper` and \
+             `oauth` settings are not used. A stdio server takes credentials through the `env` \
+             of its `mcpServers` entry. {MCP_BRIDGE_HINT}",
             input.server
         )),
     }
@@ -7238,6 +7240,13 @@ printf 'pwsh:%s' "$1"
                 "{tool} {input}: expected `{expected}` in error: {error}"
             );
         }
+
+        // McpAuth must not send the user to settings that do nothing: remote transports (and
+        // with them `headers` / `headersHelper`) are not supported by the server manager.
+        let error = execute_tool("McpAuth", &json!({"server": "alpha"}))
+            .expect_err("McpAuth must fail when unwired");
+        assert!(error.contains("not supported"), "{error}");
+        assert!(!error.contains("set `headers`"), "{error}");
     }
 
     struct TestServer {
