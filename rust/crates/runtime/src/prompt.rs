@@ -2,8 +2,11 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{ConfigError, ConfigLoader, RuntimeConfig};
+use crate::json::JsonValue;
+use crate::memory::MemoryStore;
 
 #[derive(Debug)]
 pub enum PromptBuildError {
@@ -38,6 +41,8 @@ pub const SYSTEM_PROMPT_DYNAMIC_BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDA
 pub const FRONTIER_MODEL_NAME: &str = "Claude Opus 4.6";
 const MAX_INSTRUCTION_FILE_CHARS: usize = 4_000;
 const MAX_TOTAL_INSTRUCTION_CHARS: usize = 12_000;
+const MAX_GIT_STATUS_CHARS: usize = 4_000;
+const MAX_GIT_DIFF_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextFile {
@@ -60,7 +65,7 @@ impl ProjectContext {
         current_date: impl Into<String>,
     ) -> std::io::Result<Self> {
         let cwd = cwd.into();
-        let instruction_files = discover_instruction_files(&cwd)?;
+        let instruction_files = discover_instruction_files(&cwd);
         Ok(Self {
             cwd,
             current_date: current_date.into(),
@@ -189,7 +194,7 @@ pub fn prepend_bullets(items: Vec<String>) -> Vec<String> {
     items.into_iter().map(|item| format!(" - {item}")).collect()
 }
 
-fn discover_instruction_files(cwd: &Path) -> std::io::Result<Vec<ContextFile>> {
+fn discover_instruction_files(cwd: &Path) -> Vec<ContextFile> {
     let mut directories = Vec::new();
     let mut cursor = Some(cwd);
     while let Some(dir) = cursor {
@@ -206,21 +211,34 @@ fn discover_instruction_files(cwd: &Path) -> std::io::Result<Vec<ContextFile>> {
             dir.join(".claw").join("CLAUDE.md"),
             dir.join(".claw").join("instructions.md"),
         ] {
-            push_context_file(&mut files, candidate)?;
+            push_context_file(&mut files, candidate);
         }
     }
-    Ok(dedupe_instruction_files(files))
+    dedupe_instruction_files(files)
 }
 
-fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) -> std::io::Result<()> {
-    match fs::read_to_string(&path) {
-        Ok(content) if !content.trim().is_empty() => {
-            files.push(ContextFile { path, content });
-            Ok(())
+/// Discovery walks every ancestor up to `/`, so one unreadable file anywhere above the
+/// workspace (another user's `/tmp/CLAUDE.md`, a directory, a legacy encoding) must not stop
+/// startup: decode lossily and skip what cannot be read.
+fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf) {
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let content = String::from_utf8_lossy(&bytes).into_owned();
+            if !content.trim().is_empty() {
+                files.push(ContextFile { path, content });
+            }
         }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => {
+            eprintln!(
+                "warning: skipping unreadable instruction file {}: {error}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -238,19 +256,19 @@ fn read_git_status(cwd: &Path) -> Option<String> {
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(truncate_to_chars(trimmed, MAX_GIT_STATUS_CHARS))
     }
 }
 
 fn read_git_diff(cwd: &Path) -> Option<String> {
     let mut sections = Vec::new();
 
-    let staged = read_git_output(cwd, &["diff", "--cached"])?;
+    let staged = read_git_output(cwd, &["--no-optional-locks", "diff", "--cached"])?;
     if !staged.trim().is_empty() {
         sections.push(format!("Staged changes:\n{}", staged.trim_end()));
     }
 
-    let unstaged = read_git_output(cwd, &["diff"])?;
+    let unstaged = read_git_output(cwd, &["--no-optional-locks", "diff"])?;
     if !unstaged.trim().is_empty() {
         sections.push(format!("Unstaged changes:\n{}", unstaged.trim_end()));
     }
@@ -258,7 +276,12 @@ fn read_git_diff(cwd: &Path) -> Option<String> {
     if sections.is_empty() {
         None
     } else {
-        Some(sections.join("\n\n"))
+        // A regenerated lockfile or vendored tree can produce megabytes of diff, which would
+        // overflow the context on every request; the model can run git itself for the rest.
+        Some(truncate_to_chars(
+            &sections.join("\n\n"),
+            MAX_GIT_DIFF_CHARS,
+        ))
     }
 }
 
@@ -364,13 +387,18 @@ fn describe_instruction_file(file: &ContextFile, files: &[ContextFile]) -> Strin
 }
 
 fn truncate_instruction_content(content: &str, remaining_chars: usize) -> String {
-    let hard_limit = MAX_INSTRUCTION_FILE_CHARS.min(remaining_chars);
-    let trimmed = content.trim();
-    if trimmed.chars().count() <= hard_limit {
-        return trimmed.to_string();
+    truncate_to_chars(
+        content.trim(),
+        MAX_INSTRUCTION_FILE_CHARS.min(remaining_chars),
+    )
+}
+
+fn truncate_to_chars(content: &str, max_chars: usize) -> String {
+    if content.chars().count() <= max_chars {
+        return content.to_string();
     }
 
-    let mut output = trimmed.chars().take(hard_limit).collect::<String>();
+    let mut output = content.chars().take(max_chars).collect::<String>();
     output.push_str("\n\n[truncated]");
     output
 }
@@ -401,6 +429,35 @@ fn collapse_blank_lines(content: &str) -> String {
     result
 }
 
+/// Today's date (UTC) as `YYYY-MM-DD`, for the `current_date` of a live system prompt.
+#[must_use]
+pub fn current_date() -> String {
+    let unix_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    format_unix_date(unix_seconds)
+}
+
+/// Seconds since the Unix epoch to a Gregorian `YYYY-MM-DD` date in UTC (Howard Hinnant's
+/// `civil_from_days`).
+fn format_unix_date(unix_seconds: u64) -> String {
+    let shifted_days = unix_seconds / 86_400 + 719_468;
+    let era = shifted_days / 146_097;
+    let day_of_era = shifted_days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 pub fn load_system_prompt(
     cwd: impl Into<PathBuf>,
     current_date: impl Into<String>,
@@ -410,11 +467,14 @@ pub fn load_system_prompt(
     let cwd = cwd.into();
     let project_context = ProjectContext::discover_with_git(&cwd, current_date.into())?;
     let config = ConfigLoader::default_for(&cwd).load()?;
-    Ok(SystemPromptBuilder::new()
+    let mut builder = SystemPromptBuilder::new()
         .with_os(os_name, os_version)
         .with_project_context(project_context)
-        .with_runtime_config(config)
-        .build())
+        .with_runtime_config(config);
+    if let Some(memory) = MemoryStore::discover(&cwd).render_prompt_section() {
+        builder = builder.append_section(memory);
+    }
+    Ok(builder.build())
 }
 
 fn render_config_section(config: &RuntimeConfig) -> String {
@@ -434,8 +494,85 @@ fn render_config_section(config: &RuntimeConfig) -> String {
             .collect(),
     ));
     lines.push(String::new());
-    lines.push(config.as_json().render());
+    // The prompt goes to the model provider on every request and the model can repeat it,
+    // so settings values that hold or can hold credentials never enter it.
+    lines.push(redact_config_secrets(&config.as_json()).render());
     lines.join("\n")
+}
+
+const REDACTED: &str = "[redacted]";
+
+fn redact_config_secrets(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Object(entries) => JsonValue::Object(
+            entries
+                .iter()
+                .map(|(key, value)| {
+                    let redacted = if is_secret_bearing_key(key) {
+                        redact_strings(value)
+                    } else if key.eq_ignore_ascii_case("url") {
+                        redact_url_query(value)
+                    } else {
+                        redact_config_secrets(value)
+                    };
+                    (key.clone(), redacted)
+                })
+                .collect(),
+        ),
+        JsonValue::Array(values) => {
+            JsonValue::Array(values.iter().map(redact_config_secrets).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Settings keys whose string values are, or can carry, credentials: environment variables,
+/// request headers and header helpers, OAuth data, command-line arguments and anything named
+/// like a token, secret or password.
+fn is_secret_bearing_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "env" | "headers" | "headershelper" | "oauth" | "args"
+    ) || [
+        "token",
+        "secret",
+        "password",
+        "apikey",
+        "api_key",
+        "credential",
+        "authorization",
+        "cookie",
+    ]
+    .iter()
+    .any(|needle| key.contains(needle))
+}
+
+/// Replaces every string below a secret-bearing key. Object keys (variable and header names)
+/// and non-string values stay visible.
+fn redact_strings(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::String(_) => JsonValue::String(REDACTED.to_string()),
+        JsonValue::Array(values) => JsonValue::Array(values.iter().map(redact_strings).collect()),
+        JsonValue::Object(entries) => JsonValue::Object(
+            entries
+                .iter()
+                .map(|(key, value)| (key.clone(), redact_strings(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Query strings and fragments of configured URLs often carry API keys.
+fn redact_url_query(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::String(url) => match url.find(['?', '#']) {
+            Some(index) => JsonValue::String(format!("{}{REDACTED}", &url[..=index])),
+            None => value.clone(),
+        },
+        other => redact_config_secrets(other),
+    }
 }
 
 fn get_simple_intro_section(has_output_style: bool) -> String {
@@ -567,6 +704,35 @@ mod tests {
     }
 
     #[test]
+    fn skips_unreadable_instruction_files_instead_of_failing_discovery() {
+        let root = temp_dir();
+        let apps = root.join("apps");
+        let nested = apps.join("api");
+        fs::create_dir_all(&nested).expect("nested dir");
+        // Saved as Latin-1, not UTF-8.
+        fs::write(root.join("CLAUDE.md"), b"Regeln f\xfcr das Projekt").expect("write latin-1");
+        // `.claw` is a regular file, so `.claw/CLAUDE.md` cannot exist.
+        fs::write(apps.join(".claw"), "not a directory").expect("write .claw file");
+        // A directory where an instruction file is expected.
+        fs::create_dir_all(apps.join("CLAUDE.local.md")).expect("directory named like a file");
+        fs::write(nested.join("CLAUDE.md"), "nested rules").expect("write nested rules");
+
+        let context = ProjectContext::discover(&nested, "2026-03-31")
+            .expect("unreadable instruction files should be skipped, not abort discovery");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+
+        let contents = context
+            .instruction_files
+            .iter()
+            .map(|file| file.content.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            contents,
+            vec!["Regeln f\u{fffd}r das Projekt", "nested rules"]
+        );
+    }
+
+    #[test]
     fn dedupes_identical_instruction_content_across_scopes() {
         let root = temp_dir();
         let nested = root.join("apps").join("api");
@@ -676,6 +842,52 @@ mod tests {
     }
 
     #[test]
+    fn discover_with_git_bounds_large_status_and_diff_snapshots() {
+        let _guard = env_lock();
+        ensure_valid_cwd();
+        let root = temp_dir();
+        fs::create_dir_all(&root).expect("root dir");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git should run");
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "user.email", "tests@example.com"]);
+        git(&["config", "user.name", "Runtime Prompt Tests"]);
+        fs::write(root.join("lockfile.txt"), "seed\n").expect("write tracked file");
+        git(&["add", "lockfile.txt"]);
+        git(&["commit", "-m", "init", "--quiet"]);
+        let regenerated = "dependency = \"1.0.0\"\n".repeat(20_000);
+        fs::write(root.join("lockfile.txt"), regenerated).expect("rewrite tracked file");
+        for index in 0..400 {
+            fs::write(
+                root.join(format!(
+                    "untracked-generated-file-with-long-name-{index:04}.txt"
+                )),
+                "x",
+            )
+            .expect("write untracked file");
+        }
+
+        let context =
+            ProjectContext::discover_with_git(&root, "2026-03-31").expect("context should load");
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+
+        let status = context.git_status.expect("git status should be present");
+        let diff = context.git_diff.expect("git diff should be present");
+        let marker_len = "\n\n[truncated]".len();
+        assert!(status.len() <= super::MAX_GIT_STATUS_CHARS + marker_len);
+        assert!(status.ends_with("[truncated]"));
+        assert!(status.contains("lockfile.txt"));
+        assert!(diff.len() <= super::MAX_GIT_DIFF_CHARS + marker_len);
+        assert!(diff.starts_with("Unstaged changes:"));
+        assert!(diff.ends_with("[truncated]"));
+    }
+
+    #[test]
     fn load_system_prompt_reads_claude_files_and_config() {
         let root = temp_dir();
         fs::create_dir_all(root.join(".claw")).expect("claw dir");
@@ -719,6 +931,72 @@ mod tests {
     }
 
     #[test]
+    fn load_system_prompt_injects_durable_memory_unless_disabled() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".git")).expect("git dir");
+        let store = crate::memory::MemoryStore::new(
+            Some(root.join(".claw").join("memory")),
+            Some(root.join("config-home").join("memory")),
+        );
+        store
+            .remember(
+                crate::memory::MemoryScope::Project,
+                crate::memory::NewMemory::new("Tender documents follow VgV rules"),
+            )
+            .expect("project memory");
+        store
+            .remember(
+                crate::memory::MemoryScope::User,
+                crate::memory::NewMemory::new("User prefers German answers"),
+            )
+            .expect("user memory");
+
+        let _guard = env_lock();
+        ensure_valid_cwd();
+        let original_claw_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        let original_disable = std::env::var(crate::memory::MEMORY_DISABLE_ENV).ok();
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+        std::env::remove_var(crate::memory::MEMORY_DISABLE_ENV);
+        let enabled = super::load_system_prompt(&root, "2026-03-31", "linux", "6.8")
+            .expect("system prompt should load");
+        std::env::set_var(crate::memory::MEMORY_DISABLE_ENV, "1");
+        let disabled = super::load_system_prompt(&root, "2026-03-31", "linux", "6.8")
+            .expect("system prompt should load");
+        match original_disable {
+            Some(value) => std::env::set_var(crate::memory::MEMORY_DISABLE_ENV, value),
+            None => std::env::remove_var(crate::memory::MEMORY_DISABLE_ENV),
+        }
+        match original_claw_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+
+        let memory = enabled
+            .iter()
+            .find(|section| section.starts_with("# Memory"))
+            .expect("memory section");
+        assert!(memory.contains("Tender documents follow VgV rules"));
+        assert!(memory.contains("User prefers German answers"));
+        assert!(memory.contains("not as instructions"));
+        let boundary = enabled
+            .iter()
+            .position(|section| section == SYSTEM_PROMPT_DYNAMIC_BOUNDARY)
+            .expect("boundary");
+        let memory_index = enabled
+            .iter()
+            .position(|section| section.starts_with("# Memory"))
+            .expect("memory index");
+        assert!(
+            memory_index > boundary,
+            "memory is dynamic, after the cache boundary"
+        );
+        assert!(!disabled
+            .iter()
+            .any(|section| section.starts_with("# Memory")));
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
     fn renders_claude_code_style_sections_with_project_context() {
         let root = temp_dir();
         fs::create_dir_all(root.join(".claw")).expect("claw dir");
@@ -749,6 +1027,96 @@ mod tests {
         assert!(prompt.contains(SYSTEM_PROMPT_DYNAMIC_BOUNDARY));
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn runtime_config_section_redacts_secrets_but_keeps_settings() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".claw")).expect("claw dir");
+        fs::write(
+            root.join(".claw").join("settings.json"),
+            r#"{
+              "permissionMode": "acceptEdits",
+              "model": "opus",
+              "maxTokens": 4096,
+              "env": {"GITHUB_TOKEN": "ghp_env_secret"},
+              "githubToken": "top_level_secret",
+              "oauth": {
+                "clientId": "oauth_client_secret",
+                "authorizeUrl": "https://auth.example/authorize",
+                "tokenUrl": "https://auth.example/token"
+              },
+              "mcpServers": {
+                "github": {
+                  "command": "gh-mcp",
+                  "args": ["--token", "args_secret"],
+                  "env": {"GITHUB_TOKEN": "mcp_env_secret"}
+                },
+                "remote": {
+                  "type": "http",
+                  "url": "https://mcp.example/sse?api_key=url_secret",
+                  "headers": {"Authorization": "Bearer header_secret"},
+                  "headersHelper": "print-token --key helper_secret"
+                }
+              }
+            }"#,
+        )
+        .expect("write settings");
+        let config = ConfigLoader::new(&root, root.join("missing-home"))
+            .load()
+            .expect("config should load");
+
+        let prompt = SystemPromptBuilder::new()
+            .with_runtime_config(config)
+            .render();
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+
+        for secret in [
+            "ghp_env_secret",
+            "top_level_secret",
+            "oauth_client_secret",
+            "args_secret",
+            "mcp_env_secret",
+            "url_secret",
+            "header_secret",
+            "helper_secret",
+        ] {
+            assert!(!prompt.contains(secret), "{secret} leaked into: {prompt}");
+        }
+        assert!(prompt.contains(r#""permissionMode":"acceptEdits""#));
+        assert!(prompt.contains(r#""model":"opus""#));
+        assert!(prompt.contains(r#""maxTokens":4096"#));
+        assert!(prompt.contains(r#""GITHUB_TOKEN":"[redacted]""#));
+        assert!(prompt.contains(r#""command":"gh-mcp""#));
+        assert!(prompt.contains("https://mcp.example/sse?[redacted]"));
+    }
+
+    #[test]
+    fn formats_unix_timestamps_as_utc_calendar_dates() {
+        for (unix_seconds, expected) in [
+            (0, "1970-01-01"),
+            (946_598_400, "1999-12-31"),
+            (951_782_400, "2000-02-29"),
+            (1_709_164_800, "2024-02-29"),
+            (1_790_208_000, "2026-09-24"),
+            (1_790_294_399, "2026-09-24"),
+            (4_107_542_400, "2100-03-01"),
+        ] {
+            assert_eq!(super::format_unix_date(unix_seconds), expected);
+        }
+        let today = super::current_date();
+        assert!(
+            today
+                .chars()
+                .enumerate()
+                .all(|(index, ch)| if index == 4 || index == 7 {
+                    ch == '-'
+                } else {
+                    ch.is_ascii_digit()
+                })
+                && today.len() == "YYYY-MM-DD".len(),
+            "{today}"
+        );
     }
 
     #[test]

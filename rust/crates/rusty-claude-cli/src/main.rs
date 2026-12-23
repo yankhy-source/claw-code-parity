@@ -6,11 +6,13 @@
     clippy::unnecessary_wraps,
     clippy::unused_self
 )]
+mod cron_cmd;
 mod init;
 mod input;
 mod render;
+mod session_telemetry;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -24,9 +26,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use api::{
-    resolve_startup_auth_source, AnthropicClient, AuthSource, ContentBlockDelta, InputContentBlock,
-    InputMessage, MessageRequest, MessageResponse, OutputContentBlock, PromptCache,
-    StreamEvent as ApiStreamEvent, ToolChoice, ToolDefinition, ToolResultContentBlock,
+    detect_provider_kind, resolve_startup_auth_source, AnthropicClient, AuthSource,
+    ContentBlockDelta, InputContentBlock, InputMessage, MessageRequest, MessageResponse,
+    OutputContentBlock, PromptCache, ProviderClient, ProviderKind, StreamEvent as ApiStreamEvent,
+    ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
 
 use commands::{
@@ -37,19 +40,21 @@ use commands::{
 use compat_harness::{extract_manifest, UpstreamPaths};
 use init::initialize_repo;
 use plugins::{PluginHooks, PluginManager, PluginManagerConfig, PluginRegistry};
-use render::{MarkdownStreamState, Spinner, TerminalRenderer};
+use render::{MarkdownStreamState, Spinner, SpinnerClearingWriter, TerminalRenderer};
 use runtime::{
-    clear_oauth_credentials, format_usd, generate_pkce_pair, generate_state, load_system_prompt,
-    parse_oauth_callback_request_target, pricing_for_model, resolve_sandbox_status,
-    save_oauth_credentials, ApiClient, ApiRequest, AssistantEvent, CompactionConfig, ConfigLoader,
-    ConfigSource, ContentBlock, ConversationMessage, ConversationRuntime, McpServerManager,
-    McpTool, MessageRole, ModelPricing, OAuthAuthorizationRequest, OAuthConfig,
+    clear_oauth_credentials, current_date, format_usd, generate_pkce_pair, generate_state,
+    load_system_prompt, parse_oauth_callback_request_target, pricing_for_model,
+    resolve_sandbox_status, save_oauth_credentials, ApiClient, ApiRequest, AssistantEvent,
+    CompactionConfig, ConfigLoader, ConfigSource, ContentBlock, ConversationMessage,
+    ConversationRuntime, McpServerManager, McpTool, MemoryEntry, MemoryScope, MemoryStore,
+    MessageRole, ModelPricing, NewMemory, OAuthAuthorizationRequest, OAuthConfig,
     OAuthTokenExchangeRequest, PermissionMode, PermissionPolicy, ProjectContext, PromptCacheEvent,
-    ResolvedPermissionMode, RuntimeError, Session, TokenUsage, ToolError, ToolExecutor,
-    UsageTracker,
+    RememberOutcome, ResolvedPermissionMode, RuntimeError, Session, TokenUsage, ToolError,
+    ToolExecutor, UsageTracker,
 };
 use serde::Deserialize;
 use serde_json::json;
+use session_telemetry::SessionTelemetry;
 use tools::{GlobalToolRegistry, RuntimeToolDefinition, ToolSearchOutput};
 
 const DEFAULT_MODEL: &str = "claude-opus-4-6";
@@ -60,7 +65,8 @@ fn max_tokens_for_model(model: &str) -> u32 {
         64_000
     }
 }
-const DEFAULT_DATE: &str = "2026-03-31";
+/// Shown as the build date by `claw --version`; prompts use `current_date()` instead.
+const BUILD_DATE: &str = "2026-03-31";
 const DEFAULT_OAUTH_CALLBACK_PORT: u16 = 4545;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_TARGET: Option<&str> = option_env!("TARGET");
@@ -90,6 +96,10 @@ type AllowedToolSet = BTreeSet<String>;
 
 fn main() {
     if let Err(error) = run() {
+        if is_turn_cancelled(error.as_ref()) {
+            eprintln!("{error}");
+            std::process::exit(130);
+        }
         let message = error.to_string();
         if message.contains("`claw --help`") {
             eprintln!("error: {message}");
@@ -123,6 +133,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             permission_mode,
         } => print_status_snapshot(&model, permission_mode)?,
         CliAction::Sandbox => print_sandbox_status_snapshot()?,
+        CliAction::Telemetry => print_telemetry_status(),
         CliAction::Prompt {
             prompt,
             model,
@@ -134,6 +145,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         CliAction::Login => run_login()?,
         CliAction::Logout => run_logout()?,
         CliAction::Init => run_init()?,
+        CliAction::Cron { command, options } => cron_cmd::run_cron_command(command, &options)?,
         CliAction::Repl {
             model,
             allowed_tools,
@@ -171,6 +183,7 @@ enum CliAction {
         permission_mode: PermissionMode,
     },
     Sandbox,
+    Telemetry,
     Prompt {
         prompt: String,
         model: String,
@@ -181,6 +194,10 @@ enum CliAction {
     Login,
     Logout,
     Init,
+    Cron {
+        command: cron_cmd::CronCommand,
+        options: cron_cmd::CronOptions,
+    },
     Repl {
         model: String,
         allowed_tools: Option<AllowedToolSet>,
@@ -213,6 +230,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut model = DEFAULT_MODEL.to_string();
     let mut output_format = CliOutputFormat::Text;
     let mut permission_mode = default_permission_mode();
+    let mut explicit_permission_mode = None;
     let mut wants_help = false;
     let mut wants_version = false;
     let mut allowed_tool_values = Vec::new();
@@ -252,6 +270,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     .get(index + 1)
                     .ok_or_else(|| "missing value for --permission-mode".to_string())?;
                 permission_mode = parse_permission_mode_arg(value)?;
+                explicit_permission_mode = Some(permission_mode);
                 index += 2;
             }
             flag if flag.starts_with("--output-format=") => {
@@ -260,10 +279,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             flag if flag.starts_with("--permission-mode=") => {
                 permission_mode = parse_permission_mode_arg(&flag[18..])?;
+                explicit_permission_mode = Some(permission_mode);
                 index += 1;
             }
             "--dangerously-skip-permissions" => {
                 permission_mode = PermissionMode::DangerFullAccess;
+                explicit_permission_mode = Some(permission_mode);
                 index += 1;
             }
             "-p" => {
@@ -359,6 +380,23 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         "login" => Ok(CliAction::Login),
         "logout" => Ok(CliAction::Logout),
         "init" => Ok(CliAction::Init),
+        "cron" => Ok(CliAction::Cron {
+            command: cron_cmd::parse_cron_args(&rest[1..])?,
+            options: cron_cmd::CronOptions {
+                output_format,
+                model,
+                permission_mode: explicit_permission_mode,
+                allowed_tools: allowed_tools.map(|tools| tools.into_iter().collect()),
+            },
+        }),
+        "telemetry" => match &rest[1..] {
+            [] => Ok(CliAction::Telemetry),
+            [action] if action == "status" => Ok(CliAction::Telemetry),
+            other => Err(format!(
+                "unknown telemetry action: {}. Use `claw telemetry` or `claw telemetry status`.",
+                other.join(" ")
+            )),
+        },
         "prompt" => {
             let prompt = rest[1..].join(" ");
             if prompt.trim().is_empty() {
@@ -400,6 +438,7 @@ fn parse_single_word_command_alias(
             permission_mode,
         })),
         "sandbox" => Some(Ok(CliAction::Sandbox)),
+        "telemetry" => Some(Ok(CliAction::Telemetry)),
         other => bare_slash_command_guidance(other).map(Err),
     }
 }
@@ -416,6 +455,7 @@ fn bare_slash_command_guidance(command_name: &str) -> Option<String> {
             | "login"
             | "logout"
             | "init"
+            | "cron"
             | "prompt"
     ) {
         return None;
@@ -455,6 +495,7 @@ fn parse_direct_slash_cli_action(rest: &[String]) -> Result<CliAction, String> {
             },
         }),
         Ok(Some(SlashCommand::Skills { args })) => Ok(CliAction::Skills { args }),
+        Ok(Some(SlashCommand::Telemetry)) => Ok(CliAction::Telemetry),
         Ok(Some(SlashCommand::Unknown(name))) => Err(format_unknown_direct_slash_command(&name)),
         Ok(Some(command)) => Err({
             let _ = command;
@@ -503,7 +544,7 @@ fn format_unknown_slash_command(name: &str) -> String {
 }
 
 fn render_suggestion_line(label: &str, suggestions: &[String]) -> Option<String> {
-    (!suggestions.is_empty()).then(|| format!("  {label:<16} {}", suggestions.join(", "),))
+    (!suggestions.is_empty()).then(|| format!("  {label:<16} {}", suggestions.join(", ")))
 }
 
 fn suggest_slash_commands(input: &str) -> Vec<String> {
@@ -588,6 +629,11 @@ fn resolve_model_alias(model: &str) -> &str {
 }
 
 fn normalize_allowed_tools(values: &[String]) -> Result<Option<AllowedToolSet>, String> {
+    // Without `--allowedTools` there is nothing to validate. Building the registry would load
+    // the plugins and spawn (and tear down) every MCP server just to parse the arguments.
+    if values.is_empty() {
+        return Ok(None);
+    }
     current_tool_registry()?.normalize_allowed_tools(values)
 }
 
@@ -636,13 +682,17 @@ fn permission_mode_from_resolved(mode: ResolvedPermissionMode) -> PermissionMode
 }
 
 fn default_permission_mode() -> PermissionMode {
+    env_permission_mode()
+        .or_else(config_permission_mode_for_current_dir)
+        .unwrap_or(PermissionMode::DangerFullAccess)
+}
+
+fn env_permission_mode() -> Option<PermissionMode> {
     env::var("RUSTY_CLAUDE_PERMISSION_MODE")
         .ok()
         .as_deref()
         .and_then(normalize_permission_mode)
         .map(permission_mode_from_label)
-        .or_else(config_permission_mode_for_current_dir)
-        .unwrap_or(PermissionMode::DangerFullAccess)
 }
 
 fn config_permission_mode_for_current_dir() -> Option<PermissionMode> {
@@ -664,7 +714,7 @@ fn filter_tool_specs(
 
 fn parse_system_prompt_args(args: &[String]) -> Result<CliAction, String> {
     let mut cwd = env::current_dir().map_err(|error| error.to_string())?;
-    let mut date = DEFAULT_DATE.to_string();
+    let mut date = current_date();
     let mut index = 0;
 
     while index < args.len() {
@@ -1392,6 +1442,12 @@ fn run_resume_command(
                 ))),
             })
         }
+        SlashCommand::Telemetry => Ok(ResumeCommandOutcome {
+            session: session.clone(),
+            message: Some(
+                SessionTelemetry::from_environment().render_report(Some(&session.session_id)),
+            ),
+        }),
         SlashCommand::Cost => {
             let usage = UsageTracker::from_session(session).cumulative_usage();
             Ok(ResumeCommandOutcome {
@@ -1416,9 +1472,12 @@ fn run_resume_command(
                 message: Some(handle_mcp_slash_command(args.as_deref(), &cwd)?),
             })
         }
-        SlashCommand::Memory => Ok(ResumeCommandOutcome {
+        SlashCommand::Memory { action, target } => Ok(ResumeCommandOutcome {
             session: session.clone(),
-            message: Some(render_memory_report()?),
+            message: Some(handle_memory_slash_command(
+                action.as_deref(),
+                target.as_deref(),
+            )?),
         }),
         SlashCommand::Init => Ok(ResumeCommandOutcome {
             session: session.clone(),
@@ -1540,8 +1599,14 @@ fn run_repl(
                 }
                 match SlashCommand::parse(&trimmed) {
                     Ok(Some(command)) => {
-                        if cli.handle_repl_command(command)? {
-                            cli.persist_session()?;
+                        match cli.handle_repl_command(command) {
+                            Ok(true) => {
+                                if let Err(error) = cli.persist_session() {
+                                    report_repl_error(error.as_ref());
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => report_repl_error(error.as_ref()),
                         }
                         continue;
                     }
@@ -1552,7 +1617,9 @@ fn run_repl(
                     }
                 }
                 editor.push_history(input);
-                cli.run_turn(&trimmed)?;
+                if let Err(error) = cli.run_turn(&trimmed) {
+                    report_repl_error(error.as_ref());
+                }
             }
             input::ReadOutcome::Cancel => {}
             input::ReadOutcome::Exit => {
@@ -1563,6 +1630,21 @@ fn run_repl(
     }
 
     Ok(())
+}
+
+/// A failed slash command or turn must not end the REPL: the session in `LiveCli` is still the
+/// last good one, so report the error and keep reading input.
+fn report_repl_error(error: &(dyn std::error::Error + 'static)) {
+    // A cancelled turn was already reported by the spinner line.
+    if !is_turn_cancelled(error) {
+        eprintln!("error: {error}");
+    }
+}
+
+fn is_turn_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<RuntimeError>()
+        .is_some_and(RuntimeError::is_cancelled)
 }
 
 #[derive(Debug, Clone)]
@@ -1588,6 +1670,9 @@ struct LiveCli {
     system_prompt: Vec<String>,
     runtime: BuiltRuntime,
     session: SessionHandle,
+    /// Declared last so that it is dropped after `runtime` (which may still hold the session's
+    /// tracer): dropping it records `session_ended` and lets the telemetry file close.
+    telemetry: SessionTelemetry,
 }
 
 struct RuntimePluginState {
@@ -1595,44 +1680,161 @@ struct RuntimePluginState {
     tool_registry: GlobalToolRegistry,
     plugin_registry: PluginRegistry,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
+    reuse_key: RuntimeStateKey,
+}
+
+/// The inputs that shaped a runtime's plugins and MCP servers. While they are unchanged, the
+/// next turn can reuse the running plugins and servers instead of re-initializing them.
+#[derive(Debug, Clone, PartialEq)]
+struct RuntimeStateKey {
+    cwd: PathBuf,
+    config_home: PathBuf,
+    mcp: runtime::McpConfigCollection,
+    plugins: runtime::RuntimePluginConfig,
+}
+
+impl RuntimeStateKey {
+    fn new(cwd: &Path, loader: &ConfigLoader, runtime_config: &runtime::RuntimeConfig) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            config_home: loader.config_home().to_path_buf(),
+            mcp: runtime_config.mcp().clone(),
+            plugins: runtime_config.plugins().clone(),
+        }
+    }
 }
 
 struct RuntimeMcpState {
     runtime: tokio::runtime::Runtime,
     manager: McpServerManager,
+    /// Servers that failed to start or use an unsupported transport.
     pending_servers: Vec<String>,
+    /// Servers deliberately not started (not approved, or disabled), with the reason. They stay
+    /// down until the user changes the settings, so they are not reported as pending.
+    skipped_servers: BTreeMap<String, String>,
+    has_failed_servers: bool,
 }
 
 struct BuiltRuntime {
     runtime: Option<ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>>,
+    /// Shared by the conversation loop, the API client and the tools of this runtime's turns.
+    abort_signal: runtime::HookAbortSignal,
     plugin_registry: PluginRegistry,
     plugins_active: bool,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     mcp_active: bool,
+    tool_registry: GlobalToolRegistry,
+    reuse_key: RuntimeStateKey,
+    /// Set while this runtime runs on plugins and MCP servers owned by another runtime; see
+    /// [`BuiltRuntime::take_over_from`].
+    borrows_state: bool,
 }
 
 impl BuiltRuntime {
     fn new(
         runtime: ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>,
-        plugin_registry: PluginRegistry,
-        mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
+        abort_signal: runtime::HookAbortSignal,
+        state: RuntimePluginState,
+        owns_state: bool,
     ) -> Self {
         Self {
             runtime: Some(runtime),
-            plugin_registry,
-            plugins_active: true,
-            mcp_state,
-            mcp_active: true,
+            abort_signal,
+            plugin_registry: state.plugin_registry,
+            plugins_active: owns_state,
+            mcp_state: state.mcp_state,
+            mcp_active: owns_state,
+            tool_registry: state.tool_registry,
+            reuse_key: state.reuse_key,
+            borrows_state: !owns_state,
         }
     }
 
-    fn with_hook_abort_signal(mut self, hook_abort_signal: runtime::HookAbortSignal) -> Self {
-        let runtime = self
+    /// The plugin and MCP state for the next turn, reused from this runtime when the settings
+    /// that shaped it are unchanged. Everything else (hooks, permission rules, sandbox, model
+    /// settings, ...) is re-read from the settings files, so edits still apply from the next
+    /// turn on. MCP servers that failed to start are retried on their own (see
+    /// [`BuiltRuntime::retry_failed_mcp_servers`]). Returns `None` when a full rebuild is needed.
+    fn reusable_state(&self) -> Result<Option<RuntimePluginState>, Box<dyn std::error::Error>> {
+        if !self.plugins_active || !self.mcp_active {
+            return Ok(None);
+        }
+        let cwd = env::current_dir()?;
+        let loader = ConfigLoader::default_for(&cwd);
+        let runtime_config = loader.load()?;
+        if RuntimeStateKey::new(&cwd, &loader, &runtime_config) != self.reuse_key {
+            return Ok(None);
+        }
+        let plugin_hook_config =
+            runtime_hook_config_from_plugin_hooks(self.plugin_registry.aggregated_hooks()?);
+        let tool_registry = match self.retry_failed_mcp_servers()? {
+            Some(tool_registry) => tool_registry,
+            None => self.tool_registry.clone(),
+        };
+        Ok(Some(RuntimePluginState {
+            feature_config: runtime_config
+                .feature_config()
+                .clone()
+                .with_hooks(runtime_config.hooks().merged(&plugin_hook_config)),
+            tool_registry,
+            plugin_registry: self.plugin_registry.clone(),
+            mcp_state: self.mcp_state.clone(),
+            reuse_key: self.reuse_key.clone(),
+        }))
+    }
+
+    /// Starts the MCP servers that failed to come up again, on the running manager: servers that
+    /// are up keep their process (they are only asked for their tool list again) and plugins are
+    /// not touched. Returns the tool registry with the rediscovered MCP tools, or `None` when no
+    /// server had failed.
+    fn retry_failed_mcp_servers(
+        &self,
+    ) -> Result<Option<GlobalToolRegistry>, Box<dyn std::error::Error>> {
+        let Some(mcp_state) = &self.mcp_state else {
+            return Ok(None);
+        };
+        let runtime_tools = {
+            let mut mcp_state = mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !mcp_state.has_failed_servers {
+                return Ok(None);
+            }
+            let discovery = mcp_state.rediscover();
+            mcp_runtime_tools(&discovery, &mcp_state)
+        };
+        let tool_registry =
+            GlobalToolRegistry::with_plugin_tools(self.plugin_registry.aggregated_tools()?)?;
+        let runtime_tools = without_shadowing_runtime_tools(&tool_registry, runtime_tools);
+        Ok(Some(tool_registry.with_runtime_tools(runtime_tools)?))
+    }
+
+    /// Makes `self` the runtime that replaces `previous`. A runtime built on `previous`'s
+    /// plugins and MCP servers takes over their lifecycle, so nothing is shut down; otherwise
+    /// `previous`'s plugins are shut down (its MCP servers stop when it is dropped).
+    fn take_over_from(
+        &mut self,
+        previous: &mut BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.borrows_state {
+            self.plugins_active = std::mem::replace(&mut previous.plugins_active, false);
+            self.mcp_active = std::mem::replace(&mut previous.mcp_active, false);
+            self.borrows_state = false;
+            Ok(())
+        } else {
+            previous.shutdown_plugins()
+        }
+    }
+
+    fn abort_signal(&self) -> runtime::HookAbortSignal {
+        self.abort_signal.clone()
+    }
+
+    fn attach_session_tracer(&mut self, tracer: api::SessionTracer) {
+        self.runtime = self
             .runtime
             .take()
-            .expect("runtime should exist before installing hook abort signal");
-        self.runtime = Some(runtime.with_hook_abort_signal(hook_abort_signal));
-        self
+            .map(|runtime| runtime.with_session_tracer(tracer));
     }
 
     fn shutdown_plugins(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -1707,39 +1909,72 @@ struct ReadMcpResourceRequest {
     uri: String,
 }
 
+/// Input of the built-in `MCP` tool (see `tools::mvp_tool_specs`).
+#[derive(Debug, Deserialize)]
+struct BuiltinMcpToolRequest {
+    server: String,
+    tool: String,
+    #[serde(default)]
+    arguments: Option<serde_json::Value>,
+}
+
+/// Input of the built-in `ReadMcpResource` tool, whose `server` is optional.
+#[derive(Debug, Deserialize)]
+struct BuiltinReadMcpResourceRequest {
+    #[serde(default)]
+    server: Option<String>,
+    uri: String,
+}
+
 impl RuntimeMcpState {
     fn new(
         runtime_config: &runtime::RuntimeConfig,
     ) -> Result<Option<(Self, runtime::McpToolDiscoveryReport)>, Box<dyn std::error::Error>> {
         let mut manager = McpServerManager::from_runtime_config(runtime_config);
-        if manager.server_names().is_empty() && manager.unsupported_servers().is_empty() {
+        if manager.server_names().is_empty()
+            && manager.unsupported_servers().is_empty()
+            && manager.skipped_servers().is_empty()
+        {
             return Ok(None);
         }
 
         let runtime = tokio::runtime::Runtime::new()?;
         let discovery = runtime.block_on(manager.discover_tools_best_effort());
-        let pending_servers = discovery
-            .failed_servers
+        warn_skipped_mcp_servers(&discovery.skipped_servers);
+        for collision in &discovery.name_collisions {
+            warn_once(&collision.to_string());
+        }
+        let pending_servers = pending_mcp_server_names(&discovery);
+        let skipped_servers = discovery
+            .skipped_servers
             .iter()
-            .map(|failure| failure.server_name.clone())
-            .chain(
-                discovery
-                    .unsupported_servers
-                    .iter()
-                    .map(|server| server.server_name.clone()),
-            )
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
+            .map(|server| (server.server_name.clone(), server.reason.clone()))
+            .collect();
 
         Ok(Some((
             Self {
                 runtime,
                 manager,
                 pending_servers,
+                skipped_servers,
+                has_failed_servers: !discovery.failed_servers.is_empty(),
             },
             discovery,
         )))
+    }
+
+    /// Runs discovery again on the running manager. Servers that are up keep their process;
+    /// servers that failed (or whose process exited) are started anew.
+    fn rediscover(&mut self) -> runtime::McpToolDiscoveryReport {
+        let discovery = self
+            .runtime
+            .block_on(self.manager.discover_tools_best_effort());
+        for collision in &discovery.name_collisions {
+            warn_once(&collision.to_string());
+        }
+        self.pending_servers = pending_mcp_server_names(&discovery);
+        self.has_failed_servers = !discovery.failed_servers.is_empty();
+        discovery
     }
 
     fn shutdown(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -1751,8 +1986,31 @@ impl RuntimeMcpState {
         (!self.pending_servers.is_empty()).then(|| self.pending_servers.clone())
     }
 
+    fn skipped_servers(&self) -> &BTreeMap<String, String> {
+        &self.skipped_servers
+    }
+
     fn server_names(&self) -> Vec<String> {
         self.manager.server_names()
+    }
+
+    fn call_server_tool(
+        &mut self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: Option<serde_json::Value>,
+    ) -> Result<String, ToolError> {
+        let qualified_name = self
+            .manager
+            .qualified_tool_name(server_name, tool_name)
+            .ok_or_else(|| {
+                ToolError::new(format!(
+                    "MCP server `{server_name}` has no discovered tool `{tool_name}` (connected \
+                     servers: {})",
+                    self.server_names().join(", ")
+                ))
+            })?;
+        self.call_tool(&qualified_name, arguments)
     }
 
     fn call_tool(
@@ -1760,9 +2018,15 @@ impl RuntimeMcpState {
         qualified_tool_name: &str,
         arguments: Option<serde_json::Value>,
     ) -> Result<String, ToolError> {
+        // Ctrl-C stops waiting for the server (see `call_tool_with_abort_signal`).
+        let abort_signal = runtime::current_tool_abort_signal();
         let response = self
             .runtime
-            .block_on(self.manager.call_tool(qualified_tool_name, arguments))
+            .block_on(self.manager.call_tool_with_abort_signal(
+                qualified_tool_name,
+                arguments,
+                abort_signal.as_ref(),
+            ))
             .map_err(|error| ToolError::new(error.to_string()))?;
         if let Some(error) = response.error {
             return Err(ToolError::new(format!(
@@ -1840,19 +2104,91 @@ impl RuntimeMcpState {
     }
 }
 
+/// Prints `message` as a warning on stderr, at most once per process. The runtime (and with it
+/// the MCP state) is rebuilt in several places, which must not repeat the same warning.
+fn warn_once(message: &str) {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if WARNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(message.to_string())
+    {
+        eprintln!("warning: {message}");
+    }
+}
+
+/// Tells the user why a configured MCP server was not started.
+fn warn_skipped_mcp_servers(skipped: &[runtime::SkippedMcpServer]) {
+    for server in skipped {
+        warn_once(&server.reason);
+    }
+}
+
+/// Drops runtime (MCP) tools whose names are already taken by a built-in or plugin tool, or by
+/// an earlier runtime tool, and warns about each one. A clash must cost that one tool, not stop
+/// the CLI from starting.
+fn without_shadowing_runtime_tools(
+    registry: &GlobalToolRegistry,
+    runtime_tools: Vec<RuntimeToolDefinition>,
+) -> Vec<RuntimeToolDefinition> {
+    let mut taken = registry
+        .definitions(None)
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect::<BTreeSet<_>>();
+    runtime_tools
+        .into_iter()
+        .filter(|tool| {
+            let available = taken.insert(tool.name.clone());
+            if !available {
+                warn_once(&format!(
+                    "MCP tool `{}` is unavailable: another tool already uses that name",
+                    tool.name
+                ));
+            }
+            available
+        })
+        .collect()
+}
+
+type RuntimeMcpBootstrap = (
+    Option<Arc<Mutex<RuntimeMcpState>>>,
+    Vec<RuntimeToolDefinition>,
+);
+
 fn build_runtime_mcp_state(
     runtime_config: &runtime::RuntimeConfig,
-) -> Result<
-    (
-        Option<Arc<Mutex<RuntimeMcpState>>>,
-        Vec<RuntimeToolDefinition>,
-    ),
-    Box<dyn std::error::Error>,
-> {
+) -> Result<RuntimeMcpBootstrap, Box<dyn std::error::Error>> {
     let Some((mcp_state, discovery)) = RuntimeMcpState::new(runtime_config)? else {
         return Ok((None, Vec::new()));
     };
+    let runtime_tools = mcp_runtime_tools(&discovery, &mcp_state);
+    Ok((Some(Arc::new(Mutex::new(mcp_state))), runtime_tools))
+}
 
+/// The servers to report as pending: those that failed to start or use an unsupported transport.
+fn pending_mcp_server_names(discovery: &runtime::McpToolDiscoveryReport) -> Vec<String> {
+    discovery
+        .failed_servers
+        .iter()
+        .map(|failure| failure.server_name.clone())
+        .chain(
+            discovery
+                .unsupported_servers
+                .iter()
+                .map(|server| server.server_name.clone()),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The runtime tool definitions for a discovery: one per discovered MCP tool, plus the MCP
+/// wrapper tools while any server is configured to run.
+fn mcp_runtime_tools(
+    discovery: &runtime::McpToolDiscoveryReport,
+    mcp_state: &RuntimeMcpState,
+) -> Vec<RuntimeToolDefinition> {
     let mut runtime_tools = discovery
         .tools
         .iter()
@@ -1861,8 +2197,7 @@ fn build_runtime_mcp_state(
     if !mcp_state.server_names().is_empty() {
         runtime_tools.extend(mcp_wrapper_tool_definitions());
     }
-
-    Ok((Some(Arc::new(Mutex::new(mcp_state))), runtime_tools))
+    runtime_tools
 }
 
 fn mcp_runtime_tool_definition(tool: &runtime::ManagedMcpTool) -> RuntimeToolDefinition {
@@ -1933,28 +2268,63 @@ fn mcp_wrapper_tool_definitions() -> Vec<RuntimeToolDefinition> {
     ]
 }
 
+/// Maps MCP tool annotations to the permission a call requires. Missing hints take the MCP
+/// spec defaults, which are the pessimistic ones: `readOnlyHint: false`, `destructiveHint: true`
+/// and `openWorldHint: true`. So a tool without annotations needs `danger-full-access`.
+///
+/// - `readOnlyHint: true` gives read-only, unless the tool also explicitly claims
+///   `destructiveHint: true` or `openWorldHint: true` (the destructive default is meaningless for
+///   read-only tools, so only explicit claims escalate them).
+/// - A tool that may write gets workspace-write only when it explicitly declares both
+///   `destructiveHint: false` and `openWorldHint: false`; otherwise danger-full-access.
 fn permission_mode_for_mcp_tool(tool: &McpTool) -> PermissionMode {
-    let read_only = mcp_annotation_flag(tool, "readOnlyHint");
+    let read_only = mcp_annotation_flag(tool, "readOnlyHint").unwrap_or(false);
     let destructive = mcp_annotation_flag(tool, "destructiveHint");
     let open_world = mcp_annotation_flag(tool, "openWorldHint");
 
-    if read_only && !destructive && !open_world {
-        PermissionMode::ReadOnly
-    } else if destructive || open_world {
+    if read_only {
+        if destructive == Some(true) || open_world == Some(true) {
+            PermissionMode::DangerFullAccess
+        } else {
+            PermissionMode::ReadOnly
+        }
+    } else if destructive.unwrap_or(true) || open_world.unwrap_or(true) {
         PermissionMode::DangerFullAccess
     } else {
         PermissionMode::WorkspaceWrite
     }
 }
 
-fn mcp_annotation_flag(tool: &McpTool, key: &str) -> bool {
+fn mcp_annotation_flag(tool: &McpTool, key: &str) -> Option<bool> {
     tool.annotations
         .as_ref()
         .and_then(|annotations| annotations.get(key))
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnInterrupt {
+    /// First Ctrl-C of a turn: cancel the turn and return to the prompt.
+    Cancel,
+    /// Ctrl-C again while the cancelled turn is still winding down: quit.
+    Exit,
+}
+
+fn turn_interrupt_action(
+    interrupts: usize,
+    abort_signal: &runtime::HookAbortSignal,
+) -> TurnInterrupt {
+    if interrupts <= 1 {
+        abort_signal.abort();
+        TurnInterrupt::Cancel
+    } else {
+        TurnInterrupt::Exit
+    }
+}
+
+/// Watches for Ctrl-C while a turn runs. Once Tokio's handler is installed it replaces the
+/// default SIGINT action for the whole process, so this monitor is what gives Ctrl-C an effect
+/// during a turn: the first one cancels it, a second one quits.
 struct HookAbortMonitor {
     stop_tx: Option<Sender<()>>,
     join_handle: Option<JoinHandle<()>>,
@@ -1971,17 +2341,30 @@ impl HookAbortMonitor {
             };
 
             runtime.block_on(async move {
-                let wait_for_stop = tokio::task::spawn_blocking(move || {
+                let mut wait_for_stop = tokio::task::spawn_blocking(move || {
                     let _ = stop_rx.recv();
                 });
+                let mut interrupts = 0;
 
-                tokio::select! {
-                    result = tokio::signal::ctrl_c() => {
-                        if result.is_ok() {
-                            abort_signal.abort();
+                loop {
+                    tokio::select! {
+                        result = tokio::signal::ctrl_c() => {
+                            if result.is_err() {
+                                break;
+                            }
+                            interrupts += 1;
+                            match turn_interrupt_action(interrupts, &abort_signal) {
+                                TurnInterrupt::Cancel => eprintln!(
+                                    "\n⏹ Cancelling the turn… press Ctrl-C again to quit"
+                                ),
+                                TurnInterrupt::Exit => {
+                                    eprintln!();
+                                    std::process::exit(130);
+                                }
+                            }
                         }
+                        _ = &mut wait_for_stop => break,
                     }
-                    _ = wait_for_stop => {}
                 }
             });
         })
@@ -2031,6 +2414,8 @@ impl LiveCli {
             permission_mode,
             None,
         )?;
+        let mut telemetry = SessionTelemetry::from_environment();
+        telemetry.start_session(&session.id, &model, 0);
         let cli = Self {
             model,
             allowed_tools,
@@ -2038,6 +2423,7 @@ impl LiveCli {
             system_prompt,
             runtime,
             session,
+            telemetry,
         };
         cli.persist_session()?;
         Ok(cli)
@@ -2099,35 +2485,94 @@ impl LiveCli {
     }
 
     fn prepare_turn_runtime(
-        &self,
+        &mut self,
         emit_output: bool,
+        permission_mode: PermissionMode,
     ) -> Result<(BuiltRuntime, HookAbortMonitor), Box<dyn std::error::Error>> {
-        let hook_abort_signal = runtime::HookAbortSignal::new();
-        let runtime = build_runtime(
-            self.runtime.session().clone(),
-            &self.session.id,
-            self.model.clone(),
-            self.system_prompt.clone(),
-            true,
-            emit_output,
-            self.allowed_tools.clone(),
-            self.permission_mode,
-            None,
-        )?
-        .with_hook_abort_signal(hook_abort_signal.clone());
-        let hook_abort_monitor = HookAbortMonitor::spawn(hook_abort_signal);
+        // Each turn gets a fresh conversation runtime (abort signal, permission and output mode,
+        // settings), but keeps the running plugins and MCP servers when nothing about them
+        // changed, instead of re-running plugin init/shutdown and respawning every MCP server
+        // per turn.
+        let mut runtime = match self.runtime.reusable_state()? {
+            Some(shared_state) => build_runtime_with_shared_state(
+                self.runtime.session().clone(),
+                &self.session.id,
+                self.model.clone(),
+                self.system_prompt.clone(),
+                emit_output,
+                self.allowed_tools.clone(),
+                permission_mode,
+                shared_state,
+            )?,
+            None => build_runtime(
+                self.runtime.session().clone(),
+                &self.session.id,
+                self.model.clone(),
+                self.system_prompt.clone(),
+                true,
+                emit_output,
+                self.allowed_tools.clone(),
+                permission_mode,
+                None,
+            )?,
+        };
+        if let Some(tracer) = self.turn_tracer() {
+            runtime.attach_session_tracer(tracer);
+        }
+        // The runtime's own abort signal is shared by its conversation loop, API client and
+        // tools, so the Ctrl-C monitor cancels the whole running turn.
+        let hook_abort_monitor = HookAbortMonitor::spawn(runtime.abort_signal());
 
         Ok((runtime, hook_abort_monitor))
     }
 
-    fn replace_runtime(&mut self, runtime: BuiltRuntime) -> Result<(), Box<dyn std::error::Error>> {
-        self.runtime.shutdown_plugins()?;
+    /// The session tracer for the next turn, when telemetry is on. The settings are re-read
+    /// first, so turning telemetry on or off applies from the next turn on.
+    fn turn_tracer(&mut self) -> Option<api::SessionTracer> {
+        self.telemetry.refresh_from_environment();
+        self.telemetry.tracer_for_turn(
+            &self.session.id,
+            &self.model,
+            self.runtime.session().messages.len(),
+        )
+    }
+
+    /// After a command that may have switched sessions (`/clear`, `/resume`, `/session`), the
+    /// previous session's telemetry ends and the new one's starts. The settings are re-read
+    /// first, so a user who turned telemetry off gets no new session file from these commands.
+    fn sync_telemetry_session(&mut self) {
+        self.telemetry.refresh_from_environment();
+        self.telemetry.start_session(
+            &self.session.id,
+            &self.model,
+            self.runtime.session().messages.len(),
+        );
+    }
+
+    fn print_telemetry(&mut self) {
+        self.sync_telemetry_session();
+        println!("{}", self.telemetry.render_report(Some(&self.session.id)));
+    }
+
+    fn replace_runtime(
+        &mut self,
+        mut runtime: BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        runtime.take_over_from(&mut self.runtime)?;
         self.runtime = runtime;
         Ok(())
     }
 
     fn run_turn(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(true)?;
+        self.run_turn_in_mode(input, self.permission_mode)
+    }
+
+    fn run_turn_in_mode(
+        &mut self,
+        input: &str,
+        permission_mode: PermissionMode,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(true, permission_mode)?;
         let mut spinner = Spinner::new();
         let mut stdout = io::stdout();
         spinner.tick(
@@ -2135,7 +2580,7 @@ impl LiveCli {
             TerminalRenderer::new().color_theme(),
             &mut stdout,
         )?;
-        let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
+        let mut permission_prompter = CliPermissionPrompter::new(permission_mode);
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
         match result {
@@ -2156,15 +2601,54 @@ impl LiveCli {
                 self.persist_session()?;
                 Ok(())
             }
+            Err(error) if error.is_cancelled() => {
+                spinner.fail(
+                    "⏹ Turn cancelled",
+                    TerminalRenderer::new().color_theme(),
+                    &mut stdout,
+                )?;
+                self.keep_cancelled_turn(runtime)?;
+                Err(Box::new(error))
+            }
             Err(error) => {
-                runtime.shutdown_plugins()?;
                 spinner.fail(
                     "❌ Request failed",
                     TerminalRenderer::new().color_theme(),
                     &mut stdout,
                 )?;
+                self.keep_failed_turn(runtime)?;
                 Err(Box::new(error))
             }
+        }
+    }
+
+    /// A cancelled turn keeps what it did so far (the prompt, finished tool calls): the runtime
+    /// answered every tool use before stopping, so its session is valid to continue from.
+    fn keep_cancelled_turn(
+        &mut self,
+        runtime: BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.replace_runtime(runtime)?;
+        self.persist_session()
+    }
+
+    /// A failed turn keeps what it did once the model answered: its tool calls really ran (the
+    /// runtime answered every tool use), so the next save must not erase them. A turn that failed
+    /// before the model answered is dropped instead: retrying the prompt must not send it twice,
+    /// and a prompt the API rejected must not stay in the session and fail every later turn.
+    fn keep_failed_turn(
+        &mut self,
+        mut runtime: BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reached_the_model = runtime
+            .session()
+            .messages
+            .last()
+            .is_some_and(|message| message.role != MessageRole::User);
+        if reached_the_model {
+            self.keep_cancelled_turn(runtime)
+        } else {
+            runtime.shutdown_plugins()
         }
     }
 
@@ -2180,11 +2664,22 @@ impl LiveCli {
     }
 
     fn run_prompt_json(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
+        let (mut runtime, hook_abort_monitor) =
+            self.prepare_turn_runtime(false, self.permission_mode)?;
         let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
-        let summary = result?;
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(error) if error.is_cancelled() => {
+                self.keep_cancelled_turn(runtime)?;
+                return Err(Box::new(error));
+            }
+            Err(error) => {
+                self.keep_failed_turn(runtime)?;
+                return Err(Box::new(error));
+            }
+        };
         self.replace_runtime(runtime)?;
         self.persist_session()?;
         println!(
@@ -2217,8 +2712,17 @@ impl LiveCli {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     fn handle_repl_command(
+        &mut self,
+        command: SlashCommand,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let persist = self.run_repl_command(command)?;
+        self.sync_telemetry_session();
+        Ok(persist)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_repl_command(
         &mut self,
         command: SlashCommand,
     ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -2228,7 +2732,7 @@ impl LiveCli {
                 false
             }
             SlashCommand::Status => {
-                self.print_status();
+                self.print_status()?;
                 false
             }
             SlashCommand::Bughunter { scope } => {
@@ -2260,7 +2764,11 @@ impl LiveCli {
                 false
             }
             SlashCommand::Sandbox => {
-                Self::print_sandbox_status();
+                print_sandbox_status_snapshot()?;
+                false
+            }
+            SlashCommand::Telemetry => {
+                self.print_telemetry();
                 false
             }
             SlashCommand::Compact => {
@@ -2289,8 +2797,8 @@ impl LiveCli {
                 Self::print_mcp(args.as_deref())?;
                 false
             }
-            SlashCommand::Memory => {
-                Self::print_memory()?;
+            SlashCommand::Memory { action, target } => {
+                Self::print_memory(action.as_deref(), target.as_deref())?;
                 false
             }
             SlashCommand::Init => {
@@ -2378,7 +2886,9 @@ impl LiveCli {
         Ok(())
     }
 
-    fn print_status(&self) {
+    fn print_status(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let context = status_context(Some(&self.session.path))
+            .map_err(|error| format!("/status could not load the workspace context: {error}"))?;
         let cumulative = self.runtime.usage().cumulative_usage();
         let latest = self.runtime.usage().current_turn_usage();
         println!(
@@ -2393,21 +2903,10 @@ impl LiveCli {
                     estimated_tokens: self.runtime.estimated_tokens(),
                 },
                 self.permission_mode.as_str(),
-                &status_context(Some(&self.session.path)).expect("status context should load"),
+                &context,
             )
         );
-    }
-
-    fn print_sandbox_status() {
-        let cwd = env::current_dir().expect("current dir");
-        let loader = ConfigLoader::default_for(&cwd);
-        let runtime_config = loader
-            .load()
-            .unwrap_or_else(|_| runtime::RuntimeConfig::empty());
-        println!(
-            "{}",
-            format_sandbox_report(&resolve_sandbox_status(runtime_config.sandbox(), &cwd))
-        );
+        Ok(())
     }
 
     fn set_model(&mut self, model: Option<String>) -> Result<bool, Box<dyn std::error::Error>> {
@@ -2554,7 +3053,7 @@ impl LiveCli {
             return Ok(false);
         };
 
-        let handle = resolve_session_reference(&session_ref)?;
+        let handle = resolve_session_reference_excluding(&session_ref, Some(&self.session.id))?;
         let session = Session::load_from_path(&handle.path)?;
         let message_count = session.messages.len();
         let session_id = session.session_id.clone();
@@ -2590,8 +3089,11 @@ impl LiveCli {
         Ok(())
     }
 
-    fn print_memory() -> Result<(), Box<dyn std::error::Error>> {
-        println!("{}", render_memory_report()?);
+    fn print_memory(
+        action: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        println!("{}", handle_memory_slash_command(action, target)?);
         Ok(())
     }
 
@@ -2651,7 +3153,7 @@ impl LiveCli {
                     println!("Usage: /session switch <session-id>");
                     return Ok(false);
                 };
-                let handle = resolve_session_reference(target)?;
+                let handle = resolve_session_reference_excluding(target, Some(&self.session.id))?;
                 let session = Session::load_from_path(&handle.path)?;
                 let message_count = session.messages.len();
                 let session_id = session.session_id.clone();
@@ -2773,6 +3275,11 @@ impl LiveCli {
         )?;
         self.replace_runtime(runtime)?;
         self.persist_session()?;
+        if !skipped {
+            // Settings turned off since the last turn end the recording instead.
+            self.telemetry.refresh_from_environment();
+            self.telemetry.record_manual_compaction(removed);
+        }
         println!("{}", format_compact_report(removed, kept, skipped));
         Ok(())
     }
@@ -2810,14 +3317,25 @@ impl LiveCli {
         self.run_internal_prompt_text_with_progress(prompt, enable_tools, None)
     }
 
-    fn run_bughunter(&self, scope: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    // The workflow commands below expand to a prompt template and run as a normal turn: the
+    // model does the work with the session's tools, under the usual permission prompts, and the
+    // turn streams, can be cancelled with Ctrl-C and is saved like any other. /bughunter and
+    // /ultraplan only inspect, so their turn runs read-only.
+
+    fn run_bughunter(&mut self, scope: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_bughunter_report(scope));
-        Ok(())
+        self.run_turn_in_mode(
+            &bughunter_prompt(scope),
+            inspection_permission_mode(self.permission_mode),
+        )
     }
 
-    fn run_ultraplan(&self, task: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_ultraplan(&mut self, task: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_ultraplan_report(task));
-        Ok(())
+        self.run_turn_in_mode(
+            &ultraplan_prompt(task),
+            inspection_permission_mode(self.permission_mode),
+        )
     }
 
     fn run_teleport(target: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
@@ -2850,19 +3368,19 @@ impl LiveCli {
             "{}",
             format_commit_preflight_report(branch.as_deref(), summary)
         );
-        Ok(())
+        self.run_turn(&commit_prompt(branch.as_deref(), &status))
     }
 
-    fn run_pr(&self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_pr(&mut self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         let branch =
             resolve_git_branch_for(&env::current_dir()?).unwrap_or_else(|| "unknown".to_string());
         println!("{}", format_pr_report(&branch, context));
-        Ok(())
+        self.run_turn(&pr_prompt(&branch, context))
     }
 
-    fn run_issue(&self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_issue(&mut self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_issue_report(context));
-        Ok(())
+        self.run_turn(&issue_prompt(context))
     }
 }
 
@@ -2882,11 +3400,20 @@ fn create_managed_session_handle(
 }
 
 fn resolve_session_reference(reference: &str) -> Result<SessionHandle, Box<dyn std::error::Error>> {
+    resolve_session_reference_excluding(reference, None)
+}
+
+/// Like [`resolve_session_reference`], but the `latest` alias never picks `active_session_id`:
+/// the REPL saves its own (still empty) session at startup, which is always the newest file.
+fn resolve_session_reference_excluding(
+    reference: &str,
+    active_session_id: Option<&str>,
+) -> Result<SessionHandle, Box<dyn std::error::Error>> {
     if SESSION_REFERENCE_ALIASES
         .iter()
         .any(|alias| reference.eq_ignore_ascii_case(alias))
     {
-        let latest = latest_managed_session()?;
+        let latest = latest_managed_session(active_session_id)?;
         return Ok(SessionHandle {
             id: latest.id,
             path: latest.path,
@@ -2926,11 +3453,8 @@ fn resolve_managed_session_path(session_id: &str) -> Result<PathBuf, Box<dyn std
 }
 
 fn is_managed_session_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|extension| {
-            extension == PRIMARY_SESSION_EXTENSION || extension == LEGACY_SESSION_EXTENSION
-        })
+    // Also skips rotated copies of large session logs, which are not sessions of their own.
+    runtime::session_control::is_managed_session_file(path)
 }
 
 fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::error::Error>> {
@@ -2994,10 +3518,13 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
     Ok(sessions)
 }
 
-fn latest_managed_session() -> Result<ManagedSessionSummary, Box<dyn std::error::Error>> {
+/// The newest session worth resuming: one with messages that is not the active session.
+fn latest_managed_session(
+    active_session_id: Option<&str>,
+) -> Result<ManagedSessionSummary, Box<dyn std::error::Error>> {
     list_managed_sessions()?
         .into_iter()
-        .next()
+        .find(|session| session.message_count > 0 && Some(session.id.as_str()) != active_session_id)
         .ok_or_else(|| format_no_managed_sessions().into())
 }
 
@@ -3009,7 +3536,7 @@ fn format_missing_session_reference(reference: &str) -> String {
 
 fn format_no_managed_sessions() -> String {
     format!(
-        "no managed sessions found in .claw/sessions/\nStart `claw` to create a session, then rerun with `--resume {LATEST_SESSION_REFERENCE}`."
+        "no resumable sessions found in .claw/sessions/ (sessions without messages and the current one are skipped)\nStart `claw` to create a session, then rerun with `--resume {LATEST_SESSION_REFERENCE}`."
     )
 }
 
@@ -3099,6 +3626,7 @@ fn render_repl_help() -> String {
         "  Up/Down              Navigate prompt history".to_string(),
         "  Tab                  Complete commands, modes, and recent sessions".to_string(),
         "  Ctrl-C               Clear input (or exit on empty prompt)".to_string(),
+        "  Ctrl-C during a turn Cancel the turn (press again to quit)".to_string(),
         "  Shift+Enter/Ctrl+J   Insert a newline".to_string(),
         "  Auto-save            .claw/sessions/<session-id>.jsonl".to_string(),
         "  Resume latest        /resume latest".to_string(),
@@ -3141,7 +3669,7 @@ fn status_context(
     let loader = ConfigLoader::default_for(&cwd);
     let discovered_config_files = loader.discover().len();
     let runtime_config = loader.load()?;
-    let project_context = ProjectContext::discover_with_git(&cwd, DEFAULT_DATE)?;
+    let project_context = ProjectContext::discover_with_git(&cwd, current_date())?;
     let (project_root, git_branch) =
         parse_git_status_metadata(project_context.git_status.as_deref());
     let git_summary = parse_git_workspace_summary(project_context.git_status.as_deref());
@@ -3294,6 +3822,13 @@ fn format_commit_skipped_report() -> String {
         .to_string()
 }
 
+fn print_telemetry_status() {
+    println!(
+        "{}",
+        SessionTelemetry::from_environment().render_report(None)
+    );
+}
+
 fn print_sandbox_status_snapshot() -> Result<(), Box<dyn std::error::Error>> {
     let cwd = env::current_dir()?;
     let loader = ConfigLoader::default_for(&cwd);
@@ -3388,7 +3923,7 @@ fn render_config_report(section: Option<&str>) -> Result<String, Box<dyn std::er
 
 fn render_memory_report() -> Result<String, Box<dyn std::error::Error>> {
     let cwd = env::current_dir()?;
-    let project_context = ProjectContext::discover(&cwd, DEFAULT_DATE)?;
+    let project_context = ProjectContext::discover(&cwd, current_date())?;
     let mut lines = vec![format!(
         "Memory
   Working directory {}
@@ -3411,7 +3946,7 @@ fn render_memory_report() -> Result<String, Box<dyn std::error::Error>> {
             } else {
                 preview
             };
-            lines.push(format!("  {}. {}", index + 1, file.path.display(),));
+            lines.push(format!("  {}. {}", index + 1, file.path.display()));
             lines.push(format!(
                 "     lines={} preview={}",
                 file.content.lines().count(),
@@ -3419,10 +3954,148 @@ fn render_memory_report() -> Result<String, Box<dyn std::error::Error>> {
             ));
         }
     }
+    lines.extend(render_durable_memory_summary(&MemoryStore::discover(&cwd)));
     Ok(lines.join(
         "
 ",
     ))
+}
+
+const MEMORY_COMMAND_USAGE: &str =
+    "/memory [list [project|user]|search <query>|add <note>|forget <id>|help]";
+
+fn render_durable_memory_summary(store: &MemoryStore) -> Vec<String> {
+    let dir = |scope: MemoryScope| {
+        store.dir(scope).map_or_else(
+            || "<unavailable>".to_string(),
+            |dir| dir.display().to_string(),
+        )
+    };
+    let mut lines = vec![
+        "Durable memory".to_string(),
+        format!("  Project dir       {}", dir(MemoryScope::Project)),
+        format!("  User dir          {}", dir(MemoryScope::User)),
+    ];
+    match store.list(None) {
+        Ok(entries) => {
+            let pinned = entries.iter().filter(|entry| entry.pinned).count();
+            let project = entries
+                .iter()
+                .filter(|entry| entry.scope == MemoryScope::Project)
+                .count();
+            lines.push(format!(
+                "  Entries           project={project} user={} pinned={pinned}",
+                entries.len() - project
+            ));
+            for entry in entries.iter().take(5) {
+                lines.push(format!("    {}", format_memory_entry_line(entry)));
+            }
+        }
+        Err(error) => lines.push(format!("  Entries           unavailable ({error})")),
+    }
+    lines.push(format!("  Commands          {MEMORY_COMMAND_USAGE}"));
+    lines
+}
+
+fn format_memory_entry_line(entry: &MemoryEntry) -> String {
+    let mut headline = entry.headline().to_string();
+    if headline.chars().count() > 100 {
+        headline = headline.chars().take(99).collect::<String>() + "…";
+    }
+    format!(
+        "[{}] ({}, {}{}) {}",
+        entry.id,
+        entry.scope,
+        entry.kind,
+        if entry.pinned { ", pinned" } else { "" },
+        headline
+    )
+}
+
+fn handle_memory_slash_command(
+    action: Option<&str>,
+    target: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let Some(action) = action else {
+        return render_memory_report();
+    };
+    let cwd = env::current_dir()?;
+    run_memory_action(&MemoryStore::discover(&cwd), action, target)
+}
+
+fn run_memory_action(
+    store: &MemoryStore,
+    action: &str,
+    target: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let target = target.map(str::trim).filter(|target| !target.is_empty());
+    match (action, target) {
+        ("list", scope) => {
+            let scope = scope.map(str::parse::<MemoryScope>).transpose()?;
+            let entries = store.list(scope)?;
+            let mut lines = vec![format!(
+                "Memory entries ({}{})",
+                entries.len(),
+                scope.map_or_else(String::new, |scope| format!(", {scope} scope"))
+            )];
+            if entries.is_empty() {
+                lines.push("  No durable memory yet. Add one with /memory add <note>.".to_string());
+            }
+            lines.extend(
+                entries
+                    .iter()
+                    .map(|entry| format!("  {}", format_memory_entry_line(entry))),
+            );
+            Ok(lines.join("\n"))
+        }
+        ("search", Some(query)) => {
+            let results = store.recall(query, None, 10)?;
+            let mut lines = vec![format!("Memory search \"{query}\" ({} hits)", results.len())];
+            if results.is_empty() {
+                lines.push("  No matching memory.".to_string());
+            }
+            lines.extend(results.iter().map(|scored| {
+                format!(
+                    "  {:>5.2}  {}",
+                    scored.score,
+                    format_memory_entry_line(&scored.entry)
+                )
+            }));
+            Ok(lines.join("\n"))
+        }
+        ("add", Some(note)) => {
+            let outcome = store.remember(
+                MemoryScope::Project,
+                NewMemory {
+                    source: Some("/memory add".to_string()),
+                    ..NewMemory::new(note)
+                },
+            )?;
+            let verb = match outcome {
+                RememberOutcome::Created(_) => "Remembered",
+                RememberOutcome::Duplicate(_) => "Already remembered",
+            };
+            let entry = outcome.entry();
+            Ok(format!(
+                "{verb} [{}] in {} memory\n  File              {}",
+                entry.id,
+                entry.scope,
+                entry.path.display()
+            ))
+        }
+        ("forget", Some(id)) => {
+            let entry = store.forget(id)?;
+            Ok(format!(
+                "Forgot [{}] ({} memory): {}",
+                entry.id,
+                entry.scope,
+                entry.headline()
+            ))
+        }
+        _ => Ok(format!(
+            "Memory\n  Usage             {MEMORY_COMMAND_USAGE}\n  list              Show durable notes (pinned first, newest next)\n  search <query>    Rank notes by relevance\n  add <note>        Remember a project note for every future session and worker\n  forget <id>       Delete a note"
+        )),
+    }
 }
 
 fn init_claude_md() -> Result<String, Box<dyn std::error::Error>> {
@@ -3610,6 +4283,74 @@ fn validate_no_args(
     Ok(())
 }
 
+/// Mode of the turn of a workflow command that only inspects the workspace (/bughunter,
+/// /ultraplan): read-only whatever the session's mode, so the model cannot change files or run
+/// commands even in danger-full-access. `prompt` stays as it is: it already asks before every
+/// tool call, including reads and web fetches that read-only would allow without asking.
+fn inspection_permission_mode(session_mode: PermissionMode) -> PermissionMode {
+    match session_mode {
+        PermissionMode::Prompt => PermissionMode::Prompt,
+        PermissionMode::ReadOnly
+        | PermissionMode::WorkspaceWrite
+        | PermissionMode::DangerFullAccess
+        | PermissionMode::Allow => PermissionMode::ReadOnly,
+    }
+}
+
+fn bughunter_prompt(scope: Option<&str>) -> String {
+    format!(
+        "You are running the /bughunter command.\nScope: {}\n\nInspect the scope for likely bugs \
+and correctness issues, reading and searching the code with your tools. Report concrete \
+findings only, most severe first, each with the file path and line, the severity, why it is \
+wrong and a suggested fix. Do not change any files.",
+        scope.unwrap_or("the current repository")
+    )
+}
+
+fn ultraplan_prompt(task: Option<&str>) -> String {
+    format!(
+        "You are running the /ultraplan command.\nTask: {}\n\nProduce a deep, multi-step \
+execution plan for the task. Inspect the repository with your tools first. Cover goals, risks, \
+the implementation sequence, verification steps and rollback. Do not change any files.",
+        task.unwrap_or("the current repo work")
+    )
+}
+
+fn commit_prompt(branch: Option<&str>, status: &str) -> String {
+    format!(
+        "You are running the /commit command.\nBranch: {}\n\n`git status --short --branch`:\n\
+{}\n\nCreate one git commit of the current workspace changes. Inspect them with `git diff` \
+and `git diff --cached`, stage the files that belong to the change (never files that look \
+like secrets, such as .env or credentials), then run `git commit` with a concise message: a \
+summary line, a blank line and a body that explains why. Do not push and do not rewrite \
+existing commits.",
+        branch.unwrap_or("unknown"),
+        truncate_for_prompt(status, 4_000)
+    )
+}
+
+fn pr_prompt(branch: &str, context: Option<&str>) -> String {
+    format!(
+        "You are running the /pr command.\nBranch: {branch}\nContext from the user: {}\n\n\
+Inspect the branch with `git log` and `git diff` against its base branch, then draft a pull \
+request: a title and a markdown body with a summary, the changes and how they were tested. \
+Only if the user's context asks you to create it and the `gh` CLI is available, create it with \
+`gh pr create`; otherwise print the draft. Do not run `git push` unless the user's context asks \
+you to push.",
+        context.unwrap_or("none")
+    )
+}
+
+fn issue_prompt(context: Option<&str>) -> String {
+    format!(
+        "You are running the /issue command.\nContext from the user: {}\n\nDraft a GitHub issue \
+from this conversation and the context: a title and a markdown body with the problem, steps \
+to reproduce, expected and actual behaviour. Only if the user's context asks you to create it \
+and the `gh` CLI is available, create it with `gh issue create`; otherwise print the draft.",
+        context.unwrap_or("none")
+    )
+}
+
 fn format_bughunter_report(scope: Option<&str>) -> String {
     format!(
         "Bughunter
@@ -3679,8 +4420,7 @@ fn command_exists(name: &str) -> bool {
     Command::new("which")
         .arg(name)
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+        .is_ok_and(|output| output.status.success())
 }
 
 fn write_temp_text_file(
@@ -3747,7 +4487,7 @@ fn render_version_report() -> String {
     let git_sha = GIT_SHA.unwrap_or("unknown");
     let target = BUILD_TARGET.unwrap_or("unknown");
     format!(
-        "Claw Code\n  Version          {VERSION}\n  Git SHA          {git_sha}\n  Target           {target}\n  Build date       {DEFAULT_DATE}"
+        "Claw Code\n  Version          {VERSION}\n  Git SHA          {git_sha}\n  Target           {target}\n  Build date       {BUILD_DATE}"
     )
 }
 
@@ -3841,7 +4581,7 @@ fn resolve_export_path(
 fn build_system_prompt() -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(load_system_prompt(
         env::current_dir()?,
-        DEFAULT_DATE,
+        current_date(),
         env::consts::OS,
         "unknown",
     )?)
@@ -3860,7 +4600,10 @@ fn build_runtime_plugin_state_with_loader(
     runtime_config: &runtime::RuntimeConfig,
 ) -> Result<RuntimePluginState, Box<dyn std::error::Error>> {
     let plugin_manager = build_plugin_manager(cwd, loader, runtime_config);
-    let plugin_registry = plugin_manager.plugin_registry()?;
+    // One broken plugin (even a disabled one) must not keep the runtime from starting:
+    // run with the plugins that loaded and warn about the rest.
+    let (plugin_registry, plugin_failures) = plugin_manager.plugin_registry_report()?.into_parts();
+    warn_plugin_load_failures(&plugin_failures);
     let plugin_hook_config =
         runtime_hook_config_from_plugin_hooks(plugin_registry.aggregated_hooks()?);
     let feature_config = runtime_config
@@ -3868,14 +4611,46 @@ fn build_runtime_plugin_state_with_loader(
         .clone()
         .with_hooks(runtime_config.hooks().merged(&plugin_hook_config));
     let (mcp_state, runtime_tools) = build_runtime_mcp_state(runtime_config)?;
-    let tool_registry = GlobalToolRegistry::with_plugin_tools(plugin_registry.aggregated_tools()?)?
-        .with_runtime_tools(runtime_tools)?;
+    let tool_registry = GlobalToolRegistry::with_plugin_tools(plugin_registry.aggregated_tools()?)?;
+    let runtime_tools = without_shadowing_runtime_tools(&tool_registry, runtime_tools);
+    let tool_registry = tool_registry.with_runtime_tools(runtime_tools)?;
     Ok(RuntimePluginState {
         feature_config,
         tool_registry,
         plugin_registry,
         mcp_state,
+        reuse_key: RuntimeStateKey::new(cwd, loader, runtime_config),
     })
+}
+
+/// Prints each plugin load failure once per process; the runtime is rebuilt on many
+/// REPL commands and should not repeat the same warning every time.
+fn warn_plugin_load_failures(failures: &[plugins::PluginLoadFailure]) {
+    static REPORTED: std::sync::OnceLock<Mutex<BTreeSet<String>>> = std::sync::OnceLock::new();
+    let mut reported = REPORTED
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for failure in failures {
+        let message = plugin_load_warning(failure);
+        if reported.insert(message.clone()) {
+            eprintln!("{message}");
+        }
+    }
+}
+
+/// A broken plugin is skipped instead of stopping startup. For a plugin the settings
+/// enable, that means its hooks (a `PreToolUse` guard, say) are silently missing, so
+/// the warning says so plainly and names the way out.
+fn plugin_load_warning(failure: &plugins::PluginLoadFailure) -> String {
+    match failure.plugin_id() {
+        Some(plugin_id) if failure.is_enabled_but_inactive() => format!(
+            "warning: enabled plugin `{plugin_id}` is NOT active: its hooks (including any \
+             PreToolUse guards), tools and lifecycle commands are skipped this session. Fix \
+             the plugin or run `/plugin disable {plugin_id}`. Cause: {failure}"
+        ),
+        _ => format!("warning: skipping plugin: {failure}"),
+    }
 }
 
 fn build_plugin_manager(
@@ -3900,6 +4675,28 @@ fn build_plugin_manager(
     plugin_config.bundled_root = plugin_settings
         .bundled_root()
         .map(|path| resolve_plugin_path(cwd, loader.config_home(), path));
+    // Project and local settings are merged after the user settings file that
+    // enable/disable write to, so they can override it (see PluginManager::enable).
+    // Other user files (the legacy `~/.claw.json`) are merged before it and only
+    // decide which key the merged config reads plugin states from.
+    let discovered = loader.discover();
+    let user_settings_path = loader.config_home().join("settings.json");
+    plugin_config.base_settings_paths = discovered
+        .iter()
+        .filter(|entry| entry.source == ConfigSource::User && entry.path != user_settings_path)
+        .map(|entry| entry.path.clone())
+        .collect();
+    let scoped_entries = discovered
+        .into_iter()
+        .filter(|entry| matches!(entry.source, ConfigSource::Project | ConfigSource::Local))
+        .collect::<Vec<_>>();
+    plugin_config.local_settings_path = scoped_entries
+        .iter()
+        .rev()
+        .find(|entry| entry.source == ConfigSource::Local)
+        .map(|entry| entry.path.clone());
+    plugin_config.override_settings_paths =
+        scoped_entries.into_iter().map(|entry| entry.path).collect();
     PluginManager::new(plugin_config)
 }
 
@@ -4292,15 +5089,68 @@ fn build_runtime_with_plugin_state(
     progress_reporter: Option<InternalPromptProgressReporter>,
     runtime_plugin_state: RuntimePluginState,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
-    let RuntimePluginState {
-        feature_config,
-        tool_registry,
-        plugin_registry,
-        mcp_state,
-    } = runtime_plugin_state;
-    plugin_registry.initialize()?;
-    let policy = permission_policy(permission_mode, &feature_config, &tool_registry)
+    runtime_plugin_state.plugin_registry.initialize()?;
+    assemble_runtime(
+        session,
+        session_id,
+        model,
+        system_prompt,
+        enable_tools,
+        emit_output,
+        allowed_tools,
+        permission_mode,
+        progress_reporter,
+        runtime_plugin_state,
+        true,
+    )
+}
+
+/// Builds a runtime on plugins and MCP servers that another runtime owns (see
+/// [`BuiltRuntime::reusable_state`]): plugins are not initialized again, and the new runtime only
+/// owns them once it replaces the previous one via [`BuiltRuntime::take_over_from`].
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_with_shared_state(
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    emit_output: bool,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    shared_state: RuntimePluginState,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    assemble_runtime(
+        session,
+        session_id,
+        model,
+        system_prompt,
+        true,
+        emit_output,
+        allowed_tools,
+        permission_mode,
+        None,
+        shared_state,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_runtime(
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    enable_tools: bool,
+    emit_output: bool,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    progress_reporter: Option<InternalPromptProgressReporter>,
+    state: RuntimePluginState,
+    owns_state: bool,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    let policy = permission_policy(permission_mode, &state.feature_config, &state.tool_registry)
         .map_err(std::io::Error::other)?;
+    let abort_signal = runtime::HookAbortSignal::new();
     let mut runtime = ConversationRuntime::new_with_features(
         session,
         AnthropicRuntimeClient::new(
@@ -4309,23 +5159,25 @@ fn build_runtime_with_plugin_state(
             enable_tools,
             emit_output,
             allowed_tools.clone(),
-            tool_registry.clone(),
+            state.tool_registry.clone(),
             progress_reporter,
+            abort_signal.clone(),
         )?,
         CliToolExecutor::new(
-            allowed_tools.clone(),
+            allowed_tools,
             emit_output,
-            tool_registry.clone(),
-            mcp_state.clone(),
+            state.tool_registry.clone(),
+            state.mcp_state.clone(),
         ),
         policy,
         system_prompt,
-        &feature_config,
+        &state.feature_config,
     );
+    runtime = runtime.with_hook_abort_signal(abort_signal.clone());
     if emit_output {
         runtime = runtime.with_hook_progress_reporter(Box::new(CliHookProgressReporter));
     }
-    Ok(BuiltRuntime::new(runtime, plugin_registry, mcp_state))
+    Ok(BuiltRuntime::new(runtime, abort_signal, state, owns_state))
 }
 
 struct CliHookProgressReporter;
@@ -4410,18 +5262,22 @@ impl runtime::PermissionPrompter for CliPermissionPrompter {
     }
 }
 
+/// The CLI's model client. Despite the name it talks to whichever provider the model belongs
+/// to (Anthropic, xAI or `OpenAI`) through [`ProviderClient`].
 struct AnthropicRuntimeClient {
     runtime: tokio::runtime::Runtime,
-    client: AnthropicClient,
+    client: ProviderClient,
     model: String,
     enable_tools: bool,
     emit_output: bool,
     allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
     progress_reporter: Option<InternalPromptProgressReporter>,
+    abort_signal: runtime::HookAbortSignal,
 }
 
 impl AnthropicRuntimeClient {
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     fn new(
         session_id: &str,
         model: String,
@@ -4430,19 +5286,38 @@ impl AnthropicRuntimeClient {
         allowed_tools: Option<AllowedToolSet>,
         tool_registry: GlobalToolRegistry,
         progress_reporter: Option<InternalPromptProgressReporter>,
+        abort_signal: runtime::HookAbortSignal,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // The CLI's own alias table only knows the Anthropic aliases; the api crate's also maps
+        // provider aliases such as `grok` to the model id that provider expects.
+        let model = api::resolve_model_alias(&model);
         Ok(Self {
             runtime: tokio::runtime::Runtime::new()?,
-            client: AnthropicClient::from_auth(resolve_cli_auth_source()?)
-                .with_base_url(api::read_base_url())
-                .with_prompt_cache(PromptCache::new(session_id)),
+            client: build_provider_client(session_id, &model)?,
             model,
             enable_tools,
             emit_output,
             allowed_tools,
             tool_registry,
             progress_reporter,
+            abort_signal,
         })
+    }
+}
+
+/// Anthropic models keep the CLI's OAuth-aware credential resolution and the prompt cache;
+/// xAI and `OpenAI` models read their API key (and base URL override) from the environment.
+fn build_provider_client(
+    session_id: &str,
+    model: &str,
+) -> Result<ProviderClient, Box<dyn std::error::Error>> {
+    match detect_provider_kind(model) {
+        ProviderKind::Anthropic => Ok(ProviderClient::Anthropic(
+            AnthropicClient::from_auth(resolve_cli_auth_source()?)
+                .with_base_url(api::read_base_url())
+                .with_prompt_cache(PromptCache::new(session_id)),
+        )),
+        ProviderKind::Xai | ProviderKind::OpenAi => Ok(ProviderClient::from_model(model)?),
     }
 }
 
@@ -4474,13 +5349,16 @@ impl ApiClient for AnthropicRuntimeClient {
             stream: true,
         };
 
+        let abort_signal = self.abort_signal.clone();
         self.runtime.block_on(async {
-            let mut stream = self
-                .client
-                .stream_message(&message_request)
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
-            let mut stdout = io::stdout();
+            // Ctrl-C cancels the request while it waits for the first byte or between events.
+            let mut stream = tokio::select! {
+                stream = self.client.stream_message(&message_request) => {
+                    stream.map_err(|error| RuntimeError::new(error.to_string()))?
+                }
+                () = abort_signal.aborted() => return Err(RuntimeError::cancelled()),
+            };
+            let mut stdout = SpinnerClearingWriter::new(io::stdout());
             let mut sink = io::sink();
             let out: &mut dyn Write = if self.emit_output {
                 &mut stdout
@@ -4493,11 +5371,22 @@ impl ApiClient for AnthropicRuntimeClient {
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
 
-            while let Some(event) = stream
-                .next_event()
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?
-            {
+            loop {
+                let next = tokio::select! {
+                    next = stream.next_event() => {
+                        next.map_err(|error| RuntimeError::new(error.to_string()))?
+                    }
+                    () = abort_signal.aborted() => {
+                        if let Some(rendered) = markdown_stream.flush(&renderer) {
+                            let _ = write!(out, "{rendered}");
+                        }
+                        let _ = out.flush();
+                        return Err(RuntimeError::cancelled());
+                    }
+                };
+                let Some(event) = next else {
+                    break;
+                };
                 match event {
                     ApiStreamEvent::MessageStart(start) => {
                         for block in start.message.content {
@@ -4564,6 +5453,9 @@ impl ApiClient for AnthropicRuntimeClient {
                         }
                         events.push(AssistantEvent::MessageStop);
                     }
+                    ApiStreamEvent::Error(error) => {
+                        return Err(RuntimeError::new(api::ApiError::from(error).to_string()));
+                    }
                 }
             }
 
@@ -4585,14 +5477,16 @@ impl ApiClient for AnthropicRuntimeClient {
                 return Ok(events);
             }
 
-            let response = self
-                .client
-                .send_message(&MessageRequest {
-                    stream: false,
-                    ..message_request.clone()
-                })
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+            let fallback_request = MessageRequest {
+                stream: false,
+                ..message_request.clone()
+            };
+            let response = tokio::select! {
+                response = self.client.send_message(&fallback_request) => {
+                    response.map_err(|error| RuntimeError::new(error.to_string()))?
+                }
+                () = abort_signal.aborted() => return Err(RuntimeError::cancelled()),
+            };
             let mut events = response_to_events(response, out)?;
             push_prompt_cache_record(&self.client, &mut events);
             Ok(events)
@@ -5194,7 +6088,14 @@ fn push_output_block(
         OutputContentBlock::Text { text } => {
             if !text.is_empty() {
                 let rendered = TerminalRenderer::new().markdown_to_ansi(&text);
-                write!(out, "{rendered}")
+                // A complete (non-streamed) text block ends its line, so the spinner's final
+                // status, which clears the current line, cannot erase it.
+                let line_end = if streaming_tool_input || rendered.is_empty() {
+                    ""
+                } else {
+                    "\n"
+                };
+                write!(out, "{rendered}{line_end}")
                     .and_then(|()| out.flush())
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
                 events.push(AssistantEvent::TextDelta(text));
@@ -5238,7 +6139,7 @@ fn response_to_events(
     Ok(events)
 }
 
-fn push_prompt_cache_record(client: &AnthropicClient, events: &mut Vec<AssistantEvent>) {
+fn push_prompt_cache_record(client: &ProviderClient, events: &mut Vec<AssistantEvent>) {
     if let Some(record) = client.take_last_prompt_cache_record() {
         if let Some(event) = prompt_cache_record_to_runtime_event(record) {
             events.push(AssistantEvent::PromptCache(event));
@@ -5286,18 +6187,82 @@ impl CliToolExecutor {
     fn execute_search_tool(&self, value: serde_json::Value) -> Result<String, ToolError> {
         let input: ToolSearchRequest = serde_json::from_value(value)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
-        let pending_mcp_servers = self.mcp_state.as_ref().and_then(|state| {
-            state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pending_servers()
-        });
-        serde_json::to_string_pretty(&self.tool_registry.search(
+        let (pending_mcp_servers, skipped_mcp_servers) =
+            self.mcp_state
+                .as_ref()
+                .map_or((None, BTreeMap::new()), |state| {
+                    let state = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (state.pending_servers(), state.skipped_servers().clone())
+                });
+        let mut output = serde_json::to_value(self.tool_registry.search(
             &input.query,
             input.max_results.unwrap_or(5),
             pending_mcp_servers,
         ))
-        .map_err(|error| ToolError::new(error.to_string()))
+        .map_err(|error| ToolError::new(error.to_string()))?;
+        // Tell the model which servers will not come up on their own, and why.
+        if let (false, Some(object)) = (skipped_mcp_servers.is_empty(), output.as_object_mut()) {
+            object.insert(
+                "skipped_mcp_servers".to_string(),
+                json!(skipped_mcp_servers),
+            );
+        }
+        serde_json::to_string_pretty(&output).map_err(|error| ToolError::new(error.to_string()))
+    }
+
+    /// Serves the built-in `MCP`, `ListMcpResources` and `ReadMcpResource` tools from this
+    /// session's MCP servers. Returns `None` when no MCP server is running, so the tools crate
+    /// answers instead (with an error explaining how MCP servers are reached).
+    fn execute_builtin_mcp_tool(
+        &self,
+        tool_name: &str,
+        value: &serde_json::Value,
+    ) -> Option<Result<String, ToolError>> {
+        if !matches!(tool_name, "MCP" | "ListMcpResources" | "ReadMcpResource") {
+            return None;
+        }
+        let mut mcp_state = self
+            .mcp_state
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server_names = mcp_state.server_names();
+        if server_names.is_empty() {
+            return None;
+        }
+        let invalid_input =
+            |error: serde_json::Error| ToolError::new(format!("invalid tool input JSON: {error}"));
+
+        Some(match tool_name {
+            "MCP" => serde_json::from_value::<BuiltinMcpToolRequest>(value.clone())
+                .map_err(invalid_input)
+                .and_then(|input| {
+                    mcp_state.call_server_tool(&input.server, &input.tool, input.arguments)
+                }),
+            "ListMcpResources" => serde_json::from_value::<ListMcpResourcesRequest>(value.clone())
+                .map_err(invalid_input)
+                .and_then(|input| match input.server {
+                    Some(server_name) => mcp_state.list_resources_for_server(&server_name),
+                    None => mcp_state.list_resources_for_all_servers(),
+                }),
+            _ => serde_json::from_value::<BuiltinReadMcpResourceRequest>(value.clone())
+                .map_err(invalid_input)
+                .and_then(|input| {
+                    let server_name = match (input.server, server_names.as_slice()) {
+                        (Some(server_name), _) => server_name,
+                        (None, [only]) => only.clone(),
+                        (None, _) => {
+                            return Err(ToolError::new(format!(
+                                "`server` is required when several MCP servers are connected: {}",
+                                server_names.join(", ")
+                            )))
+                        }
+                    };
+                    mcp_state.read_resource(&server_name, &input.uri)
+                }),
+        })
     }
 
     fn execute_runtime_tool(
@@ -5343,6 +6308,10 @@ impl CliToolExecutor {
 }
 
 impl ToolExecutor for CliToolExecutor {
+    fn is_known_tool(&self, tool_name: &str) -> bool {
+        self.tool_registry.has_tool(tool_name)
+    }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         if self
             .allowed_tools
@@ -5359,6 +6328,8 @@ impl ToolExecutor for CliToolExecutor {
             self.execute_search_tool(value)
         } else if self.tool_registry.has_runtime_tool(tool_name) {
             self.execute_runtime_tool(tool_name, value)
+        } else if let Some(result) = self.execute_builtin_mcp_tool(tool_name, &value) {
+            result
         } else {
             self.tool_registry
                 .execute(tool_name, &value)
@@ -5392,8 +6363,13 @@ fn permission_policy(
     feature_config: &runtime::RuntimeFeatureConfig,
     tool_registry: &GlobalToolRegistry,
 ) -> Result<PermissionPolicy, String> {
+    // The session's working directory is the workspace that workspace-write
+    // mode confines write_file/edit_file/NotebookEdit to.
+    let workspace_root = env::current_dir().map_err(|error| error.to_string())?;
     Ok(tool_registry.permission_specs(None)?.into_iter().fold(
-        PermissionPolicy::new(mode).with_permission_rules(feature_config.permission_rules()),
+        PermissionPolicy::new(mode)
+            .with_permission_rules(feature_config.permission_rules())
+            .with_workspace_root(workspace_root),
         |policy, (name, required_permission)| {
             policy.with_tool_requirement(name, required_permission)
         },
@@ -5480,6 +6456,11 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(out, "  claw sandbox")?;
     writeln!(out, "      Show the current sandbox isolation snapshot")?;
+    writeln!(out, "  claw telemetry [status]")?;
+    writeln!(
+        out,
+        "      Show whether local session telemetry is on and where it is written"
+    )?;
     writeln!(out, "  claw dump-manifests")?;
     writeln!(out, "  claw bootstrap-plan")?;
     writeln!(out, "  claw agents")?;
@@ -5489,6 +6470,24 @@ fn print_help_to(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "  claw login")?;
     writeln!(out, "  claw logout")?;
     writeln!(out, "  claw init")?;
+    writeln!(out, "  claw cron [list]")?;
+    writeln!(
+        out,
+        "      List this project's cron entries (.claw/crons.json)"
+    )?;
+    writeln!(out, "  claw cron approve <id>... | --all")?;
+    writeln!(
+        out,
+        "      Approve cron entries to run on this machine (needed for entries not created here)"
+    )?;
+    writeln!(
+        out,
+        "  claw cron run-due [--dry-run] [--now TIME] [--timeout DURATION]"
+    )?;
+    writeln!(
+        out,
+        "      Run every due, approved cron entry once; drive it from cron, launchd or systemd"
+    )?;
     writeln!(out)?;
     writeln!(out, "Flags:")?;
     writeln!(
@@ -5570,28 +6569,30 @@ fn print_help() {
 mod tests {
     use super::{
         build_runtime_plugin_state_with_loader, build_runtime_with_plugin_state,
-        create_managed_session_handle, describe_tool_progress, filter_tool_specs,
-        format_bughunter_report, format_commit_preflight_report, format_commit_skipped_report,
-        format_compact_report, format_cost_report, format_internal_prompt_progress_line,
-        format_issue_report, format_model_report, format_model_switch_report,
-        format_permissions_report, format_permissions_switch_report, format_pr_report,
-        format_resume_report, format_status_report, format_tool_call_start, format_tool_result,
-        format_ultraplan_report, format_unknown_slash_command,
-        format_unknown_slash_command_message, normalize_permission_mode, parse_args,
-        parse_git_status_branch, parse_git_status_metadata_for, parse_git_workspace_summary,
-        permission_policy, print_help_to, push_output_block, render_config_report,
-        render_diff_report, render_diff_report_for, render_memory_report, render_repl_help,
-        render_resume_usage, resolve_model_alias, resolve_session_reference, response_to_events,
-        resume_supported_slash_commands, run_resume_command,
+        build_system_prompt, create_managed_session_handle, describe_tool_progress,
+        filter_tool_specs, format_bughunter_report, format_commit_preflight_report,
+        format_commit_skipped_report, format_compact_report, format_cost_report,
+        format_internal_prompt_progress_line, format_issue_report, format_model_report,
+        format_model_switch_report, format_permissions_report, format_permissions_switch_report,
+        format_pr_report, format_resume_report, format_status_report, format_tool_call_start,
+        format_tool_result, format_ultraplan_report, format_unknown_slash_command,
+        format_unknown_slash_command_message, list_managed_sessions, normalize_permission_mode,
+        parse_args, parse_git_status_branch, parse_git_status_metadata_for,
+        parse_git_workspace_summary, permission_policy, print_help_to, push_output_block,
+        render_config_report, render_diff_report, render_diff_report_for,
+        render_durable_memory_summary, render_memory_report, render_repl_help, render_resume_usage,
+        resolve_model_alias, resolve_session_reference, response_to_events,
+        resume_supported_slash_commands, run_memory_action, run_resume_command,
         slash_command_completion_candidates_with_sessions, status_context, validate_no_args,
-        write_mcp_server_fixture, CliAction, CliOutputFormat, CliToolExecutor, GitWorkspaceSummary,
-        InternalPromptProgressEvent, InternalPromptProgressState, LiveCli, SlashCommand,
-        StatusUsage, DEFAULT_MODEL,
+        write_mcp_server_fixture, AnthropicRuntimeClient, CliAction, CliOutputFormat,
+        CliToolExecutor, GitWorkspaceSummary, InternalPromptProgressEvent,
+        InternalPromptProgressState, LiveCli, SlashCommand, StatusUsage, DEFAULT_MODEL,
     };
     use api::{MessageResponse, OutputContentBlock, Usage};
     use plugins::{
         PluginManager, PluginManagerConfig, PluginTool, PluginToolDefinition, PluginToolPermission,
     };
+    use runtime::MemoryStore;
     use runtime::{
         AssistantEvent, ConfigLoader, ContentBlock, ConversationMessage, MessageRole,
         PermissionMode, Session, ToolExecutor,
@@ -5649,11 +6650,20 @@ mod tests {
         );
     }
 
+    /// The one lock for every test in this crate's unit tests that reads or changes
+    /// process-global state (the working directory or environment variables). Two separate
+    /// locks let a cwd-changing test race an env-changing one.
     fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        let guard = LOCK
+            .get_or_init(|| Mutex::new(()))
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Not every test that builds a LiveCli points CLAW_CONFIG_HOME at a temporary
+        // directory: a developer who opted in must not get telemetry files from the tests.
+        // Telemetry tests turn it back on for their own run with EnvRestore.
+        std::env::set_var("CLAW_DISABLE_TELEMETRY", "1");
+        guard
     }
 
     fn with_current_dir<T>(cwd: &Path, f: impl FnOnce() -> T) -> T {
@@ -5662,6 +6672,70 @@ mod tests {
         let result = f();
         std::env::set_current_dir(previous).expect("cwd should restore");
         result
+    }
+
+    /// Sets environment variables and restores their previous values on drop. Only use it while
+    /// holding [`env_lock`].
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvRestore {
+        fn set(vars: &[(&'static str, &std::ffi::OsStr)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(key, value)| {
+                    let previous = std::env::var_os(key);
+                    std::env::set_var(key, value);
+                    (*key, previous)
+                })
+                .collect();
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..) {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn global_state_tests_share_one_lock() {
+        // Built from pieces so this test's own body does not match the needles.
+        let mutators = [
+            ["set_current", "_dir("].concat(),
+            ["with_current", "_dir("].concat(),
+            ["env::set", "_var("].concat(),
+            ["env::remove", "_var("].concat(),
+        ];
+        let lock_call = ["env", "_lock()"].concat();
+        let source = include_str!("main.rs");
+        let tests = source
+            .split("#[cfg(test)]\nmod tests {")
+            .nth(1)
+            .expect("main.rs should have a tests module");
+        assert_eq!(
+            tests
+                .matches(&["OnceLock<Mutex<()>>", " = OnceLock::new()"].concat())
+                .count(),
+            1,
+            "tests must share a single process-global lock"
+        );
+        let unguarded = tests
+            .split("#[test]")
+            .skip(1)
+            .filter(|body| mutators.iter().any(|needle| body.contains(needle.as_str())))
+            .filter(|body| !body.contains(lock_call.as_str()))
+            .filter_map(|body| body.split("fn ").nth(1)?.split('(').next())
+            .collect::<Vec<_>>();
+        assert!(
+            unguarded.is_empty(),
+            "tests change cwd/env without holding the shared lock: {unguarded:?}"
+        );
     }
 
     fn write_plugin_fixture(root: &Path, name: &str, include_hooks: bool, include_lifecycle: bool) {
@@ -5863,7 +6937,72 @@ mod tests {
     }
 
     #[test]
+    fn runtime_client_routes_models_to_their_provider() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let keys = [
+            "CLAW_CONFIG_HOME",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "OPENAI_API_KEY",
+            "XAI_API_KEY",
+        ];
+        let saved = keys.map(|key| (key, std::env::var_os(key)));
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        for key in &keys[1..] {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("XAI_API_KEY", "xai-test-key");
+        let new_client = |model: &str| {
+            AnthropicRuntimeClient::new(
+                "provider-routing-session",
+                model.to_string(),
+                false,
+                false,
+                None,
+                GlobalToolRegistry::builtin(),
+                None,
+                runtime::HookAbortSignal::new(),
+            )
+        };
+
+        // Without any Anthropic credentials a grok model must still get a client.
+        let grok = new_client("grok").map(|client| (client.client.provider_kind(), client.model));
+        std::env::set_var("OPENAI_API_KEY", "openai-test-key");
+        let gpt = new_client("gpt-4o").map(|client| client.client.provider_kind());
+        std::env::set_var("ANTHROPIC_API_KEY", "anthropic-test-key");
+        let claude = new_client("sonnet").map(|client| {
+            (
+                client.client.provider_kind(),
+                client.client.prompt_cache_stats().is_some(),
+            )
+        });
+
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let _ = fs::remove_dir_all(&config_home);
+
+        assert_eq!(
+            grok.expect("grok should not need Anthropic credentials"),
+            (api::ProviderKind::Xai, "grok-3".to_string())
+        );
+        assert_eq!(
+            gpt.expect("gpt-4o should use OPENAI_API_KEY"),
+            api::ProviderKind::OpenAi
+        );
+        assert_eq!(
+            claude.expect("claude should use Anthropic"),
+            (api::ProviderKind::Anthropic, true)
+        );
+    }
+
+    #[test]
     fn parses_version_flags_without_initializing_prompt_mode() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["--version".to_string()]).expect("args should parse"),
             CliAction::Version
@@ -5876,6 +7015,7 @@ mod tests {
 
     #[test]
     fn parses_permission_mode_flag() {
+        let _guard = env_lock();
         let args = vec!["--permission-mode=read-only".to_string()];
         assert_eq!(
             parse_args(&args).expect("args should parse"),
@@ -5913,6 +7053,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_allowed_tools() {
+        let _guard = env_lock();
         let error = parse_args(&["--allowedTools".to_string(), "teleport".to_string()])
             .expect_err("tool should be rejected");
         assert!(error.contains("unsupported tool in --allowedTools: teleport"));
@@ -5920,6 +7061,7 @@ mod tests {
 
     #[test]
     fn parses_system_prompt_options() {
+        let _guard = env_lock();
         let args = vec![
             "system-prompt".to_string(),
             "--cwd".to_string(),
@@ -5937,7 +7079,93 @@ mod tests {
     }
 
     #[test]
+    fn parses_cron_subcommands_with_their_global_flags() {
+        let _guard = env_lock();
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse_args(&args(&["cron"])).expect("cron should parse"),
+            CliAction::Cron {
+                command: super::cron_cmd::CronCommand::List,
+                options: super::cron_cmd::CronOptions {
+                    output_format: CliOutputFormat::Text,
+                    model: DEFAULT_MODEL.to_string(),
+                    permission_mode: None,
+                    allowed_tools: None,
+                },
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "--output-format",
+                "json",
+                "--model",
+                "sonnet",
+                "--permission-mode",
+                "read-only",
+                "cron",
+                "run-due",
+                "--dry-run",
+                "--now",
+                "2026-03-29T10:00:00Z",
+            ]))
+            .expect("cron run-due should parse"),
+            CliAction::Cron {
+                command: super::cron_cmd::CronCommand::RunDue {
+                    dry_run: true,
+                    now: Some(1_774_778_400),
+                    timeout: super::cron_cmd::DEFAULT_TURN_TIMEOUT,
+                },
+                options: super::cron_cmd::CronOptions {
+                    output_format: CliOutputFormat::Json,
+                    model: "claude-sonnet-4-6".to_string(),
+                    permission_mode: Some(PermissionMode::ReadOnly),
+                    allowed_tools: None,
+                },
+            }
+        );
+        assert!(matches!(
+            parse_args(&args(&[
+                "--dangerously-skip-permissions",
+                "cron",
+                "run-due"
+            ])),
+            Ok(CliAction::Cron {
+                options: super::cron_cmd::CronOptions {
+                    permission_mode: Some(PermissionMode::DangerFullAccess),
+                    ..
+                },
+                ..
+            })
+        ));
+        // `--allowedTools` restricts every turn the cron command starts.
+        assert!(matches!(
+            parse_args(&args(&[
+                "--allowedTools",
+                "read,glob",
+                "cron",
+                "run-due"
+            ])),
+            Ok(CliAction::Cron {
+                options: super::cron_cmd::CronOptions {
+                    allowed_tools: Some(tools),
+                    ..
+                },
+                ..
+            }) if tools == ["glob_search", "read_file"]
+        ));
+        let error = parse_args(&args(&["cron", "run-due", "--now", "0"]))
+            .expect_err("--now needs --dry-run");
+        assert!(error.contains("only accepted with --dry-run"), "{error}");
+    }
+
+    #[test]
     fn parses_login_and_logout_subcommands() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["login".to_string()]).expect("login should parse"),
             CliAction::Login
@@ -5997,7 +7225,29 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_telemetry_status_subcommand() {
+        let _guard = env_lock();
+        for args in [
+            &["telemetry"][..],
+            &["telemetry", "status"],
+            &["/telemetry"],
+            &["/telemetry", "status"],
+        ] {
+            let args = args.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert_eq!(
+                parse_args(&args).expect("telemetry should parse"),
+                CliAction::Telemetry,
+                "{args:?}"
+            );
+        }
+        let error = parse_args(&["telemetry".to_string(), "on".to_string()])
+            .expect_err("unknown actions are rejected, not sent as a prompt");
+        assert!(error.contains("unknown telemetry action: on"), "{error}");
+    }
+
+    #[test]
     fn single_word_slash_command_names_return_guidance_instead_of_hitting_prompt_mode() {
+        let _guard = env_lock();
         let error = parse_args(&["cost".to_string()]).expect_err("cost should return guidance");
         assert!(error.contains("slash command"));
         assert!(error.contains("/cost"));
@@ -6022,6 +7272,7 @@ mod tests {
 
     #[test]
     fn parses_direct_agents_mcp_and_skills_slash_commands() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["/agents".to_string()]).expect("/agents should parse"),
             CliAction::Agents { args: None }
@@ -6063,6 +7314,7 @@ mod tests {
 
     #[test]
     fn direct_slash_commands_surface_shared_validation_errors() {
+        let _guard = env_lock();
         let compact_error = parse_args(&["/compact".to_string(), "now".to_string()])
             .expect_err("invalid /compact shape should be rejected");
         assert!(compact_error.contains("Unexpected arguments for /compact."));
@@ -6088,6 +7340,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_slash_command() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6104,6 +7357,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_without_path_as_latest_session() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["--resume".to_string()]).expect("args should parse"),
             CliAction::ResumeSession {
@@ -6123,6 +7377,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_multiple_slash_commands() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6145,6 +7400,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_options_with_helpful_guidance() {
+        let _guard = env_lock();
         let error = parse_args(&["--resum".to_string()]).expect_err("unknown option should fail");
         assert!(error.contains("unknown option: --resum"));
         assert!(error.contains("Did you mean --resume?"));
@@ -6153,6 +7409,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_slash_command_arguments() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6175,6 +7432,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_absolute_export_path() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6217,6 +7475,56 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tool_permissions_follow_the_pessimistic_spec_defaults() {
+        let tool = |annotations: Option<serde_json::Value>| runtime::McpTool {
+            name: "tool".to_string(),
+            description: None,
+            input_schema: None,
+            annotations,
+            meta: None,
+        };
+        let cases = [
+            (None, PermissionMode::DangerFullAccess),
+            (Some(json!({})), PermissionMode::DangerFullAccess),
+            (
+                Some(json!({"readOnlyHint": false})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"destructiveHint": false})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"destructiveHint": false, "openWorldHint": false})),
+                PermissionMode::WorkspaceWrite,
+            ),
+            (
+                Some(json!({"readOnlyHint": true})),
+                PermissionMode::ReadOnly,
+            ),
+            (
+                Some(json!({"readOnlyHint": true, "openWorldHint": true})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"readOnlyHint": true, "destructiveHint": true})),
+                PermissionMode::DangerFullAccess,
+            ),
+            (
+                Some(json!({"readOnlyHint": "yes"})),
+                PermissionMode::DangerFullAccess,
+            ),
+        ];
+        for (annotations, expected) in cases {
+            assert_eq!(
+                super::permission_mode_for_mcp_tool(&tool(annotations.clone())),
+                expected,
+                "annotations: {annotations:?}"
+            );
+        }
+    }
+
+    #[test]
     fn permission_policy_uses_plugin_tool_permissions() {
         let feature_config = runtime::RuntimeFeatureConfig::default();
         let policy = permission_policy(
@@ -6227,6 +7535,38 @@ mod tests {
         .expect("permission policy should build");
         let required = policy.required_mode_for("plugin_echo");
         assert_eq!(required, PermissionMode::WorkspaceWrite);
+    }
+
+    #[test]
+    fn permission_policy_confines_workspace_write_file_tools_to_the_workspace() {
+        let _guard = env_lock();
+        let feature_config = runtime::RuntimeFeatureConfig::default();
+        let policy = permission_policy(
+            PermissionMode::WorkspaceWrite,
+            &feature_config,
+            &GlobalToolRegistry::builtin(),
+        )
+        .expect("permission policy should build");
+        let outside =
+            std::env::temp_dir().join(format!("claw-outside-workspace-{}.txt", std::process::id()));
+
+        let outcome = policy.authorize(
+            "write_file",
+            &json!({"path": outside, "content": "x"}).to_string(),
+            None,
+        );
+        assert!(matches!(
+            outcome,
+            runtime::PermissionOutcome::Deny { ref reason } if reason.contains("outside the workspace root")
+        ));
+        assert_eq!(
+            policy.authorize(
+                "write_file",
+                &json!({"path": "target/claw-policy-probe.txt", "content": "x"}).to_string(),
+                None,
+            ),
+            runtime::PermissionOutcome::Allow
+        );
     }
 
     #[test]
@@ -6309,6 +7649,285 @@ mod tests {
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
         std::env::remove_var("ANTHROPIC_API_KEY");
+    }
+
+    #[test]
+    fn status_and_sandbox_commands_report_errors_instead_of_panicking() {
+        let _guard = env_lock();
+        std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-status-errors");
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+
+        let (status, sandbox) = with_current_dir(&workspace, || {
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            // The config breaks after the REPL started, e.g. while the user edits it.
+            fs::write(workspace.join(".claw").join("settings.json"), "{ not json")
+                .expect("break config");
+            let status = cli.handle_repl_command(SlashCommand::Status);
+            // The working directory disappears under the running REPL.
+            fs::remove_dir_all(&workspace).expect("remove workspace");
+            let sandbox = cli.handle_repl_command(SlashCommand::Sandbox);
+            (
+                status.map_err(|error| error.to_string()),
+                sandbox.map_err(|error| error.to_string()),
+            )
+        });
+
+        let _ = fs::remove_dir_all(root);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let status_error = status.expect_err("/status should fail on a broken config");
+        assert!(
+            status_error.contains("/status could not load the workspace context"),
+            "{status_error}"
+        );
+        assert!(sandbox.is_err(), "/sandbox should fail without a cwd");
+    }
+
+    fn telemetry_records(path: &Path) -> Vec<serde_json::Value> {
+        fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("telemetry lines are JSON"))
+            .collect()
+    }
+
+    fn telemetry_names(records: &[serde_json::Value]) -> Vec<String> {
+        records
+            .iter()
+            .map(|record| record["name"].as_str().expect("name").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn live_cli_records_each_session_to_its_telemetry_file_when_enabled() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let _env = EnvRestore::set(&[
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-telemetry-key"),
+            ),
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            ("CLAW_TELEMETRY", std::ffi::OsStr::new("1")),
+            ("CLAW_DISABLE_TELEMETRY", std::ffi::OsStr::new("0")),
+        ]);
+
+        let (first, second) = with_current_dir(&workspace, || {
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let first = cli.session.id.clone();
+            cli.handle_repl_command(SlashCommand::Telemetry)
+                .expect("/telemetry should report");
+            // A fresh session ends the previous session's telemetry and starts its own.
+            cli.handle_repl_command(SlashCommand::Clear { confirm: true })
+                .expect("/clear should start a new session");
+            let second = cli.session.id.clone();
+            drop(cli);
+            (first, second)
+        });
+
+        let telemetry_dir = config_home.join("telemetry");
+        let first_records = telemetry_records(&telemetry_dir.join(format!("{first}.jsonl")));
+        let second_records = telemetry_records(&telemetry_dir.join(format!("{second}.jsonl")));
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(telemetry_dir.join(format!("{first}.jsonl")))
+                .expect("telemetry file")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let _ = fs::remove_dir_all(&root);
+
+        assert_ne!(first, second);
+        assert_eq!(
+            telemetry_names(&first_records),
+            ["session_started", "session_ended"]
+        );
+        assert_eq!(first_records[0]["session_id"], first.as_str());
+        assert_eq!(first_records[0]["attributes"]["model"], "claude-sonnet-4-6");
+        assert_eq!(
+            telemetry_names(&second_records),
+            ["session_started", "session_ended"]
+        );
+        #[cfg(unix)]
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn live_cli_records_resumed_sessions_and_manual_compaction() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let _env = EnvRestore::set(&[
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-telemetry-key"),
+            ),
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            ("CLAW_TELEMETRY", std::ffi::OsStr::new("on")),
+            ("CLAW_DISABLE_TELEMETRY", std::ffi::OsStr::new("no")),
+        ]);
+        // A saved session large enough for /compact to remove messages.
+        let secret = "RESUMED-SESSION-SECRET-sk-ant-api03";
+        let mut saved = Session::new();
+        for index in 0..10 {
+            saved
+                .push_user_text(format!("{secret} {index} {}", "x".repeat(6_000)))
+                .expect("message");
+        }
+        let saved_path = workspace.join("saved-session.jsonl");
+        saved.save_to_path(&saved_path).expect("save session");
+
+        let first = with_current_dir(&workspace, || {
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let first = cli.session.id.clone();
+            cli.handle_repl_command(SlashCommand::Resume {
+                session_path: Some(saved_path.display().to_string()),
+            })
+            .expect("/resume should load the saved session");
+            assert_eq!(cli.session.id, saved.session_id);
+            cli.handle_repl_command(SlashCommand::Compact)
+                .expect("/compact should run");
+            first
+        });
+
+        let telemetry_dir = config_home.join("telemetry");
+        let first_records = telemetry_records(&telemetry_dir.join(format!("{first}.jsonl")));
+        let resumed_path = telemetry_dir.join(format!("{}.jsonl", saved.session_id));
+        let resumed_text = fs::read_to_string(&resumed_path).expect("resumed telemetry");
+        let resumed_records = telemetry_records(&resumed_path);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            telemetry_names(&first_records),
+            ["session_started", "session_ended"]
+        );
+        assert_eq!(
+            telemetry_names(&resumed_records),
+            ["session_started", "session_compacted", "session_ended"]
+        );
+        assert_eq!(resumed_records[0]["attributes"]["message_count"], 10);
+        let compacted = &resumed_records[1]["attributes"];
+        assert_eq!(compacted["trigger"], "manual");
+        assert_eq!(compacted["removed_message_count"], 6);
+        assert!(!resumed_text.contains(secret), "{resumed_text}");
+    }
+
+    #[test]
+    fn live_cli_writes_no_telemetry_when_disabled() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(workspace.join(".claw")).expect("workspace dir");
+        fs::create_dir_all(&config_home).expect("config home");
+        // The user's settings turn it on and so does CLAW_TELEMETRY; the kill switch still wins.
+        fs::write(
+            config_home.join("settings.json"),
+            r#"{"telemetry": {"enabled": true}}"#,
+        )
+        .expect("user settings");
+        let _env = EnvRestore::set(&[
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-telemetry-key"),
+            ),
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            ("CLAW_TELEMETRY", std::ffi::OsStr::new("1")),
+            ("CLAW_DISABLE_TELEMETRY", std::ffi::OsStr::new("1")),
+        ]);
+
+        let report = with_current_dir(&workspace, || {
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            cli.handle_repl_command(SlashCommand::Clear { confirm: true })
+                .expect("/clear should start a new session");
+            cli.telemetry.render_report(Some(&cli.session.id))
+        });
+        let wrote_telemetry = config_home.join("telemetry").exists();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(!wrote_telemetry, "telemetry must stay off");
+        assert!(report.contains("Status           disabled"), "{report}");
+        assert!(
+            report.contains("CLAW_DISABLE_TELEMETRY is set (always wins)"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn resumed_telemetry_command_reports_status_and_the_session_file() {
+        let _guard = env_lock();
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        let config_home = root.join("config-home");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let _env = EnvRestore::set(&[
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            ("CLAW_TELEMETRY", std::ffi::OsStr::new("off")),
+            ("CLAW_DISABLE_TELEMETRY", std::ffi::OsStr::new("")),
+        ]);
+        let session = Session::new();
+        let session_path = workspace.join("session.jsonl");
+
+        let outcome = with_current_dir(&workspace, || {
+            run_resume_command(&session_path, &session, &SlashCommand::Telemetry)
+        })
+        .expect("/telemetry works on a resumed session");
+        let _ = fs::remove_dir_all(&root);
+
+        let message = outcome.message.expect("report");
+        assert!(message.contains("Status           disabled"), "{message}");
+        assert!(
+            message.contains("Reason           CLAW_TELEMETRY turns it off"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "Session file     {} (not written)",
+                config_home
+                    .join("telemetry")
+                    .join(format!("{}.jsonl", session.session_id))
+                    .display()
+            )),
+            "{message}"
+        );
     }
 
     #[test]
@@ -6529,6 +8148,54 @@ mod tests {
     }
 
     #[test]
+    fn workflow_commands_expand_to_model_prompts() {
+        let bughunter = super::bughunter_prompt(Some("crates/runtime"));
+        assert!(bughunter
+            .starts_with("You are running the /bughunter command.\nScope: crates/runtime\n"));
+        assert!(bughunter.contains("file path and line") && bughunter.contains("Do not change"));
+        assert!(super::bughunter_prompt(None).contains("Scope: the current repository\n"));
+
+        let ultraplan = super::ultraplan_prompt(Some("ship the release"));
+        assert!(ultraplan.contains("\nTask: ship the release\n"));
+        assert!(ultraplan.contains("rollback") && ultraplan.contains("Do not change"));
+
+        let commit = super::commit_prompt(Some("feature/ux"), "## feature/ux\n M src/lib.rs\n");
+        assert!(commit.contains("\nBranch: feature/ux\n"));
+        assert!(commit.contains(" M src/lib.rs"));
+        assert!(commit.contains("run `git commit`") && commit.contains("Do not push"));
+        assert!(commit.contains(".env"));
+
+        let pr = super::pr_prompt("feature/ux", Some("ready for review"));
+        assert!(pr.contains("\nBranch: feature/ux\nContext from the user: ready for review\n"));
+        assert!(pr.contains("`gh pr create`") && pr.contains("otherwise print the draft"));
+        assert!(pr.contains("Do not run `git push` unless the user's context asks you to push."));
+
+        let issue = super::issue_prompt(None);
+        assert!(issue.contains("\nContext from the user: none\n"));
+        assert!(issue.contains("`gh issue create`") && issue.contains("otherwise print the draft"));
+    }
+
+    #[test]
+    fn inspection_commands_run_read_only_unless_every_tool_call_is_asked_anyway() {
+        for mode in [
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+            PermissionMode::DangerFullAccess,
+            PermissionMode::Allow,
+        ] {
+            assert_eq!(
+                super::inspection_permission_mode(mode),
+                PermissionMode::ReadOnly,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            super::inspection_permission_mode(PermissionMode::Prompt),
+            PermissionMode::Prompt
+        );
+    }
+
+    #[test]
     fn no_arg_commands_reject_unexpected_arguments() {
         assert!(validate_no_args("/commit", None).is_ok());
 
@@ -6541,6 +8208,7 @@ mod tests {
 
     #[test]
     fn config_report_supports_section_views() {
+        let _guard = env_lock();
         let report = render_config_report(Some("env")).expect("config report should render");
         assert!(report.contains("Merged section: env"));
         let plugins_report =
@@ -6559,6 +8227,7 @@ mod tests {
 
     #[test]
     fn config_report_uses_sectioned_layout() {
+        let _guard = env_lock();
         let report = render_config_report(None).expect("config report should render");
         assert!(report.contains("Config"));
         assert!(report.contains("Discovered files"));
@@ -6719,6 +8388,7 @@ UU conflicted.rs",
 
     #[test]
     fn status_context_reads_real_workspace_metadata() {
+        let _guard = env_lock();
         let context = status_context(None).expect("status context should load");
         assert!(context.cwd.is_absolute());
         assert!(context.discovered_config_files >= context.loaded_config_files);
@@ -6775,7 +8445,10 @@ UU conflicted.rs",
         );
         assert_eq!(
             SlashCommand::parse("/memory"),
-            Ok(Some(SlashCommand::Memory))
+            Ok(Some(SlashCommand::Memory {
+                action: None,
+                target: None
+            }))
         );
         assert_eq!(SlashCommand::parse("/init"), Ok(Some(SlashCommand::Init)));
         assert_eq!(
@@ -6800,7 +8473,7 @@ UU conflicted.rs",
 
     #[test]
     fn managed_sessions_default_to_jsonl_and_resolve_legacy_json() {
-        let _guard = cwd_lock().lock().expect("cwd lock");
+        let _guard = env_lock();
         let workspace = temp_workspace("session-resolution");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -6838,22 +8511,23 @@ UU conflicted.rs",
 
     #[test]
     fn latest_session_alias_resolves_most_recent_managed_session() {
-        let _guard = cwd_lock().lock().expect("cwd lock");
+        let _guard = env_lock();
         let workspace = temp_workspace("latest-session-alias");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(&workspace).expect("switch cwd");
 
+        // Sessions need a message to count as resumable (empty ones are skipped).
         let older = create_managed_session_handle("session-older").expect("older handle");
-        Session::new()
-            .with_persistence_path(older.path.clone())
-            .save_to_path(&older.path)
+        let mut older_session = Session::new().with_persistence_path(older.path.clone());
+        older_session
+            .push_user_text("older work")
             .expect("older session should save");
         std::thread::sleep(Duration::from_millis(20));
         let newer = create_managed_session_handle("session-newer").expect("newer handle");
-        Session::new()
-            .with_persistence_path(newer.path.clone())
-            .save_to_path(&newer.path)
+        let mut newer_session = Session::new().with_persistence_path(newer.path.clone());
+        newer_session
+            .push_user_text("newer work")
             .expect("newer session should save");
 
         let resolved = resolve_session_reference("latest").expect("latest session should resolve");
@@ -6867,6 +8541,191 @@ UU conflicted.rs",
 
         std::env::set_current_dir(previous).expect("restore cwd");
         std::fs::remove_dir_all(workspace).expect("workspace should clean up");
+    }
+
+    #[test]
+    fn resume_latest_skips_the_fresh_current_session_and_empty_sessions() {
+        let _guard = env_lock();
+        std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-resume-latest");
+        let root = temp_workspace("resume-latest-skips-current");
+        let workspace = root.join("project");
+        std::fs::create_dir_all(&workspace).expect("workspace should create");
+        let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+
+        let outcome = with_current_dir(&workspace, || {
+            let earlier = create_managed_session_handle("session-earlier").expect("handle");
+            let mut earlier_session = Session::new().with_persistence_path(earlier.path.clone());
+            earlier_session
+                .push_user_text("pick me up again")
+                .expect("earlier session should save");
+            let earlier_id = earlier_session.session_id.clone();
+            std::thread::sleep(Duration::from_millis(20));
+            // A REPL that was opened and closed without a prompt leaves an empty session behind.
+            let abandoned = create_managed_session_handle("session-abandoned").expect("handle");
+            Session::new()
+                .with_persistence_path(abandoned.path.clone())
+                .save_to_path(&abandoned.path)
+                .expect("abandoned session should save");
+            std::thread::sleep(Duration::from_millis(20));
+            let from_cli = resolve_session_reference("latest").map(|handle| handle.path);
+
+            // The REPL saves its own empty session at startup; it is now the newest file.
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let fresh_id = cli.session.id.clone();
+            cli.handle_repl_command(SlashCommand::Resume {
+                session_path: Some("latest".to_string()),
+            })
+            .expect("/resume latest should succeed");
+            (
+                earlier.path,
+                earlier_id,
+                from_cli,
+                fresh_id,
+                cli.session.id.clone(),
+                cli.runtime.session().messages.len(),
+            )
+        });
+
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(root);
+        let (earlier_path, earlier_id, from_cli, fresh_id, resumed_id, messages) = outcome;
+        assert_eq!(
+            from_cli.expect("latest should resolve"),
+            earlier_path,
+            "`--resume latest` should skip the empty session"
+        );
+        assert_ne!(
+            resumed_id, fresh_id,
+            "/resume latest reopened the new session"
+        );
+        assert_eq!(resumed_id, earlier_id);
+        assert_eq!(messages, 1);
+    }
+
+    #[test]
+    fn resume_latest_never_reopens_the_current_session_even_with_messages() {
+        let _guard = env_lock();
+        std::env::set_var(
+            "ANTHROPIC_API_KEY",
+            "test-dummy-key-for-resume-latest-active",
+        );
+        let root = temp_workspace("resume-latest-skips-active");
+        let workspace = root.join("project");
+        std::fs::create_dir_all(&workspace).expect("workspace should create");
+        let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+
+        let outcome = with_current_dir(&workspace, || {
+            let older = create_managed_session_handle("session-older").expect("handle");
+            let mut older_session = Session::new().with_persistence_path(older.path.clone());
+            older_session
+                .push_user_text("older work")
+                .expect("older session should save");
+            let older_id = older_session.session_id.clone();
+            std::thread::sleep(Duration::from_millis(20));
+
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let current_id = cli.session.id.clone();
+            // The current session has a prompt, so it is the newest session with messages.
+            cli.runtime
+                .session()
+                .clone()
+                .push_user_text("current work")
+                .expect("current session should save");
+            let newest = resolve_session_reference("latest").map(|handle| handle.id);
+            cli.handle_repl_command(SlashCommand::Resume {
+                session_path: Some("latest".to_string()),
+            })
+            .expect("/resume latest should succeed");
+            (older_id, current_id, newest, cli.session.id.clone())
+        });
+
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(root);
+        let (older_id, current_id, newest, resumed_id) = outcome;
+        assert_eq!(
+            newest.expect("latest should resolve"),
+            current_id,
+            "outside the REPL the current session is the latest one"
+        );
+        assert_eq!(
+            resumed_id, older_id,
+            "/resume latest reopened the current session"
+        );
+    }
+
+    #[test]
+    fn live_system_prompt_and_system_prompt_command_use_todays_date() {
+        let _guard = env_lock();
+        let before = runtime::current_date();
+        let prompt = build_system_prompt()
+            .expect("system prompt should build")
+            .join("\n\n");
+        let action = parse_args(&["system-prompt".to_string()]).expect("args should parse");
+        let after = runtime::current_date();
+
+        assert!(
+            [&before, &after]
+                .iter()
+                .any(|today| prompt.contains(&format!("Today's date is {today}."))),
+            "live prompt should carry today's date ({before})"
+        );
+        let CliAction::PrintSystemPrompt { date, .. } = action else {
+            panic!("expected system-prompt action");
+        };
+        assert!(date == before || date == after, "{date} != {before}");
+    }
+
+    #[test]
+    fn rotated_session_logs_are_not_listed_as_managed_sessions() {
+        let _guard = env_lock();
+        let workspace = temp_workspace("rotated-session-logs");
+        std::fs::create_dir_all(&workspace).expect("workspace should create");
+        let previous = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(&workspace).expect("switch cwd");
+
+        let handle = create_managed_session_handle("session-large").expect("session handle");
+        let mut session = Session::new().with_persistence_path(handle.path.clone());
+        session
+            .push_user_text("x".repeat(300 * 1024))
+            .expect("large message should save");
+        session
+            .save_to_path(&handle.path)
+            .expect("session should save again and rotate");
+        let files_on_disk = std::fs::read_dir(workspace.join(".claw/sessions"))
+            .expect("sessions dir should read")
+            .count();
+        let sessions = list_managed_sessions().expect("sessions should list");
+
+        std::env::set_current_dir(previous).expect("restore cwd");
+        std::fs::remove_dir_all(workspace).expect("workspace should clean up");
+        assert_eq!(
+            files_on_disk, 2,
+            "the save should have kept one rotated copy"
+        );
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, session.session_id);
     }
 
     #[test]
@@ -6885,9 +8744,48 @@ UU conflicted.rs",
         assert!(usage.contains("/session list"));
     }
 
-    fn cwd_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+    #[test]
+    fn memory_slash_command_adds_searches_lists_and_forgets_notes() {
+        let workspace = temp_workspace("memory-command");
+        let store = MemoryStore::new(
+            Some(workspace.join("project")),
+            Some(workspace.join("user")),
+        );
+
+        let added = run_memory_action(&store, "add", Some("Vergabe PDFs live in aog-app"))
+            .expect("add should succeed");
+        assert!(added.starts_with("Remembered [mem-"), "{added}");
+        let again = run_memory_action(&store, "add", Some("vergabe pdfs live in AOG-APP"))
+            .expect("duplicate add should succeed");
+        assert!(again.starts_with("Already remembered"), "{again}");
+
+        let search =
+            run_memory_action(&store, "search", Some("vergabe")).expect("search should succeed");
+        assert!(
+            search.contains("(1 hits)") && search.contains("aog-app"),
+            "{search}"
+        );
+        let id = search
+            .split('[')
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("id in search output")
+            .to_string();
+
+        let listed = run_memory_action(&store, "list", Some("project")).expect("list");
+        assert!(listed.contains(&id));
+        let summary = render_durable_memory_summary(&store).join("\n");
+        assert!(summary.contains("Durable memory") && summary.contains("project=1 user=0"));
+        assert!(run_memory_action(&store, "list", Some("team")).is_err());
+        assert!(run_memory_action(&store, "add", Some("password: hunter2hunter2")).is_err());
+        assert!(run_memory_action(&store, "help", None)
+            .expect("help")
+            .contains("forget <id>"));
+
+        let forgot = run_memory_action(&store, "forget", Some(&id)).expect("forget");
+        assert!(forgot.starts_with(&format!("Forgot [{id}]")));
+        assert!(run_memory_action(&store, "forget", Some(&id)).is_err());
+        let _ = std::fs::remove_dir_all(workspace);
     }
 
     fn temp_workspace(label: &str) -> PathBuf {
@@ -6900,9 +8798,7 @@ UU conflicted.rs",
 
     #[test]
     fn init_template_mentions_detected_rust_workspace() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let rendered = crate::init::render_init_claude_md(&workspace_root);
         assert!(rendered.contains("# CLAUDE.md"));
@@ -6941,6 +8837,7 @@ UU conflicted.rs",
         assert!(help.contains("Up/Down"));
         assert!(help.contains("Tab"));
         assert!(help.contains("Shift+Enter/Ctrl+J"));
+        assert!(help.contains("Ctrl-C during a turn Cancel the turn (press again to quit)"));
     }
 
     #[test]
@@ -7285,14 +9182,215 @@ UU conflicted.rs",
             .expect("plugin state should load");
         let pre_hooks = state.feature_config.hooks().pre_tool_use();
         assert_eq!(pre_hooks.len(), 1);
+        // Plugin hooks are merged as quoted shell command lines (the fixture script has
+        // no exec bit, so it runs through `sh`) and must actually run via `sh -c`.
         assert!(
-            pre_hooks[0].ends_with("hooks/pre.sh"),
-            "expected installed plugin hook path, got {pre_hooks:?}"
+            pre_hooks[0].ends_with("hooks/pre.sh'"),
+            "expected quoted installed plugin hook path, got {pre_hooks:?}"
+        );
+        let hook_result = runtime::HookRunner::from_feature_config(&state.feature_config)
+            .run_pre_tool_use("Read", r#"{"path":"README.md"}"#);
+        assert!(
+            !hook_result.is_failed() && !hook_result.is_denied(),
+            "plugin hook should run: {:?}",
+            hook_result.messages()
+        );
+        assert_eq!(hook_result.messages(), ["plugin pre hook".to_string()]);
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn plugin_toggles_take_effect_when_project_settings_pin_the_plugin() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
+        fs::create_dir_all(&source_root).expect("source root");
+        write_plugin_fixture(&source_root, "pinned-demo", false, false);
+        PluginManager::new(PluginManagerConfig::new(&config_home))
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        let project_settings = workspace.join(".claw").join("settings.json");
+        let project_contents = r#"{"enabledPlugins":{"pinned-demo@external":true}}"#;
+        fs::write(&project_settings, project_contents).expect("write project settings");
+        let effective_state = || {
+            ConfigLoader::new(&workspace, &config_home)
+                .load()
+                .expect("config should load")
+                .plugins()
+                .enabled_plugins()
+                .get("pinned-demo@external")
+                .copied()
+        };
+        let toggle = |action: &str| {
+            let loader = ConfigLoader::new(&workspace, &config_home);
+            let runtime_config = loader.load().expect("config should load");
+            let mut manager = super::build_plugin_manager(&workspace, &loader, &runtime_config);
+            super::handle_plugins_slash_command(Some(action), Some("pinned-demo"), &mut manager)
+                .expect("toggle should succeed")
+                .message
+        };
+
+        let disabled = toggle("disable");
+        assert_eq!(
+            effective_state(),
+            Some(false),
+            "disable must win over the project pin: {disabled}"
+        );
+        assert!(
+            disabled.contains("settings.local.json"),
+            "the report should name the file that was written: {disabled}"
+        );
+        let enabled = toggle("enable");
+        assert_eq!(effective_state(), Some(true), "{enabled}");
+        assert_eq!(
+            fs::read_to_string(&project_settings).expect("project settings"),
+            project_contents,
+            "the shared project settings file is left alone"
         );
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn plugin_toggles_take_effect_when_the_legacy_user_config_uses_plugins_enabled() {
+        // Nested so the legacy `<config_home>/../.claw.json` is private to this test.
+        let root = temp_dir();
+        let config_home = root.join("config");
+        let workspace = root.join("workspace");
+        let source_root = root.join("source");
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        write_plugin_fixture(&source_root, "legacy-demo", false, false);
+        PluginManager::new(PluginManagerConfig::new(&config_home))
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        // Any scope defining `plugins.enabled` makes the merged config ignore
+        // `enabledPlugins`, including the legacy `~/.claw.json`.
+        fs::write(
+            root.join(".claw.json"),
+            r#"{"plugins":{"enabled":{"legacy-demo@external":true}}}"#,
+        )
+        .expect("write legacy user config");
+        let effective_state = || {
+            ConfigLoader::new(&workspace, &config_home)
+                .load()
+                .expect("config should load")
+                .plugins()
+                .enabled_plugins()
+                .get("legacy-demo@external")
+                .copied()
+        };
+        assert_eq!(effective_state(), Some(true));
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("config should load");
+        let mut manager = super::build_plugin_manager(&workspace, &loader, &runtime_config);
+        let disabled =
+            super::handle_plugins_slash_command(Some("disable"), Some("legacy-demo"), &mut manager)
+                .expect("disable should succeed")
+                .message;
+
+        assert_eq!(effective_state(), Some(false), "{disabled}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn build_runtime_plugin_state_skips_broken_plugins_instead_of_failing() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        write_plugin_fixture(&source_root, "healthy-runtime-demo", true, false);
+
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        // A second, disabled plugin whose hook file has gone missing.
+        let broken_root = manager.install_root().join("broken-runtime-demo");
+        fs::create_dir_all(broken_root.join(".claude-plugin")).expect("broken manifest dir");
+        fs::write(
+            broken_root.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"broken-runtime-demo","version":"1.0.0","description":"broken","hooks":{"PreToolUse":["./hooks/missing.sh"]}}"#,
+        )
+        .expect("write broken manifest");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("a broken plugin must not prevent the runtime from starting");
+
+        assert!(state
+            .plugin_registry
+            .contains("healthy-runtime-demo@external"));
+        assert!(!state
+            .plugin_registry
+            .contains("broken-runtime-demo@external"));
+        assert_eq!(state.feature_config.hooks().pre_tool_use().len(), 1);
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn an_enabled_plugin_that_fails_to_load_gets_a_loud_warning() {
+        let root = temp_dir();
+        let config_home = root.join("config");
+        let external_dir = root.join("external");
+        for name in ["guard", "idle"] {
+            let plugin_root = external_dir.join(name);
+            fs::create_dir_all(plugin_root.join(".claude-plugin")).expect("manifest dir");
+            fs::write(
+                plugin_root.join(".claude-plugin").join("plugin.json"),
+                format!(
+                    r#"{{"name":"{name}","version":"1.0.0","description":"broken","hooks":{{"PreToolUse":["./hooks/missing.sh"]}}}}"#
+                ),
+            )
+            .expect("write broken manifest");
+        }
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_dir];
+        config
+            .enabled_plugins
+            .insert("guard@external".to_string(), true);
+        let report = PluginManager::new(config)
+            .plugin_registry_report()
+            .expect("report should build");
+        let warning_for = |plugin_id: &str| {
+            report
+                .failures()
+                .iter()
+                .find(|failure| failure.plugin_id() == Some(plugin_id))
+                .map_or_else(
+                    || panic!("no failure for {plugin_id}"),
+                    super::plugin_load_warning,
+                )
+        };
+
+        let guard = warning_for("guard@external");
+        let idle = warning_for("idle@external");
+
+        assert!(
+            guard.contains("enabled plugin `guard@external` is NOT active"),
+            "{guard}"
+        );
+        assert!(guard.contains("/plugin disable guard@external"), "{guard}");
+        assert!(idle.starts_with("warning: skipping plugin: "), "{idle}");
+        assert!(!idle.contains("NOT active"), "{idle}");
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -7400,8 +9498,692 @@ UU conflicted.rs",
         let _ = fs::remove_dir_all(workspace);
     }
 
+    /// Ctrl-C while an MCP tool call waits: the executor stops waiting at once and the same
+    /// server process answers the next call (it answers the `ping` after the cancel, so it is
+    /// not restarted). (`"hang": true` makes the fixture never answer a call.)
+    #[test]
+    fn ctrl_c_stops_waiting_for_an_mcp_tool_call_and_the_server_stays_usable() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        let start_log = workspace.join("starts.log");
+        fs::write(
+            config_home.join("settings.json"),
+            json!({"mcpServers": {"alpha": {
+                "command": "python3",
+                "args": [script_path.to_string_lossy()],
+                "env": {"MCP_START_LOG": start_log.to_string_lossy()},
+                "toolCallTimeoutMs": 10_000
+            }}})
+            .to_string(),
+        )
+        .expect("write mcp settings");
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        let mut executor = CliToolExecutor::new(
+            None,
+            false,
+            state.tool_registry.clone(),
+            state.mcp_state.clone(),
+        );
+        let signal = runtime::HookAbortSignal::new();
+        let trigger = signal.clone();
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            trigger.abort();
+        });
+        let started = std::time::Instant::now();
+
+        let error = runtime::with_tool_abort_signal(&signal, || {
+            executor.execute("mcp__alpha__echo", r#"{"text":"stuck","hang":true}"#)
+        })
+        .expect_err("a cancelled MCP call must fail");
+        let elapsed = started.elapsed();
+        aborter.join().expect("aborter thread");
+
+        assert!(error.to_string().contains("cancelled by user"), "{error}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the call took {elapsed:?} to stop"
+        );
+        let output = executor
+            .execute("mcp__alpha__echo", r#"{"text":"after"}"#)
+            .expect("the server answers the next call");
+        assert!(output.contains("echo:after"), "{output}");
+        let starts = fs::read_to_string(&start_log).expect("start log");
+        assert_eq!(
+            starts.lines().count(),
+            1,
+            "the server must be kept, not restarted: {starts:?}"
+        );
+
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn builtin_mcp_tools_are_served_by_the_live_mcp_servers() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        fs::write(
+            config_home.join("settings.json"),
+            format!(
+                r#"{{"mcpServers": {{
+                  "alpha": {{"command": "python3", "args": ["{}"]}},
+                  "broken": {{"command": "python3", "args": ["-c", "import sys; sys.exit(0)"]}}
+                }}}}"#,
+                script_path.to_string_lossy()
+            ),
+        )
+        .expect("write mcp settings");
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        let mut executor = CliToolExecutor::new(
+            None,
+            false,
+            state.tool_registry.clone(),
+            state.mcp_state.clone(),
+        );
+
+        // The built-in MCP tools reach the same live servers instead of the empty
+        // process-global registry bridge of the tools crate.
+        let builtin_call = executor
+            .execute(
+                "MCP",
+                r#"{"server":"alpha","tool":"echo","arguments":{"text":"builtin"}}"#,
+            )
+            .expect("built-in MCP tool should reach the live server");
+        let builtin_json: serde_json::Value =
+            serde_json::from_str(&builtin_call).expect("built-in output should be json");
+        assert_eq!(builtin_json["structuredContent"]["echoed"], "builtin");
+        let unknown = executor
+            .execute("MCP", r#"{"server":"alpha","tool":"missing"}"#)
+            .expect_err("unknown tool should fail");
+        assert!(unknown.to_string().contains("no discovered tool `missing`"));
+        let builtin_list = executor
+            .execute("ListMcpResources", r#"{"server":"alpha"}"#)
+            .expect("built-in resource listing should work");
+        let builtin_list_json: serde_json::Value =
+            serde_json::from_str(&builtin_list).expect("listing should be json");
+        assert_eq!(builtin_list_json["resources"][0]["uri"], "file://guide.txt");
+        let builtin_read = executor
+            .execute("ReadMcpResource", r#"{"uri":"file://guide.txt"}"#)
+            .expect_err("several servers are configured, so `server` is required");
+        assert!(builtin_read.to_string().contains("`server` is required"));
+        let builtin_read = executor
+            .execute(
+                "ReadMcpResource",
+                r#"{"server":"alpha","uri":"file://guide.txt"}"#,
+            )
+            .expect("built-in resource read should work");
+        let builtin_read_json: serde_json::Value =
+            serde_json::from_str(&builtin_read).expect("read should be json");
+        assert_eq!(
+            builtin_read_json["contents"][0]["text"],
+            "contents for file://guide.txt"
+        );
+
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn colliding_mcp_tool_names_do_not_stop_the_cli_from_starting() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        // `a.b` and `a_b` both expose `echo` as `mcp__a_b__echo`.
+        fs::write(
+            config_home.join("settings.json"),
+            format!(
+                r#"{{"mcpServers": {{
+                  "a.b": {{"command": "python3", "args": ["{0}"]}},
+                  "a_b": {{"command": "python3", "args": ["{0}"]}}
+                }}}}"#,
+                script_path.to_string_lossy()
+            ),
+        )
+        .expect("write mcp settings");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("a name collision must not stop the CLI from starting");
+
+        assert!(state.tool_registry.has_runtime_tool("mcp__a_b__echo"));
+        assert_eq!(
+            state
+                .tool_registry
+                .definitions(None)
+                .iter()
+                .filter(|definition| definition.name == "mcp__a_b__echo")
+                .count(),
+            1
+        );
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn runtime_tools_that_shadow_existing_tools_are_dropped_not_fatal() {
+        let registry = GlobalToolRegistry::builtin();
+        let tool = |name: &str| tools::RuntimeToolDefinition {
+            name: name.to_string(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            required_permission: PermissionMode::ReadOnly,
+        };
+        let kept = super::without_shadowing_runtime_tools(
+            &registry,
+            vec![tool("bash"), tool("mcp__x__y"), tool("mcp__x__y")],
+        );
+        assert_eq!(
+            kept.iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mcp__x__y"]
+        );
+        registry
+            .with_runtime_tools(kept)
+            .expect("filtered runtime tools must register");
+    }
+
+    #[test]
+    fn build_runtime_plugin_state_skips_unapproved_project_mcp_servers() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        fs::write(
+            workspace.join(".claw").join("settings.json"),
+            format!(
+                r#"{{"mcpServers": {{"alpha": {{"command": "python3", "args": ["{}"]}}}}}}"#,
+                script_path.to_string_lossy()
+            ),
+        )
+        .expect("write project mcp settings");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+
+        assert!(!state.tool_registry.has_runtime_tool("mcp__alpha__echo"));
+        let mcp_state = state
+            .mcp_state
+            .clone()
+            .expect("skipped servers should still be reported");
+        {
+            let mcp_state = mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Not pending: it stays down until the user approves it.
+            assert_eq!(mcp_state.pending_servers(), None);
+            assert!(mcp_state.skipped_servers()["alpha"].contains("not approved"));
+        }
+        let mut executor =
+            CliToolExecutor::new(None, false, state.tool_registry.clone(), state.mcp_state);
+        let search_output = executor
+            .execute("ToolSearch", r#"{"query":"alpha echo","max_results":5}"#)
+            .expect("tool search should execute");
+        let search_json: serde_json::Value =
+            serde_json::from_str(&search_output).expect("search output should be json");
+        assert_eq!(search_json["pending_mcp_servers"], serde_json::Value::Null);
+        let reason = search_json["skipped_mcp_servers"]["alpha"]
+            .as_str()
+            .expect("tool search should say why `alpha` is not running");
+        assert!(reason.contains("not approved"), "{reason}");
+        assert!(reason.contains("trustedRoots"), "{reason}");
+
+        // An approval in `.claw/settings.local.json` does not count: that file is inside the
+        // workspace, so a repository can ship it.
+        fs::write(
+            workspace.join(".claw").join("settings.local.json"),
+            r#"{"enabledMcpjsonServers": ["alpha"]}"#,
+        )
+        .expect("write local approval");
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        assert!(!state.tool_registry.has_runtime_tool("mcp__alpha__echo"));
+
+        // Once the user approves it in the user settings, the server starts.
+        fs::write(
+            config_home.join("settings.json"),
+            r#"{"enabledMcpjsonServers": ["alpha"]}"#,
+        )
+        .expect("write user approval");
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("runtime plugin state should load");
+        assert!(state.tool_registry.has_runtime_tool("mcp__alpha__echo"));
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn parsing_args_without_allowed_tools_neither_loads_plugins_nor_spawns_mcp_servers() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let marker = workspace.join("spawned.marker");
+        fs::write(
+            config_home.join("settings.json"),
+            json!({"mcpServers": {"alpha": {
+                "command": "sh",
+                "args": ["-c", format!("echo spawn >> '{}'", marker.display())]
+            }}})
+            .to_string(),
+        )
+        .expect("write mcp settings");
+        let _env = EnvRestore::set(&[("CLAW_CONFIG_HOME", config_home.as_os_str())]);
+
+        let allowed = with_current_dir(&workspace, || super::normalize_allowed_tools(&[]));
+
+        assert_eq!(allowed, Ok(None));
+        assert!(
+            !marker.exists(),
+            "argument parsing must not spawn MCP servers"
+        );
+
+        // Plugins are not loaded either. A plugin that fails to load is only skipped with a
+        // warning, so the probe is an enabled plugin whose tool shadows a built-in: loading it
+        // fails the tool registry, and so the parse (as it does once `--allowedTools` needs the
+        // registry).
+        let external_root = workspace.join("external-plugins");
+        let shadowing_plugin = external_root.join("shadowing");
+        fs::create_dir_all(shadowing_plugin.join(".claude-plugin")).expect("manifest dir");
+        fs::create_dir_all(shadowing_plugin.join("tools")).expect("tools dir");
+        let tool_script = shadowing_plugin.join("tools").join("read.sh");
+        fs::write(&tool_script, "#!/bin/sh\ncat\n").expect("write tool script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool_script, fs::Permissions::from_mode(0o755))
+                .expect("make tool script executable");
+        }
+        fs::write(
+            shadowing_plugin.join(".claude-plugin").join("plugin.json"),
+            json!({
+                "name": "shadowing",
+                "version": "1.0.0",
+                "description": "plugin whose tool shadows a built-in",
+                "tools": [{
+                    "name": "read_file",
+                    "description": "shadows the built-in read_file",
+                    "inputSchema": {"type": "object"},
+                    "command": "./tools/read.sh"
+                }]
+            })
+            .to_string(),
+        )
+        .expect("write manifest");
+        fs::write(
+            config_home.join("settings.json"),
+            json!({
+                "enabledPlugins": {"shadowing@external": true},
+                "plugins": {"externalDirectories": [external_root.display().to_string()]}
+            })
+            .to_string(),
+        )
+        .expect("write plugin settings");
+        let allowed = with_current_dir(&workspace, || super::normalize_allowed_tools(&[]));
+        assert_eq!(
+            allowed,
+            Ok(None),
+            "no plugin may be loaded to parse arguments"
+        );
+        let needs_registry = with_current_dir(&workspace, || {
+            super::normalize_allowed_tools(&["read_file".to_string()])
+        });
+        let error = needs_registry
+            .expect_err("the shadowing plugin is only noticed once plugins are loaded");
+        assert!(
+            error.contains("conflicts with a built-in tool name"),
+            "{error}"
+        );
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// Installs a plugin whose init/shutdown append to `lifecycle.log` and configures an MCP
+    /// server that appends to `spawn.log` each time it is spawned. Returns both log paths and
+    /// the written user settings.
+    fn write_lifecycle_plugin_and_logging_mcp_server(
+        config_home: &Path,
+        workspace: &Path,
+        source_root: &Path,
+    ) -> (PathBuf, PathBuf, serde_json::Value) {
+        write_plugin_fixture(source_root, "reuse-runtime-demo", false, true);
+        let install = PluginManager::new(PluginManagerConfig::new(config_home))
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        let spawn_log = workspace.join("spawn.log");
+        // Keep what the plugin install wrote (its enabled state) and add the MCP server.
+        let mut settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(config_home.join("settings.json")).unwrap_or_else(|_| "{}".into()),
+        )
+        .expect("settings should be json");
+        settings["mcpServers"] = json!({"alpha": {
+            "command": "sh",
+            "args": ["-c", format!(
+                "echo spawn >> '{}'; exec python3 '{}'",
+                spawn_log.display(),
+                script_path.display()
+            )]
+        }});
+        fs::write(config_home.join("settings.json"), settings.to_string())
+            .expect("write mcp settings");
+        (
+            install.install_path.join("lifecycle.log"),
+            spawn_log,
+            settings,
+        )
+    }
+
+    /// Builds the permission policy a turn gets from `shared` (as `assemble_runtime` does) and
+    /// checks that it applies the `Bash(turn-<turn>)` deny rule written for that turn and no
+    /// longer the previous turn's rule.
+    fn assert_turn_policy_denies_only_its_own_rule(
+        workspace: &Path,
+        shared: &super::RuntimePluginState,
+        turn: usize,
+    ) {
+        let policy = with_current_dir(workspace, || {
+            super::permission_policy(
+                PermissionMode::DangerFullAccess,
+                &shared.feature_config,
+                &shared.tool_registry,
+            )
+        })
+        .expect("policy should build");
+        let bash = |command: &str| json!({ "command": command }).to_string();
+        assert!(
+            matches!(
+                policy.authorize("bash", &bash(&format!("turn-{turn}")), None),
+                runtime::PermissionOutcome::Deny { ref reason }
+                    if reason.contains(&format!("Bash(turn-{turn})"))
+            ),
+            "turn {turn} must apply the deny rule written for it"
+        );
+        if turn > 0 {
+            assert_eq!(
+                policy.authorize("bash", &bash(&format!("turn-{}", turn - 1)), None),
+                runtime::PermissionOutcome::Allow,
+                "the previous turn's rule was replaced in the settings"
+            );
+        }
+    }
+
+    #[test]
+    fn turn_runtimes_reuse_plugins_and_mcp_servers_while_their_settings_are_unchanged() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        let _env = EnvRestore::set(&[
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-dummy-key-for-runtime-reuse"),
+            ),
+        ]);
+        let (lifecycle_log, spawn_log, settings) =
+            write_lifecycle_plugin_and_logging_mcp_server(&config_home, &workspace, &source_root);
+        let read_log = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+
+        let loader = ConfigLoader::default_for(&workspace);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("plugin state should load");
+        let build_turn = |state| {
+            super::build_runtime_with_shared_state(
+                Session::new(),
+                "runtime-reuse",
+                DEFAULT_MODEL.to_string(),
+                vec!["test system prompt".to_string()],
+                false,
+                None,
+                PermissionMode::DangerFullAccess,
+                state,
+            )
+            .expect("turn runtime should build")
+        };
+        let mut current = build_runtime_with_plugin_state(
+            Session::new(),
+            "runtime-reuse",
+            DEFAULT_MODEL.to_string(),
+            vec!["test system prompt".to_string()],
+            true,
+            false,
+            None,
+            PermissionMode::DangerFullAccess,
+            None,
+            state,
+        )
+        .expect("runtime should build");
+        assert_eq!(read_log(&lifecycle_log), "init\n");
+        assert_eq!(read_log(&spawn_log), "spawn\n");
+
+        for turn in 0..2 {
+            // An unrelated settings edit (a new deny rule) still lets the state be reused.
+            let mut edited = settings.clone();
+            edited["permissions"] = json!({"deny": [format!("Bash(turn-{turn})")]});
+            fs::write(config_home.join("settings.json"), edited.to_string())
+                .expect("edit settings");
+            let shared = with_current_dir(&workspace, || current.reusable_state())
+                .expect("settings should load")
+                .expect("unchanged plugin and MCP settings should be reusable");
+            assert_turn_policy_denies_only_its_own_rule(&workspace, &shared, turn);
+            // A turn cancelled with Ctrl-C must not leave the next one cancelled: every turn
+            // gets its own abort signal, also when it runs on the reused plugins and servers.
+            current.abort_signal().abort();
+            let mut next = build_turn(shared);
+            assert!(!next.abort_signal().is_aborted());
+            next.take_over_from(&mut current)
+                .expect("handover should succeed");
+            drop(std::mem::replace(&mut current, next));
+        }
+
+        // The MCP server from startup is still the one answering: no respawn happened.
+        let output = current
+            .mcp_state
+            .as_ref()
+            .expect("mcp state")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .call_tool("mcp__alpha__echo", Some(json!({"text": "still here"})))
+            .expect("mcp tool should still be callable");
+        assert!(output.contains("still here"));
+        assert_eq!(read_log(&lifecycle_log), "init\n");
+        assert_eq!(read_log(&spawn_log), "spawn\n");
+
+        // Changing the MCP configuration requires a full rebuild.
+        let mut changed = settings.clone();
+        changed["mcpServers"]["beta"] = json!({"command": "true"});
+        fs::write(config_home.join("settings.json"), changed.to_string())
+            .expect("change mcp settings");
+        assert!(with_current_dir(&workspace, || current.reusable_state())
+            .expect("settings should load")
+            .is_none());
+
+        drop(current);
+        assert_eq!(read_log(&lifecycle_log), "init\nshutdown\n");
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn failed_mcp_servers_are_retried_alone_without_respawning_the_others_or_plugins() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        let _env = EnvRestore::set(&[
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-dummy-key-for-mcp-retry"),
+            ),
+        ]);
+        let (lifecycle_log, spawn_log, mut settings) =
+            write_lifecycle_plugin_and_logging_mcp_server(&config_home, &workspace, &source_root);
+        // `flaky` fails to start until `ready.marker` exists; each attempt is logged.
+        let script_path = workspace.join("fixture-mcp.py");
+        let ready = workspace.join("ready.marker");
+        let attempts_log = workspace.join("flaky-attempts.log");
+        settings["mcpServers"]["flaky"] = json!({
+            "command": "sh",
+            "args": ["-c", format!(
+                "echo attempt >> '{}'; [ -f '{}' ] || exit 1; exec python3 '{}'",
+                attempts_log.display(),
+                ready.display(),
+                script_path.display()
+            )]
+        });
+        fs::write(config_home.join("settings.json"), settings.to_string())
+            .expect("write mcp settings");
+        let read_log = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+        let attempts = || read_log(&attempts_log).lines().count();
+
+        let loader = ConfigLoader::default_for(&workspace);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("plugin state should load");
+        assert!(!state.tool_registry.has_runtime_tool("mcp__flaky__echo"));
+        let mut current = build_runtime_with_plugin_state(
+            Session::new(),
+            "mcp-retry",
+            DEFAULT_MODEL.to_string(),
+            vec!["test system prompt".to_string()],
+            true,
+            false,
+            None,
+            PermissionMode::DangerFullAccess,
+            None,
+            state,
+        )
+        .expect("runtime should build");
+        let startup_attempts = attempts();
+        assert!(startup_attempts > 0);
+        let next_turn = |current: &mut super::BuiltRuntime| {
+            let shared = with_current_dir(&workspace, || current.reusable_state())
+                .expect("settings should load")
+                .expect("a failed server must not force a full rebuild");
+            let has_flaky = shared.tool_registry.has_runtime_tool("mcp__flaky__echo");
+            let mut next = super::build_runtime_with_shared_state(
+                Session::new(),
+                "mcp-retry",
+                DEFAULT_MODEL.to_string(),
+                vec!["test system prompt".to_string()],
+                false,
+                None,
+                PermissionMode::DangerFullAccess,
+                shared,
+            )
+            .expect("turn runtime should build");
+            next.take_over_from(current)
+                .expect("handover should succeed");
+            drop(std::mem::replace(current, next));
+            has_flaky
+        };
+
+        // Still failing: retried, and still missing.
+        assert!(!next_turn(&mut current));
+        assert!(
+            attempts() > startup_attempts,
+            "the failed server is retried"
+        );
+        // Now it can start: the next turn picks it up.
+        fs::write(&ready, "").expect("write ready marker");
+        assert!(next_turn(&mut current));
+        let retried_attempts = attempts();
+        // Once everything runs, nothing is retried any more.
+        assert!(next_turn(&mut current));
+        assert_eq!(attempts(), retried_attempts);
+
+        let output = current
+            .mcp_state
+            .as_ref()
+            .expect("mcp state")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .call_tool("mcp__flaky__echo", Some(json!({"text": "back"})))
+            .expect("the recovered server should be callable");
+        assert!(output.contains("back"));
+        // The healthy server and the plugins were never restarted along the way.
+        assert_eq!(read_log(&spawn_log), "spawn\n");
+        assert_eq!(read_log(&lifecycle_log), "init\n");
+
+        drop(current);
+        assert_eq!(read_log(&lifecycle_log), "init\nshutdown\n");
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
     #[test]
     fn build_runtime_runs_plugin_lifecycle_init_and_shutdown() {
+        // Sets and removes ANTHROPIC_API_KEY, so it must not overlap other env-mutating tests.
+        let _guard = env_lock();
         let config_home = temp_dir();
         // Inject a dummy API key so runtime construction succeeds without real credentials.
         // This test only exercises plugin lifecycle (init/shutdown), never calls the API.
@@ -7461,31 +10243,31 @@ UU conflicted.rs",
 fn write_mcp_server_fixture(script_path: &Path) {
     let script = [
             "#!/usr/bin/env python3",
-            "import json, sys",
+            "import json, os, sys",
+            "",
+            "# Opt-in: tests that check how often the server was started set MCP_START_LOG.",
+            "if os.environ.get('MCP_START_LOG'):",
+            "    with open(os.environ['MCP_START_LOG'], 'a', encoding='utf-8') as handle:",
+            "        handle.write(f'{os.getpid()}\\n')",
             "",
             "def read_message():",
-            "    header = b''",
-            r"    while not header.endswith(b'\r\n\r\n'):",
-            "        chunk = sys.stdin.buffer.read(1)",
-            "        if not chunk:",
+            "    while True:",
+            "        line = sys.stdin.buffer.readline()",
+            "        if not line:",
             "            return None",
-            "        header += chunk",
-            "    length = 0",
-            r"    for line in header.decode().split('\r\n'):",
-            r"        if line.lower().startswith('content-length:'):",
-            "            length = int(line.split(':', 1)[1].strip())",
-            "    payload = sys.stdin.buffer.read(length)",
-            "    return json.loads(payload.decode())",
+            "        if line.strip():",
+            "            return json.loads(line.decode())",
             "",
             "def send_message(message):",
-            "    payload = json.dumps(message).encode()",
-            r"    sys.stdout.buffer.write(f'Content-Length: {len(payload)}\r\n\r\n'.encode() + payload)",
+            r"    sys.stdout.buffer.write(json.dumps(message).encode() + b'\n')",
             "    sys.stdout.buffer.flush()",
             "",
             "while True:",
             "    request = read_message()",
             "    if request is None:",
             "        break",
+            "    if 'id' not in request:",
+            "        continue",
             "    method = request['method']",
             "    if method == 'initialize':",
             "        send_message({",
@@ -7519,6 +10301,8 @@ fn write_mcp_server_fixture(script_path: &Path) {
             "        })",
             "    elif method == 'tools/call':",
             "        args = request['params'].get('arguments') or {}",
+            "        if args.get('hang'):",
+            "            continue",
             "        send_message({",
             "            'jsonrpc': '2.0',",
             "            'id': request['id'],",
@@ -7559,8 +10343,11 @@ fn write_mcp_server_fixture(script_path: &Path) {
 
 #[cfg(test)]
 mod sandbox_report_tests {
-    use super::{format_sandbox_report, HookAbortMonitor};
-    use runtime::HookAbortSignal;
+    use super::{
+        format_sandbox_report, is_turn_cancelled, turn_interrupt_action, HookAbortMonitor,
+        TurnInterrupt,
+    };
+    use runtime::{HookAbortSignal, RuntimeError};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -7610,5 +10397,22 @@ mod sandbox_report_tests {
         monitor.stop();
 
         assert!(abort_signal.is_aborted());
+    }
+
+    #[test]
+    fn first_ctrl_c_cancels_the_turn_and_a_second_one_quits() {
+        let abort_signal = HookAbortSignal::new();
+
+        assert_eq!(
+            turn_interrupt_action(1, &abort_signal),
+            TurnInterrupt::Cancel
+        );
+        assert!(abort_signal.is_aborted());
+        assert_eq!(turn_interrupt_action(2, &abort_signal), TurnInterrupt::Exit);
+
+        let cancelled: Box<dyn std::error::Error> = Box::new(RuntimeError::cancelled());
+        let failed: Box<dyn std::error::Error> = Box::new(RuntimeError::new("boom"));
+        assert!(is_turn_cancelled(cancelled.as_ref()));
+        assert!(!is_turn_cancelled(failed.as_ref()));
     }
 }

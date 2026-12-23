@@ -12,15 +12,15 @@ use crate::types::{
     ToolChoice, ToolDefinition, ToolResultContentBlock, Usage,
 };
 
-use super::{Provider, ProviderFuture};
+use super::{
+    retry_after_from_headers, retry_delay, Provider, ProviderFuture, DEFAULT_INITIAL_BACKOFF,
+    DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RETRIES,
+};
 
 pub const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 const REQUEST_ID_HEADER: &str = "request-id";
 const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
-const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
-const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(2);
-const DEFAULT_MAX_RETRIES: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenAiCompatConfig {
@@ -160,6 +160,7 @@ impl OpenAiCompatClient {
         request: &MessageRequest,
     ) -> Result<reqwest::Response, ApiError> {
         let mut attempts = 0;
+        let mut waited = Duration::ZERO;
 
         let last_error = loop {
             attempts += 1;
@@ -177,7 +178,12 @@ impl OpenAiCompatClient {
                 break retryable_error;
             }
 
-            tokio::time::sleep(self.backoff_for_attempt(attempts)?).await;
+            let backoff = self.backoff_for_attempt(attempts)?;
+            let Some(delay) = retry_delay(&retryable_error, backoff, waited) else {
+                break retryable_error;
+            };
+            waited += delay;
+            tokio::time::sleep(delay).await;
         };
 
         Err(ApiError::RetriesExhausted {
@@ -652,10 +658,19 @@ fn build_chat_completion_request(request: &MessageRequest, config: OpenAiCompatC
 
     let mut payload = json!({
         "model": request.model,
-        "max_tokens": request.max_tokens,
         "messages": messages,
         "stream": request.stream,
     });
+    // OpenAI's reasoning models reject the deprecated `max_tokens`; other OpenAI-compatible
+    // servers (xAI, local gateways) keep receiving the field they have always accepted.
+    let max_tokens_field = if uses_max_completion_tokens(&request.model, config) {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    let max_tokens = openai_output_token_limit(&request.model, config)
+        .map_or(request.max_tokens, |limit| request.max_tokens.min(limit));
+    payload[max_tokens_field] = json!(max_tokens);
 
     if request.stream && should_request_stream_usage(config) {
         payload["stream_options"] = json!({ "include_usage": true });
@@ -694,11 +709,15 @@ fn translate_message(message: &InputMessage) -> Vec<Value> {
             if text.is_empty() && tool_calls.is_empty() {
                 Vec::new()
             } else {
-                vec![json!({
+                let mut message = json!({
                     "role": "assistant",
                     "content": (!text.is_empty()).then_some(text),
-                    "tool_calls": tool_calls,
-                })]
+                });
+                // An empty `tool_calls` array is rejected; the field must be absent instead.
+                if !tool_calls.is_empty() {
+                    message["tool_calls"] = Value::Array(tool_calls);
+                }
+                vec![message]
             }
         }
         _ => message
@@ -709,15 +728,15 @@ fn translate_message(message: &InputMessage) -> Vec<Value> {
                     "role": "user",
                     "content": text,
                 })),
+                // Chat Completions tool messages have no error flag; the error text is the content.
                 InputContentBlock::ToolResult {
                     tool_use_id,
                     content,
-                    is_error,
+                    ..
                 } => Some(json!({
                     "role": "tool",
                     "tool_call_id": tool_use_id,
                     "content": flatten_tool_result_content(content),
-                    "is_error": is_error,
                 })),
                 InputContentBlock::ToolUse { .. } => None,
             })
@@ -737,13 +756,17 @@ fn flatten_tool_result_content(content: &[ToolResultContentBlock]) -> String {
 }
 
 fn openai_tool_definition(tool: &ToolDefinition) -> Value {
+    let mut function = json!({
+        "name": tool.name,
+        "parameters": tool.input_schema,
+    });
+    // `description` is an optional string; `null` is not accepted.
+    if let Some(description) = &tool.description {
+        function["description"] = Value::String(description.clone());
+    }
     json!({
         "type": "function",
-        "function": {
-            "name": tool.name,
-            "description": tool.description,
-            "parameters": tool.input_schema,
-        }
+        "function": function,
     })
 }
 
@@ -760,6 +783,50 @@ fn openai_tool_choice(tool_choice: &ToolChoice) -> Value {
 
 fn should_request_stream_usage(config: OpenAiCompatConfig) -> bool {
     matches!(config.provider_name, "OpenAI")
+}
+
+/// The o-series and GPT-5 models on `OpenAI` only accept `max_completion_tokens`.
+fn uses_max_completion_tokens(model: &str, config: OpenAiCompatConfig) -> bool {
+    if config.provider_name != "OpenAI" {
+        return false;
+    }
+    let model = model.trim().to_ascii_lowercase();
+    let model = model.rsplit('/').next().unwrap_or(&model);
+    ["o1", "o3", "o4"]
+        .iter()
+        .any(|family| model == *family || model.starts_with(&format!("{family}-")))
+        || model.starts_with("gpt-5")
+}
+
+/// Documented output-token ceilings of `OpenAI` model families that sit below the default
+/// `max_tokens` the CLI and sub-agents request (64 000). `OpenAI` rejects any request asking for
+/// more than the model can produce, so the value is clamped. The first matching family wins.
+const OPENAI_OUTPUT_TOKEN_LIMITS: &[(&str, u32)] = &[
+    ("gpt-4o-2024-05-13", 4_096),
+    ("gpt-4o", 16_384),
+    ("chatgpt-4o", 16_384),
+    ("gpt-4.1", 32_768),
+    ("gpt-4.5", 16_384),
+    ("gpt-4-turbo", 4_096),
+    ("gpt-4-1106", 4_096),
+    ("gpt-4-0125", 4_096),
+    ("gpt-4", 8_192),
+    ("gpt-3.5-turbo", 4_096),
+    ("o1-preview", 32_768),
+];
+
+/// The output-token ceiling of `model` on `OpenAI`, if it is one of the families above. Other
+/// OpenAI-compatible servers (xAI, local gateways) are left alone.
+fn openai_output_token_limit(model: &str, config: OpenAiCompatConfig) -> Option<u32> {
+    if config.provider_name != "OpenAI" {
+        return None;
+    }
+    let model = model.trim().to_ascii_lowercase();
+    let model = model.rsplit('/').next().unwrap_or(&model);
+    OPENAI_OUTPUT_TOKEN_LIMITS
+        .iter()
+        .find(|(family, _)| model == *family || model.starts_with(&format!("{family}-")))
+        .map(|(_, limit)| *limit)
 }
 
 fn normalize_response(
@@ -855,6 +922,16 @@ fn parse_sse_frame(frame: &str) -> Result<Option<ChatCompletionChunk>, ApiError>
     if payload == "[DONE]" {
         return Ok(None);
     }
+    // OpenAI-compatible servers report mid-stream failures as `data: {"error":{...}}`.
+    if let Ok(envelope) = serde_json::from_str::<ErrorEnvelope>(&payload) {
+        return Err(ApiError::StreamError {
+            error_type: envelope
+                .error
+                .error_type
+                .unwrap_or_else(|| "error".to_string()),
+            message: envelope.error.message.unwrap_or_default(),
+        });
+    }
     serde_json::from_str(&payload)
         .map(Some)
         .map_err(ApiError::from)
@@ -904,6 +981,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         return Ok(response);
     }
 
+    let retry_after = retry_after_from_headers(response.headers());
     let body = response.text().await.unwrap_or_default();
     let parsed_error = serde_json::from_str::<ErrorEnvelope>(&body).ok();
     let retryable = is_retryable_status(status);
@@ -918,11 +996,16 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
             .and_then(|error| error.error.message.clone()),
         body,
         retryable,
+        retry_after,
     })
 }
 
+/// 529 is Anthropic's `overloaded_error`; like 429 and the 5xx gateway errors it is transient.
 const fn is_retryable_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 409 | 429 | 500 | 502 | 503 | 504)
+    matches!(
+        status.as_u16(),
+        408 | 409 | 429 | 500 | 502 | 503 | 504 | 529
+    )
 }
 
 fn normalize_finish_reason(value: &str) -> String {
@@ -960,7 +1043,6 @@ mod tests {
         ToolResultContentBlock,
     };
     use serde_json::json;
-    use std::sync::{Mutex, OnceLock};
 
     #[test]
     fn request_translation_uses_openai_compatible_shape() {
@@ -998,8 +1080,173 @@ mod tests {
         assert_eq!(payload["messages"][0]["role"], json!("system"));
         assert_eq!(payload["messages"][1]["role"], json!("user"));
         assert_eq!(payload["messages"][2]["role"], json!("tool"));
+        assert_eq!(payload["max_tokens"], json!(64));
         assert_eq!(payload["tools"][0]["type"], json!("function"));
         assert_eq!(payload["tool_choice"], json!("auto"));
+    }
+
+    fn request_with_messages(model: &str, messages: Vec<InputMessage>) -> MessageRequest {
+        MessageRequest {
+            model: model.to_string(),
+            max_tokens: 64,
+            messages,
+            system: None,
+            tools: None,
+            tool_choice: None,
+            stream: false,
+        }
+    }
+
+    #[test]
+    fn assistant_messages_omit_empty_tool_calls() {
+        let payload = build_chat_completion_request(
+            &request_with_messages(
+                "gpt-4o",
+                vec![
+                    InputMessage::user_text("hi"),
+                    InputMessage {
+                        role: "assistant".to_string(),
+                        content: vec![InputContentBlock::Text {
+                            text: "hello there".to_string(),
+                        }],
+                    },
+                    InputMessage {
+                        role: "assistant".to_string(),
+                        content: vec![InputContentBlock::ToolUse {
+                            id: "call_1".to_string(),
+                            name: "weather".to_string(),
+                            input: json!({"city": "Paris"}),
+                        }],
+                    },
+                ],
+            ),
+            OpenAiCompatConfig::openai(),
+        );
+
+        let text_only = &payload["messages"][1];
+        assert_eq!(text_only["content"], json!("hello there"));
+        assert!(text_only.get("tool_calls").is_none());
+
+        let tool_call = &payload["messages"][2];
+        assert_eq!(tool_call["content"], json!(null));
+        assert_eq!(tool_call["tool_calls"][0]["id"], json!("call_1"));
+        assert_eq!(
+            tool_call["tool_calls"][0]["function"]["arguments"],
+            json!("{\"city\":\"Paris\"}")
+        );
+    }
+
+    #[test]
+    fn tool_results_use_the_documented_tool_message_shape() {
+        let payload = build_chat_completion_request(
+            &request_with_messages(
+                "gpt-4o",
+                vec![InputMessage::user_tool_result("call_1", "boom", true)],
+            ),
+            OpenAiCompatConfig::openai(),
+        );
+
+        assert_eq!(
+            payload["messages"][0],
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "boom"})
+        );
+    }
+
+    #[test]
+    fn tool_definitions_omit_missing_descriptions() {
+        let mut request = request_with_messages("gpt-4o", vec![InputMessage::user_text("hi")]);
+        request.tools = Some(vec![ToolDefinition {
+            name: "clock".to_string(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+        }]);
+
+        let payload = build_chat_completion_request(&request, OpenAiCompatConfig::openai());
+
+        assert_eq!(payload["tools"][0]["function"]["name"], json!("clock"));
+        assert!(payload["tools"][0]["function"].get("description").is_none());
+    }
+
+    #[test]
+    fn openai_reasoning_models_use_max_completion_tokens() {
+        for model in [
+            "o1",
+            "o3-mini",
+            "o4-mini",
+            "gpt-5",
+            "gpt-5-mini",
+            "openai/o3",
+        ] {
+            let payload = build_chat_completion_request(
+                &request_with_messages(model, vec![InputMessage::user_text("hi")]),
+                OpenAiCompatConfig::openai(),
+            );
+            assert_eq!(payload["max_completion_tokens"], json!(64), "{model}");
+            assert!(payload.get("max_tokens").is_none(), "{model}");
+        }
+
+        for (model, config) in [
+            ("gpt-4o", OpenAiCompatConfig::openai()),
+            ("gpt-4.1-mini", OpenAiCompatConfig::openai()),
+            ("grok-3-mini", OpenAiCompatConfig::xai()),
+        ] {
+            let payload = build_chat_completion_request(
+                &request_with_messages(model, vec![InputMessage::user_text("hi")]),
+                config,
+            );
+            assert_eq!(payload["max_tokens"], json!(64), "{model}");
+            assert!(payload.get("max_completion_tokens").is_none(), "{model}");
+        }
+    }
+
+    #[test]
+    fn openai_max_tokens_are_clamped_to_the_model_output_limit() {
+        let payload_for = |model: &str, max_tokens: u32, config: OpenAiCompatConfig| {
+            let mut request = request_with_messages(model, vec![InputMessage::user_text("hi")]);
+            request.max_tokens = max_tokens;
+            build_chat_completion_request(&request, config)
+        };
+
+        for (model, limit) in [
+            ("gpt-4o", 16_384),
+            ("gpt-4o-mini", 16_384),
+            ("gpt-4o-2024-11-20", 16_384),
+            ("gpt-4o-2024-05-13", 4_096),
+            ("chatgpt-4o-latest", 16_384),
+            ("gpt-4.1", 32_768),
+            ("gpt-4.1-mini", 32_768),
+            ("gpt-4.1-nano-2025-04-14", 32_768),
+            ("gpt-4-turbo", 4_096),
+            ("gpt-4", 8_192),
+            ("gpt-3.5-turbo", 4_096),
+            ("openai/gpt-4o", 16_384),
+        ] {
+            let payload = payload_for(model, 64_000, OpenAiCompatConfig::openai());
+            assert_eq!(payload["max_tokens"], json!(limit), "{model}");
+        }
+        assert_eq!(
+            payload_for("o1-preview", 64_000, OpenAiCompatConfig::openai())
+                ["max_completion_tokens"],
+            json!(32_768)
+        );
+
+        // Smaller requests, models with a higher ceiling and other providers are untouched.
+        assert_eq!(
+            payload_for("gpt-4o", 1_024, OpenAiCompatConfig::openai())["max_tokens"],
+            json!(1_024)
+        );
+        for model in ["gpt-5", "o3-mini", "o4-mini"] {
+            let payload = payload_for(model, 64_000, OpenAiCompatConfig::openai());
+            assert_eq!(payload["max_completion_tokens"], json!(64_000), "{model}");
+        }
+        assert_eq!(
+            payload_for("grok-3", 64_000, OpenAiCompatConfig::xai())["max_tokens"],
+            json!(64_000)
+        );
+        assert_eq!(
+            payload_for("gpt-4o", 64_000, OpenAiCompatConfig::xai())["max_tokens"],
+            json!(64_000)
+        );
     }
 
     #[test]
@@ -1090,10 +1337,20 @@ mod tests {
     }
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("env lock")
+        crate::test_env_lock()
+    }
+
+    #[test]
+    fn retryable_statuses_include_overloaded() {
+        assert!(super::is_retryable_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(super::is_retryable_status(
+            reqwest::StatusCode::from_u16(529).expect("529 is a valid status")
+        ));
+        assert!(!super::is_retryable_status(
+            reqwest::StatusCode::BAD_REQUEST
+        ));
     }
 
     #[test]

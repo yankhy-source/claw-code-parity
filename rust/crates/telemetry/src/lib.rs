@@ -9,6 +9,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod file_sink;
+
+pub use file_sink::{
+    redacted_line, sanitize_session_id, FileSinkLimits, FileTelemetrySink, TelemetryWarning,
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_ROTATED_FILES, INVALID_LABEL, RECORDED_EVENTS,
+};
+
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const DEFAULT_APP_NAME: &str = "claude-code";
 pub const DEFAULT_RUNTIME: &str = "rust";
@@ -104,6 +111,8 @@ impl AnthropicRequestProfile {
         headers
     }
 
+    /// Renders the request body. Betas travel only in the `anthropic-beta` header (see
+    /// [`Self::header_pairs`]); `/v1/messages` does not accept a top-level `betas` field.
     pub fn render_json_body<T: Serialize>(&self, request: &T) -> Result<Value, serde_json::Error> {
         let mut body = serde_json::to_value(request)?;
         let object = body.as_object_mut().ok_or_else(|| {
@@ -114,12 +123,6 @@ impl AnthropicRequestProfile {
         })?;
         for (key, value) in &self.extra_body {
             object.insert(key.clone(), value.clone());
-        }
-        if !self.betas.is_empty() {
-            object.insert(
-                "betas".to_string(),
-                Value::Array(self.betas.iter().cloned().map(Value::String).collect()),
-            );
         }
         Ok(body)
     }
@@ -230,6 +233,8 @@ impl TelemetrySink for MemoryTelemetrySink {
     }
 }
 
+/// Writes every event as it is, attributes included. Use [`FileTelemetrySink`] for anything
+/// persisted on the user's behalf: it keeps only allowlisted metadata.
 pub struct JsonlTelemetrySink {
     path: PathBuf,
     file: Mutex<File>,
@@ -462,14 +467,8 @@ mod tests {
             body["metadata"]["source"],
             Value::String("test".to_string())
         );
-        assert_eq!(
-            body["betas"],
-            serde_json::json!([
-                "claude-code-20250219",
-                "prompt-caching-scope-2026-01-05",
-                "tools-2026-04-01"
-            ])
-        );
+        // Betas are sent only as the `anthropic-beta` header asserted above.
+        assert!(body.get("betas").is_none());
     }
 
     #[test]

@@ -108,7 +108,7 @@ Canonical scenario map: `rust/mock_parity_scenarios.json`
 - **Feature commit:** `c486ca6` — `feat(runtime+tools): TeamRegistry and CronRegistry — replace team/cron stubs`
 - **Merge commit:** `49653fe` — `Merge jobdori/team-cron-runtime: TeamRegistry + CronRegistry wired into tool dispatch`
 - **Evidence:** `rust/crates/runtime/src/team_cron_registry.rs` is **363 LOC** and adds thread-safe `TeamRegistry` and `CronRegistry`; `rust/crates/tools/src/lib.rs` wires `TeamCreate`, `TeamDelete`, `CronCreate`, `CronDelete`, and `CronList` into those registries.
-- **Current state:** team/cron tools now have in-memory lifecycle behavior on `main`; they still stop short of a real background scheduler or worker fleet.
+- **Current state:** team tools have in-memory lifecycle behavior on `main` and stop short of a worker fleet. Cron entries are defined per project in `.claw/crons.json` (`rust/crates/runtime/src/cron.rs`), approved per machine (approvals and run state live under the config home), and run by `claw cron run-due`, which an external scheduler (cron, launchd, systemd) invokes; claw itself runs no background daemon.
 
 ### Lane 7 — MCP lifecycle
 
@@ -140,7 +140,8 @@ Canonical scenario map: `rust/mock_parity_scenarios.json`
 
 - Harness scenarios validate `write_file_denied`, `bash_permission_prompt_approved`, and `bash_permission_prompt_denied`.
 - `PermissionEnforcer::check()` delegates to `PermissionPolicy::authorize()` and returns structured allow/deny results.
-- `check_file_write()` enforces workspace boundaries and read-only denial; `check_bash()` denies mutating commands in read-only mode and blocks prompt-mode bash without confirmation.
+- Workspace boundaries are enforced in `PermissionPolicy` itself: the CLI sets `with_workspace_root(cwd)`, and a `write_file`/`edit_file`/`NotebookEdit` call whose target resolves outside the workspace (or onto `.claw` permission settings), or a `Config` call that would grant a stronger `permissions.defaultMode`, requires `danger-full-access` — workspace-write prompts, read-only denies.
+- `check_file_write()` and `check_bash()` are library helpers (not wired into the CLI): `check_file_write()` applies the same boundary resolution; `check_bash()` denies mutating commands in read-only mode and blocks prompt-mode bash without confirmation.
 
 ## Tool Surface: 40 exposed tool specs on `main`
 
@@ -156,6 +157,8 @@ Canonical scenario map: `rust/mock_parity_scenarios.json`
 - `RemoteTrigger` remains a stub response.
 - `TestingPermission` remains test-only.
 - Task, team, cron, MCP, and LSP are no longer just fixed-payload stubs in `execute_tool()`, but several remain registry-backed approximations rather than full external-runtime integrations.
+- `LSP` has no language-server transport: it serves cached diagnostics of registered servers and fails with an explicit error for every other action (and when no server is registered) instead of reporting a placeholder success.
+- The registry-backed `MCP`, `ListMcpResources`, `ReadMcpResource` and `McpAuth` tools fail with actionable errors when their server is not registered in-process. The claw CLI routes `MCP`, `ListMcpResources` and `ReadMcpResource` to its live MCP servers; `McpAuth` has no OAuth flow.
 - Bash deep validation remains branch-only until `36dac6c` is merged.
 
 ## Reconciled from the older PARITY checklist

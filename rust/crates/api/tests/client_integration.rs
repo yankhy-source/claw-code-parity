@@ -97,10 +97,8 @@ async fn send_message_posts_json_and_parses_response() {
     assert!(body.get("stream").is_none());
     assert_eq!(body["tools"][0]["name"], json!("get_weather"));
     assert_eq!(body["tool_choice"]["type"], json!("auto"));
-    assert_eq!(
-        body["betas"],
-        json!(["claude-code-20250219", "prompt-caching-scope-2026-01-05"])
-    );
+    // Betas travel only in the anthropic-beta header asserted above.
+    assert!(body.get("betas").is_none());
 }
 
 #[tokio::test]
@@ -156,14 +154,7 @@ async fn send_message_applies_request_profile_and_records_telemetry() {
     let body: serde_json::Value =
         serde_json::from_str(&request.body).expect("request body should be json");
     assert_eq!(body["metadata"]["source"], json!("clawd-code"));
-    assert_eq!(
-        body["betas"],
-        json!([
-            "claude-code-20250219",
-            "prompt-caching-scope-2026-01-05",
-            "tools-2026-04-01"
-        ])
-    );
+    assert!(body.get("betas").is_none());
 
     let events = sink.events();
     assert_eq!(events.len(), 6);
@@ -253,7 +244,7 @@ async fn stream_message_parses_sse_events_with_tool_use() {
             .expect("time")
             .as_nanos()
     ));
-    std::env::set_var("CLAUDE_CONFIG_HOME", &temp_root);
+    std::env::set_var("CLAW_CONFIG_HOME", &temp_root);
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let sse = concat!(
         "event: message_start\n",
@@ -351,7 +342,141 @@ async fn stream_message_parses_sse_events_with_tool_use() {
     );
 
     std::fs::remove_dir_all(temp_root).expect("cleanup temp root");
-    std::env::remove_var("CLAUDE_CONFIG_HOME");
+    std::env::remove_var("CLAW_CONFIG_HOME");
+}
+
+#[tokio::test]
+async fn stream_message_accepts_output_only_delta_usage_and_keeps_input_counts() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_output_only\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":8,\"cache_creation_input_tokens\":13,\"cache_read_input_tokens\":21,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let server = spawn_server(
+        state,
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+
+    let client = ApiClient::new("test-key").with_base_url(server.base_url());
+    let mut stream = client
+        .stream_message(&sample_request(false))
+        .await
+        .expect("stream should start");
+
+    let mut delta_usage = None;
+    while let Some(event) = stream
+        .next_event()
+        .await
+        .expect("output-only message_delta usage should decode")
+    {
+        if let StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }) = event {
+            delta_usage = Some(usage);
+        }
+    }
+
+    let usage = delta_usage.expect("stream should include message_delta");
+    assert_eq!(usage.output_tokens, 5);
+    assert_eq!(usage.input_tokens, 8);
+    assert_eq!(usage.cache_creation_input_tokens, 13);
+    assert_eq!(usage.cache_read_input_tokens, 21);
+}
+
+#[tokio::test]
+async fn stream_message_surfaces_mid_stream_error_event_as_typed_error() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let server = spawn_server(
+        state,
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+
+    let client = ApiClient::new("test-key").with_base_url(server.base_url());
+    let mut stream = client
+        .stream_message(&sample_request(false))
+        .await
+        .expect("stream should start");
+
+    assert!(matches!(
+        stream.next_event().await,
+        Ok(Some(StreamEvent::MessageStart(_)))
+    ));
+    let error = stream
+        .next_event()
+        .await
+        .expect_err("error event should fail the stream");
+    match &error {
+        ApiError::StreamError {
+            error_type,
+            message,
+        } => {
+            assert_eq!(error_type, "overloaded_error");
+            assert_eq!(message, "Overloaded");
+        }
+        other => panic!("expected typed stream error, got {other:?}"),
+    }
+    assert!(error.is_retryable());
+    assert_eq!(
+        error.to_string(),
+        "api stream error (overloaded_error): Overloaded"
+    );
+    // Nothing buffered after the error is replayed.
+    assert!(matches!(stream.next_event().await, Ok(None)));
+}
+
+#[tokio::test]
+async fn stream_message_fills_usage_on_unterminated_trailing_delta() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    // The body ends without the blank line that terminates the last SSE frame.
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_trailing\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}"
+    );
+    let server = spawn_server(
+        state,
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+
+    let client = ApiClient::new("test-key").with_base_url(server.base_url());
+    let mut stream = client
+        .stream_message(&sample_request(false))
+        .await
+        .expect("stream should start");
+
+    let mut events = Vec::new();
+    while let Some(event) = stream.next_event().await.expect("event should decode") {
+        events.push(event);
+    }
+
+    assert_eq!(events.len(), 2);
+    match &events[1] {
+        StreamEvent::MessageDelta(MessageDeltaEvent { usage, .. }) => {
+            assert_eq!(usage.input_tokens, 8);
+            assert_eq!(usage.output_tokens, 5);
+        }
+        other => panic!("expected trailing message_delta, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -385,6 +510,124 @@ async fn retries_retryable_failures_before_succeeding() {
 
     assert_eq!(response.total_tokens(), 5);
     assert_eq!(state.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn retries_overloaded_529_responses_before_succeeding() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response(
+                "529 Overloaded",
+                "application/json",
+                "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+            ),
+            http_response(
+                "200 OK",
+                "application/json",
+                "{\"id\":\"msg_overloaded\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Recovered\"}],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}",
+            ),
+        ],
+    )
+    .await;
+
+    let client = ApiClient::new("test-key")
+        .with_base_url(server.base_url())
+        .with_retry_policy(2, Duration::from_millis(1), Duration::from_millis(2));
+
+    let response = client
+        .send_message(&sample_request(false))
+        .await
+        .expect("529 overloaded_error should be retried");
+
+    assert_eq!(response.id, "msg_overloaded");
+    assert_eq!(state.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn retry_waits_for_server_retry_after_header() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response_with_headers(
+                "429 Too Many Requests",
+                "application/json",
+                "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
+                &[("retry-after-ms", "300")],
+            ),
+            http_response(
+                "200 OK",
+                "application/json",
+                "{\"id\":\"msg_after_wait\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Waited\"}],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}",
+            ),
+        ],
+    )
+    .await;
+
+    // The configured backoff is 1 ms, so only the header can explain a longer wait.
+    let client = ApiClient::new("test-key")
+        .with_base_url(server.base_url())
+        .with_retry_policy(2, Duration::from_millis(1), Duration::from_millis(2));
+
+    let started = std::time::Instant::now();
+    let response = client
+        .send_message(&sample_request(false))
+        .await
+        .expect("retry should succeed after the requested wait");
+
+    assert_eq!(response.id, "msg_after_wait");
+    assert_eq!(state.lock().await.len(), 2);
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "retry-after-ms was not honoured: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn retry_gives_up_at_once_when_retry_after_exceeds_the_wait_budget() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let server = spawn_server(
+        state.clone(),
+        vec![
+            http_response_with_headers(
+                "429 Too Many Requests",
+                "application/json",
+                "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"quota exhausted\"}}",
+                &[("retry-after", "3600")],
+            ),
+            http_response(
+                "200 OK",
+                "application/json",
+                "{\"id\":\"msg_too_early\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Too early\"}],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}",
+            ),
+        ],
+    )
+    .await;
+
+    let client = ApiClient::new("test-key")
+        .with_base_url(server.base_url())
+        .with_retry_policy(4, Duration::from_millis(1), Duration::from_millis(2));
+
+    let started = std::time::Instant::now();
+    let error = client
+        .send_message(&sample_request(false))
+        .await
+        .expect_err("an hour-long retry-after must not be waited for");
+
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "client stalled for {:?}",
+        started.elapsed()
+    );
+    assert_eq!(state.lock().await.len(), 1);
+    assert_eq!(error.retry_after(), Some(Duration::from_hours(1)));
+    match error {
+        ApiError::RetriesExhausted { attempts, .. } => assert_eq!(attempts, 1),
+        other => panic!("expected the rate-limit error after one attempt, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -488,7 +731,7 @@ async fn send_message_reuses_recent_completion_cache_entries() {
             .expect("time")
             .as_nanos()
     ));
-    std::env::set_var("CLAUDE_CONFIG_HOME", &temp_root);
+    std::env::set_var("CLAW_CONFIG_HOME", &temp_root);
 
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let server = spawn_server(
@@ -525,7 +768,7 @@ async fn send_message_reuses_recent_completion_cache_entries() {
     assert_eq!(cache_stats.completion_cache_writes, 1);
 
     std::fs::remove_dir_all(temp_root).expect("cleanup temp root");
-    std::env::remove_var("CLAUDE_CONFIG_HOME");
+    std::env::remove_var("CLAW_CONFIG_HOME");
 }
 
 #[tokio::test]
@@ -540,7 +783,7 @@ async fn send_message_tracks_unexpected_prompt_cache_breaks() {
             .expect("time")
             .as_nanos()
     ));
-    std::env::set_var("CLAUDE_CONFIG_HOME", &temp_root);
+    std::env::set_var("CLAW_CONFIG_HOME", &temp_root);
 
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let server = spawn_server(
@@ -588,7 +831,7 @@ async fn send_message_tracks_unexpected_prompt_cache_breaks() {
     );
 
     std::fs::remove_dir_all(temp_root).expect("cleanup temp root");
-    std::env::remove_var("CLAUDE_CONFIG_HOME");
+    std::env::remove_var("CLAW_CONFIG_HOME");
 }
 
 #[tokio::test]

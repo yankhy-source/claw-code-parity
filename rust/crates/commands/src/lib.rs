@@ -4,7 +4,10 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use plugins::{PluginError, PluginManager, PluginSummary};
+use plugins::{
+    PluginError, PluginKind, PluginLoadFailure, PluginManager, PluginMetadata,
+    PluginRegistryReport, PluginStateChange, PluginSummary,
+};
 use runtime::{
     compact_session, CompactionConfig, ConfigLoader, ConfigSource, McpOAuthConfig, McpServerConfig,
     ScopedMcpServerConfig, Session,
@@ -72,6 +75,13 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         resume_supported: true,
     },
     SlashCommandSpec {
+        name: "telemetry",
+        aliases: &[],
+        summary: "Show whether local session telemetry is on and where it is written",
+        argument_hint: Some("[status]"),
+        resume_supported: true,
+    },
+    SlashCommandSpec {
         name: "compact",
         aliases: &[],
         summary: "Compact local session history",
@@ -130,8 +140,8 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "memory",
         aliases: &[],
-        summary: "Inspect loaded Claude instruction memory files",
-        argument_hint: None,
+        summary: "Inspect instruction files and durable memory, or add/search/forget notes",
+        argument_hint: Some("[list [project|user]|search <query>|add <note>|forget <id>|help]"),
         resume_supported: true,
     },
     SlashCommandSpec {
@@ -521,524 +531,6 @@ const SLASH_COMMAND_SPECS: &[SlashCommandSpec] = &[
         argument_hint: Some("<path>"),
         resume_supported: false,
     },
-    SlashCommandSpec {
-        name: "allowed-tools",
-        aliases: &[],
-        summary: "Show or modify the allowed tools list",
-        argument_hint: Some("[add|remove|list] [tool]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "api-key",
-        aliases: &[],
-        summary: "Show or set the Anthropic API key",
-        argument_hint: Some("[key]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "approve",
-        aliases: &["yes", "y"],
-        summary: "Approve a pending tool execution",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "deny",
-        aliases: &["no", "n"],
-        summary: "Deny a pending tool execution",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "undo",
-        aliases: &[],
-        summary: "Undo the last file write or edit",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "stop",
-        aliases: &[],
-        summary: "Stop the current generation",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "retry",
-        aliases: &[],
-        summary: "Retry the last failed message",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "paste",
-        aliases: &[],
-        summary: "Paste clipboard content as input",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "screenshot",
-        aliases: &[],
-        summary: "Take a screenshot and add to conversation",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "image",
-        aliases: &[],
-        summary: "Add an image file to the conversation",
-        argument_hint: Some("<path>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "terminal-setup",
-        aliases: &[],
-        summary: "Configure terminal integration settings",
-        argument_hint: None,
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "search",
-        aliases: &[],
-        summary: "Search files in the workspace",
-        argument_hint: Some("<query>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "listen",
-        aliases: &[],
-        summary: "Listen for voice input",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "speak",
-        aliases: &[],
-        summary: "Read the last response aloud",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "language",
-        aliases: &[],
-        summary: "Set the interface language",
-        argument_hint: Some("[language]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "profile",
-        aliases: &[],
-        summary: "Show or switch user profile",
-        argument_hint: Some("[name]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "max-tokens",
-        aliases: &[],
-        summary: "Show or set the max output tokens",
-        argument_hint: Some("[count]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "temperature",
-        aliases: &[],
-        summary: "Show or set the sampling temperature",
-        argument_hint: Some("[value]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "system-prompt",
-        aliases: &[],
-        summary: "Show the active system prompt",
-        argument_hint: None,
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "tool-details",
-        aliases: &[],
-        summary: "Show detailed info about a specific tool",
-        argument_hint: Some("<tool-name>"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "format",
-        aliases: &[],
-        summary: "Format the last response in a different style",
-        argument_hint: Some("[markdown|plain|json]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "pin",
-        aliases: &[],
-        summary: "Pin a message to persist across compaction",
-        argument_hint: Some("[message-index]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "unpin",
-        aliases: &[],
-        summary: "Unpin a previously pinned message",
-        argument_hint: Some("[message-index]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "bookmarks",
-        aliases: &[],
-        summary: "List or manage conversation bookmarks",
-        argument_hint: Some("[add|remove|list]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "workspace",
-        aliases: &["cwd"],
-        summary: "Show or change the working directory",
-        argument_hint: Some("[path]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "history",
-        aliases: &[],
-        summary: "Show conversation history summary",
-        argument_hint: Some("[count]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "tokens",
-        aliases: &[],
-        summary: "Show token count for the current conversation",
-        argument_hint: None,
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "cache",
-        aliases: &[],
-        summary: "Show prompt cache statistics",
-        argument_hint: None,
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "providers",
-        aliases: &[],
-        summary: "List available model providers",
-        argument_hint: None,
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "notifications",
-        aliases: &[],
-        summary: "Show or configure notification settings",
-        argument_hint: Some("[on|off|status]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "changelog",
-        aliases: &[],
-        summary: "Show recent changes to the codebase",
-        argument_hint: Some("[count]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "test",
-        aliases: &[],
-        summary: "Run tests for the current project",
-        argument_hint: Some("[filter]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "lint",
-        aliases: &[],
-        summary: "Run linting for the current project",
-        argument_hint: Some("[filter]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "build",
-        aliases: &[],
-        summary: "Build the current project",
-        argument_hint: Some("[target]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "run",
-        aliases: &[],
-        summary: "Run a command in the project context",
-        argument_hint: Some("<command>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "git",
-        aliases: &[],
-        summary: "Run a git command in the workspace",
-        argument_hint: Some("<subcommand>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "stash",
-        aliases: &[],
-        summary: "Stash or unstash workspace changes",
-        argument_hint: Some("[pop|list|apply]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "blame",
-        aliases: &[],
-        summary: "Show git blame for a file",
-        argument_hint: Some("<file> [line]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "log",
-        aliases: &[],
-        summary: "Show git log for the workspace",
-        argument_hint: Some("[count]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "cron",
-        aliases: &[],
-        summary: "Manage scheduled tasks",
-        argument_hint: Some("[list|add|remove]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "team",
-        aliases: &[],
-        summary: "Manage agent teams",
-        argument_hint: Some("[list|create|delete]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "benchmark",
-        aliases: &[],
-        summary: "Run performance benchmarks",
-        argument_hint: Some("[suite]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "migrate",
-        aliases: &[],
-        summary: "Run pending data migrations",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "reset",
-        aliases: &[],
-        summary: "Reset configuration to defaults",
-        argument_hint: Some("[section]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "telemetry",
-        aliases: &[],
-        summary: "Show or configure telemetry settings",
-        argument_hint: Some("[on|off|status]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "env",
-        aliases: &[],
-        summary: "Show environment variables visible to tools",
-        argument_hint: None,
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "project",
-        aliases: &[],
-        summary: "Show project detection info",
-        argument_hint: None,
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "templates",
-        aliases: &[],
-        summary: "List or apply prompt templates",
-        argument_hint: Some("[list|apply <name>]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "explain",
-        aliases: &[],
-        summary: "Explain a file or code snippet",
-        argument_hint: Some("<path> [line-range]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "refactor",
-        aliases: &[],
-        summary: "Suggest refactoring for a file or function",
-        argument_hint: Some("<path> [scope]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "docs",
-        aliases: &[],
-        summary: "Generate or show documentation",
-        argument_hint: Some("[path]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "fix",
-        aliases: &[],
-        summary: "Fix errors in a file or project",
-        argument_hint: Some("[path]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "perf",
-        aliases: &[],
-        summary: "Analyze performance of a function or file",
-        argument_hint: Some("<path>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "chat",
-        aliases: &[],
-        summary: "Switch to free-form chat mode",
-        argument_hint: None,
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "focus",
-        aliases: &[],
-        summary: "Focus context on specific files or directories",
-        argument_hint: Some("<path> [path...]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "unfocus",
-        aliases: &[],
-        summary: "Remove focus from files or directories",
-        argument_hint: Some("[path...]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "web",
-        aliases: &[],
-        summary: "Fetch and summarize a web page",
-        argument_hint: Some("<url>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "map",
-        aliases: &[],
-        summary: "Show a visual map of the codebase structure",
-        argument_hint: Some("[depth]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "symbols",
-        aliases: &[],
-        summary: "List symbols (functions, classes, etc.) in a file",
-        argument_hint: Some("<path>"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "references",
-        aliases: &[],
-        summary: "Find all references to a symbol",
-        argument_hint: Some("<symbol>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "definition",
-        aliases: &[],
-        summary: "Go to the definition of a symbol",
-        argument_hint: Some("<symbol>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "hover",
-        aliases: &[],
-        summary: "Show hover information for a symbol",
-        argument_hint: Some("<symbol>"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "diagnostics",
-        aliases: &[],
-        summary: "Show LSP diagnostics for a file",
-        argument_hint: Some("[path]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "autofix",
-        aliases: &[],
-        summary: "Auto-fix all fixable diagnostics",
-        argument_hint: Some("[path]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "multi",
-        aliases: &[],
-        summary: "Execute multiple slash commands in sequence",
-        argument_hint: Some("<commands>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "macro",
-        aliases: &[],
-        summary: "Record or replay command macros",
-        argument_hint: Some("[record|stop|play <name>]"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "alias",
-        aliases: &[],
-        summary: "Create a command alias",
-        argument_hint: Some("<name> <command>"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "parallel",
-        aliases: &[],
-        summary: "Run commands in parallel subagents",
-        argument_hint: Some("<count> <prompt>"),
-        resume_supported: false,
-    },
-    SlashCommandSpec {
-        name: "agent",
-        aliases: &[],
-        summary: "Manage sub-agents and spawned sessions",
-        argument_hint: Some("[list|spawn|kill]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "subagent",
-        aliases: &[],
-        summary: "Control active subagent execution",
-        argument_hint: Some("[list|steer <target> <msg>|kill <id>]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "reasoning",
-        aliases: &[],
-        summary: "Toggle extended reasoning mode",
-        argument_hint: Some("[on|off|stream]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "budget",
-        aliases: &[],
-        summary: "Show or set token budget limits",
-        argument_hint: Some("[show|set <limit>]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "rate-limit",
-        aliases: &[],
-        summary: "Configure API rate limiting",
-        argument_hint: Some("[status|set <rpm>]"),
-        resume_supported: true,
-    },
-    SlashCommandSpec {
-        name: "metrics",
-        aliases: &[],
-        summary: "Show performance and usage metrics",
-        argument_hint: None,
-        resume_supported: true,
-    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1046,6 +538,7 @@ pub enum SlashCommand {
     Help,
     Status,
     Sandbox,
+    Telemetry,
     Compact,
     Bughunter {
         scope: Option<String>,
@@ -1084,7 +577,10 @@ pub enum SlashCommand {
         action: Option<String>,
         target: Option<String>,
     },
-    Memory,
+    Memory {
+        action: Option<String>,
+        target: Option<String>,
+    },
     Init,
     Diff,
     Version,
@@ -1244,6 +740,12 @@ pub fn validate_slash_command_input(
             validate_no_args(command, &args)?;
             SlashCommand::Sandbox
         }
+        "telemetry" => {
+            if !matches!(args.as_slice(), [] | ["status"]) {
+                return Err(telemetry_args_error(&args));
+            }
+            SlashCommand::Telemetry
+        }
         "compact" => {
             validate_no_args(command, &args)?;
             SlashCommand::Compact
@@ -1283,10 +785,7 @@ pub fn validate_slash_command_input(
             section: parse_config_section(&args)?,
         },
         "mcp" => parse_mcp_command(&args)?,
-        "memory" => {
-            validate_no_args(command, &args)?;
-            SlashCommand::Memory
-        }
+        "memory" => parse_memory_command(&args, remainder.as_deref())?,
         "init" => {
             validate_no_args(command, &args)?;
             SlashCommand::Init
@@ -1427,6 +926,17 @@ fn validate_no_args(command: &str, args: &[&str]) -> Result<(), SlashCommandPars
         command,
         &format!("/{command}"),
     ))
+}
+
+fn telemetry_args_error(args: &[&str]) -> SlashCommandParseError {
+    command_error(
+        &format!(
+            "Unexpected arguments for /telemetry: {}. Use /telemetry or /telemetry status.",
+            args.join(" ")
+        ),
+        "telemetry",
+        "/telemetry [status]",
+    )
 }
 
 fn optional_single_arg(
@@ -1576,6 +1086,50 @@ fn parse_mcp_command(args: &[&str]) -> Result<SlashCommand, SlashCommandParseErr
             &format!("Unknown /mcp action '{action}'. Use list, show <server>, or help."),
             "mcp",
             "/mcp [list|show <server>|help]",
+        )),
+    }
+}
+
+fn parse_memory_command(
+    args: &[&str],
+    remainder: Option<&str>,
+) -> Result<SlashCommand, SlashCommandParseError> {
+    // A note is free text: keep its spacing and line breaks instead of rebuilding it
+    // from whitespace-split tokens. `remainder` starts with the action token itself.
+    let raw_note = |action: &str, tokens: &[&str]| {
+        remainder
+            .and_then(|text| text.strip_prefix(action))
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+            .map_or_else(|| tokens.join(" "), ToOwned::to_owned)
+    };
+    let memory = |action: &str, target: Option<String>| SlashCommand::Memory {
+        action: Some(action.to_string()),
+        target,
+    };
+    match args {
+        [] => Ok(SlashCommand::Memory {
+            action: None,
+            target: None,
+        }),
+        ["list"] => Ok(memory("list", None)),
+        ["list", scope @ ("project" | "user")] => Ok(memory("list", Some((*scope).to_string()))),
+        ["list", ..] => Err(usage_error("memory list", "[project|user]")),
+        ["search" | "recall"] => Err(usage_error("memory search", "<query>")),
+        ["search" | "recall", query @ ..] => Ok(memory("search", Some(query.join(" ")))),
+        ["add" | "remember"] => Err(usage_error("memory add", "<note>")),
+        [action @ ("add" | "remember"), note @ ..] => {
+            Ok(memory("add", Some(raw_note(action, note))))
+        }
+        ["forget", id] => Ok(memory("forget", Some((*id).to_string()))),
+        ["forget", ..] => Err(usage_error("memory forget", "<id>")),
+        ["help" | "-h" | "--help"] => Ok(memory("help", None)),
+        [action, ..] => Err(command_error(
+            &format!(
+                "Unknown /memory action '{action}'. Use list, search <query>, add <note>, forget <id>, or help."
+            ),
+            "memory",
+            "/memory [list [project|user]|search <query>|add <note>|forget <id>|help]",
         )),
     }
 }
@@ -1785,10 +1339,9 @@ pub fn resume_supported_slash_commands() -> Vec<&'static SlashCommandSpec> {
 
 fn slash_command_category(name: &str) -> &'static str {
     match name {
-        "help" | "status" | "sandbox" | "model" | "permissions" | "cost" | "resume" | "session"
-        | "version" | "login" | "logout" | "usage" | "stats" | "rename" | "privacy-settings" => {
-            "Session & visibility"
-        }
+        "help" | "status" | "sandbox" | "telemetry" | "model" | "permissions" | "cost"
+        | "resume" | "session" | "version" | "login" | "logout" | "usage" | "stats" | "rename"
+        | "privacy-settings" => "Session & visibility",
         "compact" | "clear" | "config" | "memory" | "init" | "diff" | "commit" | "pr" | "issue"
         | "export" | "plugin" | "branch" | "add-dir" | "files" | "hooks" | "release-notes" => {
             "Workspace & git"
@@ -2037,7 +1590,7 @@ pub fn handle_plugins_slash_command(
 ) -> Result<PluginsCommandResult, PluginError> {
     match action {
         None | Some("list") => Ok(PluginsCommandResult {
-            message: render_plugins_report(&manager.list_installed_plugins()?),
+            message: render_plugin_list_report(&manager.plugin_registry_report()?),
             reload_runtime: false,
         }),
         Some("install") => {
@@ -2048,8 +1601,7 @@ pub fn handle_plugins_slash_command(
                 });
             };
             let install = manager.install(target)?;
-            let plugin = manager
-                .list_installed_plugins()?
+            let plugin = listed_plugins(&manager.plugin_registry_report()?)
                 .into_iter()
                 .find(|plugin| plugin.metadata.id == install.plugin_id);
             Ok(PluginsCommandResult {
@@ -2065,12 +1617,9 @@ pub fn handle_plugins_slash_command(
                 });
             };
             let plugin = resolve_plugin_target(manager, target)?;
-            manager.enable(&plugin.metadata.id)?;
+            let change = manager.enable(&plugin.metadata.id)?;
             Ok(PluginsCommandResult {
-                message: format!(
-                    "Plugins\n  Result           enabled {}\n  Name             {}\n  Version          {}\n  Status           enabled",
-                    plugin.metadata.id, plugin.metadata.name, plugin.metadata.version
-                ),
+                message: render_plugin_toggle_report("enabled", &plugin, &change),
                 reload_runtime: true,
             })
         }
@@ -2082,12 +1631,9 @@ pub fn handle_plugins_slash_command(
                 });
             };
             let plugin = resolve_plugin_target(manager, target)?;
-            manager.disable(&plugin.metadata.id)?;
+            let change = manager.disable(&plugin.metadata.id)?;
             Ok(PluginsCommandResult {
-                message: format!(
-                    "Plugins\n  Result           disabled {}\n  Name             {}\n  Version          {}\n  Status           disabled",
-                    plugin.metadata.id, plugin.metadata.name, plugin.metadata.version
-                ),
+                message: render_plugin_toggle_report("disabled", &plugin, &change),
                 reload_runtime: true,
             })
         }
@@ -2112,8 +1658,7 @@ pub fn handle_plugins_slash_command(
                 });
             };
             let update = manager.update(target)?;
-            let plugin = manager
-                .list_installed_plugins()?
+            let plugin = listed_plugins(&manager.plugin_registry_report()?)
                 .into_iter()
                 .find(|plugin| plugin.metadata.id == update.plugin_id);
             Ok(PluginsCommandResult {
@@ -2193,6 +1738,7 @@ fn render_mcp_report_for(
             Ok(render_mcp_summary_report(
                 cwd,
                 runtime_config.mcp().servers(),
+                runtime_config.mcp().blocked_servers(),
             ))
         }
         Some("-h" | "--help" | "help") => Ok(render_mcp_usage(None)),
@@ -2211,6 +1757,11 @@ fn render_mcp_report_for(
                 cwd,
                 server_name,
                 runtime_config.mcp().get(server_name),
+                runtime_config
+                    .mcp()
+                    .blocked_servers()
+                    .get(server_name)
+                    .map(String::as_str),
             ))
         }
         Some(args) => Ok(render_mcp_usage(Some(args))),
@@ -2219,10 +1770,37 @@ fn render_mcp_report_for(
 
 #[must_use]
 pub fn render_plugins_report(plugins: &[PluginSummary]) -> String {
+    render_plugin_lines(plugins, |_| false, &[])
+}
+
+/// Plugins managed through `/plugin`: installed and bundled plugins plus plugins
+/// loaded in place from configured external directories (builtins are internal).
+fn listed_plugins(report: &PluginRegistryReport) -> Vec<PluginSummary> {
+    report
+        .summaries()
+        .into_iter()
+        .filter(|plugin| plugin.metadata.kind != PluginKind::Builtin)
+        .collect()
+}
+
+/// `/plugin list`: healthy plugins (external-directory ones marked read-only) followed
+/// by the plugins that failed to load, so one broken plugin cannot hide the rest.
+fn render_plugin_list_report(report: &PluginRegistryReport) -> String {
+    render_plugin_lines(
+        &listed_plugins(report),
+        |plugin| report.is_external_directory_plugin(&plugin.metadata.id),
+        report.failures(),
+    )
+}
+
+fn render_plugin_lines(
+    plugins: &[PluginSummary],
+    is_read_only: impl Fn(&PluginSummary) -> bool,
+    failures: &[PluginLoadFailure],
+) -> String {
     let mut lines = vec!["Plugins".to_string()];
     if plugins.is_empty() {
         lines.push("  No plugins installed.".to_string());
-        return lines.join("\n");
     }
     for plugin in plugins {
         let enabled = if plugin.enabled {
@@ -2230,13 +1808,55 @@ pub fn render_plugins_report(plugins: &[PluginSummary]) -> String {
         } else {
             "disabled"
         };
-        lines.push(format!(
+        let line = format!(
             "  {name:<20} v{version:<10} {enabled}",
             name = plugin.metadata.name,
             version = plugin.metadata.version,
+        );
+        lines.push(if is_read_only(plugin) {
+            format!("{line:<44} external dir (read-only)")
+        } else {
+            line
+        });
+    }
+    for failure in failures {
+        let plugin = failure
+            .plugin_id()
+            .map_or_else(String::new, |plugin_id| format!("`{plugin_id}` "));
+        let state = if failure.is_enabled_but_inactive() {
+            " [enabled but NOT active: its hooks, tools and lifecycle commands are skipped]"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "  Failed to load   {} plugin {plugin}at {}{state}: {}",
+            failure.kind,
+            failure.plugin_root.display(),
+            failure.error()
         ));
     }
     lines.join("\n")
+}
+
+fn render_plugin_toggle_report(
+    state: &str,
+    plugin: &PluginSummary,
+    change: &PluginStateChange,
+) -> String {
+    let status = match &change.overridden_by {
+        None => format!("  Status           {state}"),
+        Some(pinned_by) => format!(
+            "  Status           unchanged (overridden)\n  Overridden by    {} pins a different state for this plugin; edit it there to change the effective state",
+            pinned_by.display()
+        ),
+    };
+    format!(
+        "Plugins\n  Result           {state} {}\n  Name             {}\n  Version          {}\n{status}\n  Settings         {}",
+        plugin.metadata.id,
+        plugin.metadata.name,
+        plugin.metadata.version,
+        change.settings_path.display()
+    )
 }
 
 fn render_plugin_install_report(plugin_id: &str, plugin: Option<&PluginSummary>) -> String {
@@ -2253,11 +1873,23 @@ fn resolve_plugin_target(
     manager: &PluginManager,
     target: &str,
 ) -> Result<PluginSummary, PluginError> {
-    let mut matches = manager
-        .list_installed_plugins()?
+    let report = manager.plugin_registry_report()?;
+    let mut matches = listed_plugins(&report)
         .into_iter()
         .filter(|plugin| plugin.metadata.id == target || plugin.metadata.name == target)
         .collect::<Vec<_>>();
+    if matches.is_empty() {
+        // A plugin that fails to load can still be addressed by id or name, so it can
+        // be disabled; the manager refuses to enable it and says why.
+        matches = report
+            .failures()
+            .iter()
+            .filter_map(broken_plugin_summary)
+            .filter(|plugin| plugin.metadata.id == target || plugin.metadata.name == target)
+            .collect();
+        matches.sort_by(|left, right| left.metadata.id.cmp(&right.metadata.id));
+        matches.dedup_by(|left, right| left.metadata.id == right.metadata.id);
+    }
     match matches.len() {
         1 => Ok(matches.remove(0)),
         0 => Err(PluginError::NotFound(format!(
@@ -2267,6 +1899,27 @@ fn resolve_plugin_target(
             "plugin name `{target}` is ambiguous; use the full plugin id"
         ))),
     }
+}
+
+/// Stand-in summary for a plugin that failed to load but whose id is known.
+fn broken_plugin_summary(failure: &PluginLoadFailure) -> Option<PluginSummary> {
+    let plugin_id = failure.plugin_id()?;
+    let name = plugin_id
+        .rsplit_once('@')
+        .map_or(plugin_id, |(name, _)| name);
+    Some(PluginSummary {
+        metadata: PluginMetadata {
+            id: plugin_id.to_string(),
+            name: name.to_string(),
+            version: "unknown (fails to load)".to_string(),
+            description: String::new(),
+            kind: failure.kind,
+            source: failure.source.clone(),
+            default_enabled: false,
+            root: Some(failure.plugin_root.clone()),
+        },
+        enabled: failure.is_enabled_but_inactive(),
+    })
 }
 
 fn discover_definition_roots(cwd: &Path, leaf: &str) -> Vec<(DefinitionSource, PathBuf)> {
@@ -2385,6 +2038,64 @@ fn discover_skill_roots(cwd: &Path) -> Vec<SkillRoot> {
     }
 
     roots
+}
+
+/// Resolve a skill invocation name to its markdown file, searching the same
+/// roots in the same order as `/skills` (project `.codex`/`.claude` ancestors
+/// first, then `$CODEX_HOME`, `~/.codex` and `~/.claude`). A skill matches by
+/// its frontmatter name or its directory (or legacy command file) name,
+/// case-insensitively; the first root wins, as in the `/skills` listing.
+#[must_use]
+pub fn resolve_skill_path(cwd: &Path, name: &str) -> Option<PathBuf> {
+    let requested = name.trim();
+    if requested.is_empty()
+        || requested == "."
+        || requested == ".."
+        || requested.contains(['/', '\\'])
+    {
+        return None;
+    }
+
+    for root in discover_skill_roots(cwd) {
+        let Ok(entries) = fs::read_dir(&root.path) else {
+            continue;
+        };
+        let mut entries = entries.flatten().collect::<Vec<_>>();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let path = entry.path();
+            let markdown_path = if path.is_dir() {
+                path.join("SKILL.md")
+            } else if root.origin == SkillOrigin::LegacyCommandsDir
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("md"))
+            {
+                path.clone()
+            } else {
+                continue;
+            };
+            if !markdown_path.is_file() {
+                continue;
+            }
+            let entry_name = if path.is_dir() {
+                entry.file_name().to_string_lossy().to_string()
+            } else {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            };
+            let frontmatter_name = fs::read_to_string(&markdown_path)
+                .ok()
+                .and_then(|contents| parse_skill_frontmatter(&contents).0);
+            if entry_name.eq_ignore_ascii_case(requested)
+                || frontmatter_name.is_some_and(|name| name.eq_ignore_ascii_case(requested))
+            {
+                return Some(markdown_path);
+            }
+        }
+    }
+    None
 }
 
 fn install_skill(source: &str, cwd: &Path) -> std::io::Result<InstalledSkill> {
@@ -2930,6 +2641,7 @@ fn render_skill_install_report(skill: &InstalledSkill) -> String {
 fn render_mcp_summary_report(
     cwd: &Path,
     servers: &BTreeMap<String, ScopedMcpServerConfig>,
+    blocked: &BTreeMap<String, String>,
 ) -> String {
     let mut lines = vec![
         "MCP".to_string(),
@@ -2949,6 +2661,9 @@ fn render_mcp_summary_report(
             scope = config_source_label(server.scope),
             summary = mcp_server_summary(&server.config)
         ));
+        if let Some(reason) = blocked.get(name) {
+            lines.push(format!("    Not started: {reason}"));
+        }
     }
 
     lines.join("\n")
@@ -2958,6 +2673,7 @@ fn render_mcp_server_report(
     cwd: &Path,
     server_name: &str,
     server: Option<&ScopedMcpServerConfig>,
+    blocked_reason: Option<&str>,
 ) -> String {
     let Some(server) = server else {
         return format!(
@@ -2976,6 +2692,9 @@ fn render_mcp_server_report(
             mcp_transport_label(&server.config)
         ),
     ];
+    if let Some(reason) = blocked_reason {
+        lines.push(format!("  Status            not started: {reason}"));
+    }
 
     match &server.config {
         McpServerConfig::Stdio(config) => {
@@ -3198,6 +2917,7 @@ pub fn handle_slash_command(
         | SlashCommand::Teleport { .. }
         | SlashCommand::DebugToolCall
         | SlashCommand::Sandbox
+        | SlashCommand::Telemetry
         | SlashCommand::Model { .. }
         | SlashCommand::Permissions { .. }
         | SlashCommand::Clear { .. }
@@ -3205,7 +2925,7 @@ pub fn handle_slash_command(
         | SlashCommand::Resume { .. }
         | SlashCommand::Config { .. }
         | SlashCommand::Mcp { .. }
-        | SlashCommand::Memory
+        | SlashCommand::Memory { .. }
         | SlashCommand::Init
         | SlashCommand::Diff
         | SlashCommand::Version
@@ -3340,6 +3060,28 @@ mod tests {
         SlashCommand::parse(input)
             .expect_err("slash command should be rejected")
             .to_string()
+    }
+
+    #[test]
+    fn parses_telemetry_status_command() {
+        assert_eq!(
+            SlashCommand::parse("/telemetry"),
+            Ok(Some(SlashCommand::Telemetry))
+        );
+        assert_eq!(
+            SlashCommand::parse("/telemetry status"),
+            Ok(Some(SlashCommand::Telemetry))
+        );
+        let error = parse_error_message("/telemetry enable");
+        assert!(error.contains(
+            "Unexpected arguments for /telemetry: enable. Use /telemetry or /telemetry status."
+        ));
+        assert!(error.contains("  Usage            /telemetry [status]"));
+        let spec = slash_command_specs()
+            .iter()
+            .find(|spec| spec.name == "telemetry")
+            .expect("telemetry spec");
+        assert!(spec.resume_supported);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3487,8 +3229,49 @@ mod tests {
         );
         assert_eq!(
             SlashCommand::parse("/memory"),
-            Ok(Some(SlashCommand::Memory))
+            Ok(Some(SlashCommand::Memory {
+                action: None,
+                target: None
+            }))
         );
+        assert_eq!(
+            SlashCommand::parse("/memory search  release   steps"),
+            Ok(Some(SlashCommand::Memory {
+                action: Some("search".to_string()),
+                target: Some("release steps".to_string())
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/memory add Deploys run via deploy.sh"),
+            Ok(Some(SlashCommand::Memory {
+                action: Some("add".to_string()),
+                target: Some("Deploys run via deploy.sh".to_string())
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/memory list user"),
+            Ok(Some(SlashCommand::Memory {
+                action: Some("list".to_string()),
+                target: Some("user".to_string())
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/memory forget mem-1-abc"),
+            Ok(Some(SlashCommand::Memory {
+                action: Some("forget".to_string()),
+                target: Some("mem-1-abc".to_string())
+            }))
+        );
+        for invalid in [
+            "/memory add",
+            "/memory search",
+            "/memory forget",
+            "/memory forget a b",
+            "/memory list team",
+            "/memory purge",
+        ] {
+            assert!(SlashCommand::parse(invalid).is_err(), "{invalid}");
+        }
         assert_eq!(SlashCommand::parse("/init"), Ok(Some(SlashCommand::Init)));
         assert_eq!(SlashCommand::parse("/diff"), Ok(Some(SlashCommand::Diff)));
         assert_eq!(
@@ -3547,6 +3330,33 @@ mod tests {
             Ok(Some(SlashCommand::Session {
                 action: Some("fork".to_string()),
                 target: Some("incident-review".to_string())
+            }))
+        );
+    }
+
+    #[test]
+    fn memory_add_keeps_the_raw_note_text() {
+        // given
+        let input = "/memory add Deploys  run via\n  deploy.sh --prod\n\n- then smoke-test";
+
+        // when
+        let parsed = SlashCommand::parse(input);
+
+        // then
+        assert_eq!(
+            parsed,
+            Ok(Some(SlashCommand::Memory {
+                action: Some("add".to_string()),
+                target: Some(
+                    "Deploys  run via\n  deploy.sh --prod\n\n- then smoke-test".to_string()
+                )
+            }))
+        );
+        assert_eq!(
+            SlashCommand::parse("/memory remember\tkeep\ttabs  "),
+            Ok(Some(SlashCommand::Memory {
+                action: Some("add".to_string()),
+                target: Some("keep\ttabs".to_string())
             }))
         );
     }
@@ -3685,8 +3495,38 @@ mod tests {
         assert!(help.contains("aliases: /plugins, /marketplace"));
         assert!(help.contains("/agents [list|help]"));
         assert!(help.contains("/skills [list|install <path>|help]"));
-        assert_eq!(slash_command_specs().len(), 141);
+        assert!(help.contains("/telemetry [status]"));
+        // 141 upstream entries exist, but only the 67 with a parser are advertised (plus the
+        // claw-only /telemetry); the other 74 used to show up in /help and completion and then
+        // failed to parse as "Unknown slash command".
+        assert_eq!(slash_command_specs().len(), 68);
         assert!(resume_supported_slash_commands().len() >= 39);
+    }
+
+    #[test]
+    fn every_advertised_slash_command_has_a_parser() {
+        // given
+        let advertised = slash_command_specs()
+            .iter()
+            .flat_map(|spec| std::iter::once(spec.name).chain(spec.aliases.iter().copied()));
+
+        // when
+        let unparsed = advertised
+            .filter(|name| {
+                matches!(
+                    SlashCommand::parse(&format!("/{name}")),
+                    Ok(Some(SlashCommand::Unknown(_)))
+                )
+            })
+            .collect::<Vec<_>>();
+
+        // then
+        assert!(
+            unparsed.is_empty(),
+            "slash commands listed in /help and completion without a parser: {unparsed:?}"
+        );
+        assert!(!suggest_slash_commands("approve", 3).contains(&"/approve".to_string()));
+        assert!(!render_slash_command_help().contains("/allowed-tools"));
     }
 
     #[test]
@@ -3759,17 +3599,19 @@ mod tests {
             }]),
         ];
 
+        // Preserving 2 messages would start the kept tail with the tool result, which must
+        // stay with the assistant message before it, so keep only the latest message.
         let result = handle_slash_command(
             "/compact",
             &session,
             CompactionConfig {
-                preserve_recent_messages: 2,
+                preserve_recent_messages: 1,
                 max_estimated_tokens: 1,
             },
         )
         .expect("slash command should be handled");
 
-        assert!(result.message.contains("Compacted 2 messages"));
+        assert!(result.message.contains("Compacted 3 messages"));
         assert_eq!(result.session.messages[0].role, MessageRole::System);
     }
 
@@ -4098,6 +3940,25 @@ mod tests {
             .expect("missing report should render");
         assert!(missing.contains("server `missing` is not configured"));
 
+        // Neither workspace server is approved, so both are shown as not started, with why.
+        assert_eq!(list.matches("    Not started: ").count(), 2, "{list}");
+        assert!(list.contains("not approved"), "{list}");
+        assert!(show.contains("Status            not started: "), "{show}");
+        assert!(show.contains("trustedRoots"), "{show}");
+
+        // Approved servers carry no such line.
+        fs::write(
+            config_home.join("settings.json"),
+            r#"{"enabledMcpjsonServers": ["alpha"]}"#,
+        )
+        .expect("write user settings");
+        let list = super::render_mcp_report_for(&loader, &workspace, None)
+            .expect("mcp list report should render");
+        assert_eq!(list.matches("    Not started: ").count(), 1, "{list}");
+        let show = super::render_mcp_report_for(&loader, &workspace, Some("show alpha"))
+            .expect("mcp show report should render");
+        assert!(!show.contains("Status "), "{show}");
+
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(config_home);
     }
@@ -4253,5 +4114,170 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(bundled_root);
+    }
+
+    fn write_broken_plugin(root: &Path, name: &str) {
+        fs::create_dir_all(root.join(".claude-plugin")).expect("manifest dir");
+        fs::write(
+            root.join(".claude-plugin").join("plugin.json"),
+            format!(
+                "{{\n  \"name\": \"{name}\",\n  \"version\": \"1.0.0\",\n  \"description\": \"broken plugin\",\n  \"hooks\": {{\"PreToolUse\": [\"./hooks/missing.sh\"]}}\n}}"
+            ),
+        )
+        .expect("write broken manifest");
+    }
+
+    #[test]
+    fn plugin_commands_keep_working_next_to_a_broken_plugin() {
+        // given
+        let config_home = temp_dir("broken-neighbour-home");
+        let source_root = temp_dir("broken-neighbour-source");
+        write_external_plugin(&source_root, "healthy", "1.0.0");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        handle_plugins_slash_command(
+            Some("install"),
+            Some(source_root.to_str().expect("utf8 path")),
+            &mut manager,
+        )
+        .expect("install command should succeed");
+        let broken_root = manager.install_root().join("broken-plugin");
+        write_broken_plugin(&broken_root, "broken-plugin");
+
+        // when
+        let list = handle_plugins_slash_command(Some("list"), None, &mut manager);
+        let disable = handle_plugins_slash_command(Some("disable"), Some("healthy"), &mut manager);
+        let enable = handle_plugins_slash_command(Some("enable"), Some("healthy"), &mut manager);
+
+        // then
+        let list = list.expect("list should degrade instead of failing");
+        assert!(list.message.contains("healthy"), "{}", list.message);
+        assert!(list.message.contains("Failed to load"), "{}", list.message);
+        assert!(
+            list.message.contains(&broken_root.display().to_string()),
+            "{}",
+            list.message
+        );
+        assert!(list.message.contains("does not exist"), "{}", list.message);
+        assert!(disable
+            .expect("disable should ignore the broken neighbour")
+            .message
+            .contains("disabled healthy@external"));
+        assert!(enable
+            .expect("enable should ignore the broken neighbour")
+            .message
+            .contains("enabled healthy@external"));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn a_broken_enabled_plugin_is_flagged_in_the_list_and_can_be_disabled() {
+        // given: an enabled plugin in an external dir whose hook file has gone missing
+        let config_home = temp_dir("broken-enabled-home");
+        let external_dir = temp_dir("broken-enabled-external");
+        write_broken_plugin(&external_dir.join("guard"), "guard");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_dir.clone()];
+        config
+            .enabled_plugins
+            .insert("guard@external".to_string(), true);
+        let mut manager = PluginManager::new(config);
+
+        // when
+        let list = handle_plugins_slash_command(Some("list"), None, &mut manager)
+            .expect("list should degrade")
+            .message;
+        let disable = handle_plugins_slash_command(Some("disable"), Some("guard"), &mut manager);
+        let list_after = handle_plugins_slash_command(Some("list"), None, &mut manager)
+            .expect("list should degrade")
+            .message;
+
+        // then
+        assert!(list.contains("guard@external"), "{list}");
+        assert!(list.contains("enabled but NOT active"), "{list}");
+        let disable = disable
+            .expect("a broken plugin can still be disabled")
+            .message;
+        assert!(disable.contains("disabled guard@external"), "{disable}");
+        assert!(!list_after.contains("NOT active"), "{list_after}");
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(external_dir);
+    }
+
+    #[test]
+    fn plugin_disable_reports_a_project_override_it_cannot_beat() {
+        // given
+        let config_home = temp_dir("override-home");
+        let project = temp_dir("override-project");
+        let source_root = temp_dir("override-source");
+        write_external_plugin(&source_root, "pinned", "1.0.0");
+        let project_settings = project.join(".claw").join("settings.json");
+        fs::create_dir_all(project_settings.parent().expect("parent")).expect("project dir");
+        fs::write(
+            &project_settings,
+            r#"{"enabledPlugins":{"pinned@external":true}}"#,
+        )
+        .expect("project settings");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.override_settings_paths = vec![project_settings.clone()];
+        let mut manager = PluginManager::new(config);
+        handle_plugins_slash_command(
+            Some("install"),
+            Some(source_root.to_str().expect("utf8 path")),
+            &mut manager,
+        )
+        .expect("install command should succeed");
+
+        // when
+        let disable = handle_plugins_slash_command(Some("disable"), Some("pinned"), &mut manager)
+            .expect("disable command should succeed");
+
+        // then
+        assert!(disable
+            .message
+            .contains("Status           unchanged (overridden)"));
+        assert!(disable
+            .message
+            .contains(&format!("Overridden by    {}", project_settings.display())));
+        assert!(disable.message.contains(&format!(
+            "Settings         {}",
+            manager.settings_path().display()
+        )));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(project);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn plugin_list_shows_external_directory_plugins_as_read_only() {
+        // given
+        let config_home = temp_dir("external-list-home");
+        let external_root = temp_dir("external-list-dir");
+        write_external_plugin(&external_root.join("in-place"), "in-place", "0.3.0");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_root.clone()];
+        let mut manager = PluginManager::new(config);
+
+        // when
+        let list = handle_plugins_slash_command(Some("list"), None, &mut manager)
+            .expect("list command should succeed");
+        let enable = handle_plugins_slash_command(Some("enable"), Some("in-place"), &mut manager)
+            .expect("external directory plugins can be enabled");
+
+        // then
+        let line = list
+            .message
+            .lines()
+            .find(|line| line.contains("in-place"))
+            .unwrap_or_else(|| panic!("external plugin missing from list:\n{}", list.message));
+        assert!(line.contains("v0.3.0"), "{line}");
+        assert!(line.contains("read-only"), "{line}");
+        assert!(enable.message.contains("enabled in-place@external"));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(external_root);
     }
 }

@@ -4,6 +4,7 @@ mod bootstrap;
 mod compact;
 mod config;
 mod conversation;
+pub mod cron;
 mod file_ops;
 pub mod green_contract;
 mod hooks;
@@ -14,6 +15,7 @@ mod mcp_client;
 pub mod mcp_lifecycle_hardened;
 mod mcp_stdio;
 pub mod mcp_tool_bridge;
+pub mod memory;
 mod oauth;
 pub mod permission_enforcer;
 mod permissions;
@@ -25,6 +27,7 @@ mod remote;
 pub mod sandbox;
 mod session;
 pub mod session_control;
+mod shell_split;
 mod sse;
 pub mod stale_branch;
 pub mod summary_compression;
@@ -35,32 +38,38 @@ pub mod trust_resolver;
 mod usage;
 pub mod worker_boot;
 
-pub use bash::{execute_bash, BashCommandInput, BashCommandOutput};
+pub use bash::{
+    execute_bash, BashCommandInput, BashCommandOutput, COMMAND_INTERRUPTED_BY_CANCEL,
+    COMMAND_NOT_RUN_AFTER_CANCEL,
+};
 pub use bootstrap::{BootstrapPhase, BootstrapPlan};
 pub use compact::{
     compact_session, estimate_session_tokens, format_compact_summary,
     get_compact_continuation_message, should_compact, CompactionConfig, CompactionResult,
 };
+pub use config::{config_home_problem, default_config_home, user_home_dir};
 pub use config::{
     ConfigEntry, ConfigError, ConfigLoader, ConfigSource, McpConfigCollection,
     McpManagedProxyServerConfig, McpOAuthConfig, McpRemoteServerConfig, McpSdkServerConfig,
     McpServerConfig, McpStdioServerConfig, McpTransport, McpWebSocketServerConfig, OAuthConfig,
     ResolvedPermissionMode, RuntimeConfig, RuntimeFeatureConfig, RuntimeHookConfig,
-    RuntimePermissionRuleConfig, RuntimePluginConfig, ScopedMcpServerConfig,
-    CLAW_SETTINGS_SCHEMA_NAME,
+    RuntimePermissionRuleConfig, RuntimePluginConfig, ScopedMcpServerConfig, TelemetryConfig,
+    CLAW_SETTINGS_SCHEMA_NAME, UNATTENDED_ENV,
 };
 pub use conversation::{
     auto_compaction_threshold_from_env, ApiClient, ApiRequest, AssistantEvent, AutoCompactionEvent,
     ConversationRuntime, PromptCacheEvent, RuntimeError, StaticToolExecutor, ToolError,
-    ToolExecutor, TurnSummary,
+    ToolExecutor, TurnSummary, UNKNOWN_TOOL_NAME,
 };
 pub use file_ops::{
-    edit_file, glob_search, grep_search, read_file, write_file, EditFileOutput, GlobSearchOutput,
-    GrepSearchInput, GrepSearchOutput, ReadFileOutput, StructuredPatchHunk, TextFilePayload,
-    WriteFileOutput,
+    edit_file, edit_file_in_workspace, glob_search, grep_search, is_path_within_workspace,
+    is_symlink_escape, read_file, read_file_in_workspace, resolve_write_target, write_file,
+    write_file_in_workspace, EditFileOutput, GlobSearchOutput, GrepSearchInput, GrepSearchOutput,
+    ReadFileOutput, StructuredPatchHunk, TextFilePayload, WriteFileOutput,
 };
 pub use hooks::{
-    HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter, HookRunResult, HookRunner,
+    current_tool_abort_signal, with_tool_abort_signal, HookAbortSignal, HookEvent,
+    HookProgressEvent, HookProgressReporter, HookRunResult, HookRunner,
 };
 pub use mcp::{
     mcp_server_signature, mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp,
@@ -81,7 +90,12 @@ pub use mcp_stdio::{
     McpListToolsParams, McpListToolsResult, McpReadResourceParams, McpReadResourceResult,
     McpResource, McpResourceContents, McpServerManager, McpServerManagerError, McpStdioProcess,
     McpTool, McpToolCallContent, McpToolCallParams, McpToolCallResult, McpToolDiscoveryReport,
-    UnsupportedMcpServer,
+    McpToolNameCollision, SkippedMcpServer, UnsupportedMcpServer,
+};
+pub use memory::{
+    render_memory_section, MemoryEntry, MemoryError, MemoryKind, MemoryScope, MemoryStats,
+    MemoryStore, NewMemory, RememberOutcome, ScoredMemory, MAX_MEMORY_CHARS,
+    MAX_MEMORY_PROMPT_CHARS, MEMORY_DIR_ENV, MEMORY_DISABLE_ENV,
 };
 pub use oauth::{
     clear_oauth_credentials, code_challenge_s256, credentials_path, generate_pkce_pair,
@@ -103,8 +117,8 @@ pub use policy_engine::{
     PolicyEngine, PolicyRule, ReconcileReason, ReviewStatus,
 };
 pub use prompt::{
-    load_system_prompt, prepend_bullets, ContextFile, ProjectContext, PromptBuildError,
-    SystemPromptBuilder, FRONTIER_MODEL_NAME, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    current_date, load_system_prompt, prepend_bullets, ContextFile, ProjectContext,
+    PromptBuildError, SystemPromptBuilder, FRONTIER_MODEL_NAME, SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 };
 pub use recovery_recipes::{
     attempt_recovery, recipe_for, EscalationPolicy, FailureScenario, RecoveryContext,

@@ -59,17 +59,17 @@ Hashes below come from `git log --oneline`. Merge line counts come from `git sho
 | **TodoWrite** | `tools` | todo/note persistence — **moderate parity** |
 | **Skill** | `tools` | skill discovery/install — **moderate parity** |
 | **Agent** | `tools` | agent delegation — **moderate parity** |
-| **TaskCreate** | `runtime::task_registry` + `tools` | in-memory task creation wired into tool dispatch — **good parity** |
+| **TaskCreate** | `runtime::task_registry` + `tools` | in-memory task record; tasks are recorded, not executed — **partial parity** |
 | **TaskGet** | `runtime::task_registry` + `tools` | task lookup + metadata payload — **good parity** |
 | **TaskList** | `runtime::task_registry` + `tools` | registry-backed task listing — **good parity** |
 | **TaskStop** | `runtime::task_registry` + `tools` | terminal-state stop handling — **good parity** |
 | **TaskUpdate** | `runtime::task_registry` + `tools` | registry-backed message updates — **good parity** |
 | **TaskOutput** | `runtime::task_registry` + `tools` | output capture retrieval — **good parity** |
-| **TeamCreate** | `runtime::team_cron_registry` + `tools` | team lifecycle + task assignment — **good parity** |
+| **TeamCreate** | `runtime::team_cron_registry` + `tools` | team record; each `{prompt, description}` entry becomes a recorded task — **partial parity** (nothing runs them) |
 | **TeamDelete** | `runtime::team_cron_registry` + `tools` | team delete lifecycle — **good parity** |
-| **CronCreate** | `runtime::team_cron_registry` + `tools` | cron entry creation — **good parity** |
-| **CronDelete** | `runtime::team_cron_registry` + `tools` | cron entry removal — **good parity** |
-| **CronList** | `runtime::team_cron_registry` + `tools` | registry-backed cron listing — **good parity** |
+| **CronCreate** | `runtime::cron` + `tools` | validated entry persisted in `<repo>/.claw/crons.json` and approved on this machine (entries from git need `claw cron approve`); runs when `claw cron run-due` is invoked by an external scheduler (no in-session scheduler) — **partial parity** |
+| **CronDelete** | `runtime::cron` + `tools` | removal from the persistent store — **good parity** |
+| **CronList** | `runtime::cron` + `tools` | persistent listing with approval, last run, status and next run — **good parity** |
 | **LSP** | `runtime::lsp_client` + `tools` | registry + dispatch for diagnostics, hover, definition, references, completion, symbols, formatting — **good parity** |
 | **ListMcpResources** | `runtime::mcp_tool_bridge` + `tools` | connected-server resource listing — **good parity** |
 | **ReadMcpResource** | `runtime::mcp_tool_bridge` + `tools` | connected-server resource reads — **good parity** |
@@ -98,7 +98,9 @@ Hashes below come from `git log --oneline`. Merge line counts come from `git sho
 
 - 27 original specs (pre-today) — all with real handlers
 - 40 new specs — parse + stub handler ("not yet implemented")
-- Remaining ~74 upstream entries are internal modules/dialogs/steps, not user `/commands`
+- Remaining ~74 upstream entries are internal modules/dialogs/steps, not user `/commands`;
+  they are no longer advertised in `/help`, completion or suggestions because they have no
+  parser (a test now asserts every advertised spec parses)
 
 ### Behavioral Feature Checkpoints (completed work + remaining gaps)
 

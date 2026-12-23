@@ -1,15 +1,22 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const STARTER_CLAUDE_JSON: &str = concat!(
-    "{\n",
-    "  \"permissions\": {\n",
-    "    \"defaultMode\": \"dontAsk\"\n",
-    "  }\n",
-    "}\n",
-);
+/// Starter project config. The runtime reads `.claw.json`, so it sets no `defaultMode`: a
+/// project file that picked one would override a stricter mode from the user's own settings.
+const STARTER_CLAW_JSON: &str = concat!("{\n", "  \"permissions\": {}\n", "}\n",);
 const GITIGNORE_COMMENT: &str = "# Claw Code local artifacts";
-const GITIGNORE_ENTRIES: [&str; 2] = [".claude/settings.local.json", ".claude/sessions/"];
+/// Machine-local files the runtime writes: local settings, saved sessions and tool state (such
+/// as the plan-mode flag of `EnterPlanMode`).
+const GITIGNORE_ENTRIES: [&str; 3] = [
+    ".claw/settings.local.json",
+    ".claw/sessions/",
+    ".claw/tool-state/",
+];
+/// Local files of older releases that used `.claude/`; kept out of git when they still exist.
+const LEGACY_GITIGNORE_ENTRIES: [(&str, &str); 2] = [
+    (".claude/settings.local.json", ".claude/settings.local.json"),
+    (".claude/sessions", ".claude/sessions/"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitStatus {
@@ -80,22 +87,22 @@ struct RepoDetection {
 pub(crate) fn initialize_repo(cwd: &Path) -> Result<InitReport, Box<dyn std::error::Error>> {
     let mut artifacts = Vec::new();
 
-    let claude_dir = cwd.join(".claude");
+    let claw_dir = cwd.join(".claw");
     artifacts.push(InitArtifact {
-        name: ".claude/",
-        status: ensure_dir(&claude_dir)?,
+        name: ".claw/",
+        status: ensure_dir(&claw_dir)?,
     });
 
-    let claude_json = cwd.join(".claude.json");
+    let claw_json = cwd.join(".claw.json");
     artifacts.push(InitArtifact {
-        name: ".claude.json",
-        status: write_file_if_missing(&claude_json, STARTER_CLAUDE_JSON)?,
+        name: ".claw.json",
+        status: write_file_if_missing(&claw_json, STARTER_CLAW_JSON)?,
     });
 
     let gitignore = cwd.join(".gitignore");
     artifacts.push(InitArtifact {
         name: ".gitignore",
-        status: ensure_gitignore_entries(&gitignore)?,
+        status: ensure_gitignore_entries(&gitignore, &gitignore_entries(cwd))?,
     });
 
     let claude_md = cwd.join("CLAUDE.md");
@@ -127,10 +134,21 @@ fn write_file_if_missing(path: &Path, content: &str) -> Result<InitStatus, std::
     Ok(InitStatus::Created)
 }
 
-fn ensure_gitignore_entries(path: &Path) -> Result<InitStatus, std::io::Error> {
+fn gitignore_entries(cwd: &Path) -> Vec<&'static str> {
+    let mut entries = GITIGNORE_ENTRIES.to_vec();
+    entries.extend(
+        LEGACY_GITIGNORE_ENTRIES
+            .iter()
+            .filter(|(path, _)| cwd.join(path).exists())
+            .map(|(_, entry)| *entry),
+    );
+    entries
+}
+
+fn ensure_gitignore_entries(path: &Path, entries: &[&str]) -> Result<InitStatus, std::io::Error> {
     if !path.exists() {
         let mut lines = vec![GITIGNORE_COMMENT.to_string()];
-        lines.extend(GITIGNORE_ENTRIES.iter().map(|entry| (*entry).to_string()));
+        lines.extend(entries.iter().map(|entry| (*entry).to_string()));
         fs::write(path, format!("{}\n", lines.join("\n")))?;
         return Ok(InitStatus::Created);
     }
@@ -144,7 +162,7 @@ fn ensure_gitignore_entries(path: &Path) -> Result<InitStatus, std::io::Error> {
         changed = true;
     }
 
-    for entry in GITIGNORE_ENTRIES {
+    for &entry in entries {
         if !lines.iter().any(|line| line == entry) {
             lines.push(entry.to_string());
             changed = true;
@@ -209,7 +227,7 @@ pub(crate) fn render_init_claude_md(cwd: &Path) -> String {
 
     lines.push("## Working agreement".to_string());
     lines.push("- Prefer small, reviewable changes and keep generated bootstrap files aligned with actual repo workflows.".to_string());
-    lines.push("- Keep shared defaults in `.claude.json`; reserve `.claude/settings.local.json` for machine-local overrides.".to_string());
+    lines.push("- Keep shared defaults in `.claw.json`; reserve `.claw/settings.local.json` for machine-local overrides.".to_string());
     lines.push("- Do not overwrite existing `CLAUDE.md` content automatically; update it intentionally when repo workflows change.".to_string());
     lines.push(String::new());
 
@@ -334,6 +352,7 @@ fn framework_notes(detection: &RepoDetection) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{initialize_repo, render_init_claude_md};
+    use runtime::ConfigLoader;
     use std::fs;
     use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -354,29 +373,41 @@ mod tests {
 
         let report = initialize_repo(&root).expect("init should succeed");
         let rendered = report.render();
-        assert!(rendered.contains(".claude/         created"));
-        assert!(rendered.contains(".claude.json     created"));
+        assert!(rendered.contains(".claw/           created"), "{rendered}");
+        assert!(rendered.contains(".claw.json       created"), "{rendered}");
         assert!(rendered.contains(".gitignore       created"));
         assert!(rendered.contains("CLAUDE.md        created"));
-        assert!(root.join(".claude").is_dir());
-        assert!(root.join(".claude.json").is_file());
+        assert!(root.join(".claw").is_dir());
+        assert!(root.join(".claw.json").is_file());
         assert!(root.join("CLAUDE.md").is_file());
+        assert!(!root.join(".claude").exists());
+        assert!(!root.join(".claude.json").exists());
         assert_eq!(
-            fs::read_to_string(root.join(".claude.json")).expect("read claude json"),
-            concat!(
-                "{\n",
-                "  \"permissions\": {\n",
-                "    \"defaultMode\": \"dontAsk\"\n",
-                "  }\n",
-                "}\n",
-            )
+            fs::read_to_string(root.join(".claw.json")).expect("read claw json"),
+            "{\n  \"permissions\": {}\n}\n"
         );
         let gitignore = fs::read_to_string(root.join(".gitignore")).expect("read gitignore");
-        assert!(gitignore.contains(".claude/settings.local.json"));
-        assert!(gitignore.contains(".claude/sessions/"));
+        assert!(gitignore.contains(".claw/settings.local.json"));
+        assert!(gitignore.contains(".claw/sessions/"));
+        assert!(gitignore.contains(".claw/tool-state/"));
+        assert!(!gitignore.contains(".claude/"), "{gitignore}");
         let claude_md = fs::read_to_string(root.join("CLAUDE.md")).expect("read claude md");
         assert!(claude_md.contains("Languages: Rust."));
         assert!(claude_md.contains("cargo clippy --workspace --all-targets -- -D warnings"));
+        assert!(
+            claude_md.contains("`.claw.json`") && claude_md.contains("`.claw/settings.local.json`")
+        );
+
+        // The runtime loads the generated project config, and it leaves the permission mode to
+        // the user's own settings instead of raising it.
+        let config = ConfigLoader::new(&root, root.join("config-home"))
+            .load()
+            .expect("generated config should load");
+        assert!(config
+            .loaded_entries()
+            .iter()
+            .any(|entry| entry.path == root.join(".claw.json")));
+        assert_eq!(config.permission_mode(), None);
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
@@ -386,8 +417,7 @@ mod tests {
         let root = temp_dir();
         fs::create_dir_all(&root).expect("create root");
         fs::write(root.join("CLAUDE.md"), "custom guidance\n").expect("write existing claude md");
-        fs::write(root.join(".gitignore"), ".claude/settings.local.json\n")
-            .expect("write gitignore");
+        fs::write(root.join(".gitignore"), ".claw/settings.local.json\n").expect("write gitignore");
 
         let first = initialize_repo(&root).expect("first init should succeed");
         assert!(first
@@ -395,8 +425,8 @@ mod tests {
             .contains("CLAUDE.md        skipped (already exists)"));
         let second = initialize_repo(&root).expect("second init should succeed");
         let second_rendered = second.render();
-        assert!(second_rendered.contains(".claude/         skipped (already exists)"));
-        assert!(second_rendered.contains(".claude.json     skipped (already exists)"));
+        assert!(second_rendered.contains(".claw/           skipped (already exists)"));
+        assert!(second_rendered.contains(".claw.json       skipped (already exists)"));
         assert!(second_rendered.contains(".gitignore       skipped (already exists)"));
         assert!(second_rendered.contains("CLAUDE.md        skipped (already exists)"));
         assert_eq!(
@@ -404,8 +434,49 @@ mod tests {
             "custom guidance\n"
         );
         let gitignore = fs::read_to_string(root.join(".gitignore")).expect("read gitignore");
-        assert_eq!(gitignore.matches(".claude/settings.local.json").count(), 1);
-        assert_eq!(gitignore.matches(".claude/sessions/").count(), 1);
+        assert_eq!(gitignore.matches(".claw/settings.local.json").count(), 1);
+        assert_eq!(gitignore.matches(".claw/sessions/").count(), 1);
+        assert_eq!(gitignore.matches(".claw/tool-state/").count(), 1);
+
+        fs::remove_dir_all(root).expect("cleanup temp dir");
+    }
+
+    #[test]
+    fn initialize_repo_keeps_legacy_claude_files_and_ignores_their_local_artifacts() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join(".claude").join("sessions")).expect("legacy sessions");
+        fs::create_dir_all(root.join(".claude").join("skills")).expect("legacy skills");
+        fs::write(root.join(".claude.json"), "{\"legacy\": true}\n").expect("legacy config");
+        fs::write(
+            root.join(".gitignore"),
+            "target/\n.claude/settings.local.json\n",
+        )
+        .expect("write gitignore");
+
+        let report = initialize_repo(&root).expect("init should succeed");
+
+        assert!(report.render().contains(".claw/           created"));
+        assert!(root.join(".claude").join("skills").is_dir());
+        assert_eq!(
+            fs::read_to_string(root.join(".claude.json")).expect("legacy config stays"),
+            "{\"legacy\": true}\n"
+        );
+        let gitignore = fs::read_to_string(root.join(".gitignore")).expect("read gitignore");
+        let lines = gitignore.lines().collect::<Vec<_>>();
+        for entry in [
+            "target/",
+            ".claude/settings.local.json",
+            ".claw/settings.local.json",
+            ".claw/sessions/",
+            ".claw/tool-state/",
+            ".claude/sessions/",
+        ] {
+            assert_eq!(
+                lines.iter().filter(|line| **line == entry).count(),
+                1,
+                "{entry} in:\n{gitignore}"
+            );
+        }
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }

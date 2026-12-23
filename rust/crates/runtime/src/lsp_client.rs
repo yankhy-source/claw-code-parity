@@ -18,17 +18,19 @@ pub enum LspAction {
     Format,
 }
 
-impl LspAction {
-    pub fn from_str(s: &str) -> Option<Self> {
+impl std::str::FromStr for LspAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "diagnostics" => Some(Self::Diagnostics),
-            "hover" => Some(Self::Hover),
-            "definition" | "goto_definition" => Some(Self::Definition),
-            "references" | "find_references" => Some(Self::References),
-            "completion" | "completions" => Some(Self::Completion),
-            "symbols" | "document_symbols" => Some(Self::Symbols),
-            "format" | "formatting" => Some(Self::Format),
-            _ => None,
+            "diagnostics" => Ok(Self::Diagnostics),
+            "hover" => Ok(Self::Hover),
+            "definition" | "goto_definition" => Ok(Self::Definition),
+            "references" | "find_references" => Ok(Self::References),
+            "completion" | "completions" => Ok(Self::Completion),
+            "symbols" | "document_symbols" => Ok(Self::Symbols),
+            "format" | "formatting" => Ok(Self::Format),
+            _ => Err(format!("unknown LSP action: {s}")),
         }
     }
 }
@@ -141,12 +143,14 @@ impl LspRegistry {
         );
     }
 
+    #[must_use]
     pub fn get(&self, language: &str) -> Option<LspServerState> {
         let inner = self.inner.lock().expect("lsp registry lock poisoned");
         inner.servers.get(language).cloned()
     }
 
     /// Find the appropriate server for a file path based on extension.
+    #[must_use]
     pub fn find_server_for_path(&self, path: &str) -> Option<LspServerState> {
         let ext = std::path::Path::new(path)
             .extension()
@@ -171,6 +175,7 @@ impl LspRegistry {
     }
 
     /// List all registered servers.
+    #[must_use]
     pub fn list_servers(&self) -> Vec<LspServerState> {
         let inner = self.inner.lock().expect("lsp registry lock poisoned");
         inner.servers.values().cloned().collect()
@@ -192,6 +197,7 @@ impl LspRegistry {
     }
 
     /// Get diagnostics for a specific file path.
+    #[must_use]
     pub fn get_diagnostics(&self, path: &str) -> Vec<LspDiagnostic> {
         let inner = self.inner.lock().expect("lsp registry lock poisoned");
         inner
@@ -215,6 +221,7 @@ impl LspRegistry {
     }
 
     /// Disconnect a server.
+    #[must_use]
     pub fn disconnect(&self, language: &str) -> Option<LspServerState> {
         let mut inner = self.inner.lock().expect("lsp registry lock poisoned");
         inner.servers.remove(language)
@@ -232,19 +239,29 @@ impl LspRegistry {
     }
 
     /// Dispatch an LSP action and return a structured result.
+    ///
+    /// Only cached diagnostics can be served: this registry tracks server metadata and pushed
+    /// diagnostics but has no JSON-RPC transport to a language server process, so every other
+    /// action fails with an explicit error instead of a made-up result.
     pub fn dispatch(
         &self,
         action: &str,
         path: Option<&str>,
-        line: Option<u32>,
-        character: Option<u32>,
+        _line: Option<u32>,
+        _character: Option<u32>,
         _query: Option<&str>,
     ) -> Result<serde_json::Value, String> {
-        let lsp_action =
-            LspAction::from_str(action).ok_or_else(|| format!("unknown LSP action: {action}"))?;
+        let lsp_action = action.parse::<LspAction>()?;
 
         // For diagnostics, we can check existing cached diagnostics
         if lsp_action == LspAction::Diagnostics {
+            // An empty list would claim the code is clean although nobody could have checked it.
+            if self.is_empty() {
+                return Err(
+                    "no language server is registered in this session, so no diagnostics exist"
+                        .to_string(),
+                );
+            }
             if let Some(path) = path {
                 let diags = self.get_diagnostics(path);
                 return Ok(serde_json::json!({
@@ -281,17 +298,12 @@ impl LspRegistry {
             ));
         }
 
-        // Return structured placeholder — actual LSP JSON-RPC calls would
-        // go through the real LSP process here.
-        Ok(serde_json::json!({
-            "action": action,
-            "path": path,
-            "line": line,
-            "character": character,
-            "language": server.language,
-            "status": "dispatched",
-            "message": format!("LSP {} dispatched to {} server", action, server.language)
-        }))
+        Err(format!(
+            "LSP {action} is not available: the {} server is registered, but claw has no \
+             language-server transport to send `{action}` requests over yet (only cached \
+             diagnostics can be served)",
+            server.language
+        ))
     }
 }
 
@@ -382,15 +394,31 @@ mod tests {
     }
 
     #[test]
-    fn dispatches_hover_action() {
+    fn hover_on_connected_server_reports_missing_transport_instead_of_fake_success() {
+        // This used to assert a placeholder `"status": "dispatched"` success although no request
+        // was ever sent anywhere. Without a transport the honest answer is an error.
         let registry = LspRegistry::new();
         registry.register("rust", LspServerStatus::Connected, None, vec![]);
 
-        let result = registry
+        let error = registry
             .dispatch("hover", Some("src/main.rs"), Some(10), Some(5), None)
-            .unwrap();
-        assert_eq!(result["action"], "hover");
-        assert_eq!(result["language"], "rust");
+            .expect_err("hover cannot be served without a language-server transport");
+        assert!(error.contains("hover"), "{error}");
+        assert!(error.contains("rust"), "{error}");
+        assert!(error.contains("no language-server transport"), "{error}");
+    }
+
+    #[test]
+    fn dispatch_without_registered_servers_is_an_error_not_an_empty_result() {
+        let registry = LspRegistry::new();
+
+        let error = registry
+            .dispatch("diagnostics", Some("src/main.rs"), None, None, None)
+            .expect_err("an empty registry cannot report diagnostics");
+        assert!(
+            error.contains("no language server is registered"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -444,7 +472,7 @@ mod tests {
         // when
         let resolved: Vec<_> = cases
             .into_iter()
-            .map(|(input, expected)| (input, LspAction::from_str(input), expected))
+            .map(|(input, expected)| (input, input.parse::<LspAction>().ok(), expected))
             .collect();
 
         // then

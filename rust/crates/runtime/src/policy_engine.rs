@@ -2,7 +2,7 @@ use std::time::Duration;
 
 pub type GreenLevel = u8;
 
-const STALE_BRANCH_THRESHOLD: Duration = Duration::from_secs(60 * 60);
+const STALE_BRANCH_THRESHOLD: Duration = Duration::from_hours(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyRule {
@@ -65,7 +65,7 @@ impl PolicyCondition {
             Self::LaneReconciled => context.reconciled,
             Self::ReviewPassed => context.review_status == ReviewStatus::Approved,
             Self::ScopedDiff => context.diff_scope == DiffScope::Scoped,
-            Self::TimedOut { duration } => context.branch_freshness >= *duration,
+            Self::TimedOut { duration } => context.lane_elapsed >= *duration,
         }
     }
 }
@@ -134,7 +134,10 @@ pub enum DiffScope {
 pub struct LaneContext {
     pub lane_id: String,
     pub green_level: GreenLevel,
+    /// How far the lane's branch lags behind main.
     pub branch_freshness: Duration,
+    /// How long the lane has been running; `TimedOut` compares against this.
+    pub lane_elapsed: Duration,
     pub blocker: LaneBlocker,
     pub review_status: ReviewStatus,
     pub diff_scope: DiffScope,
@@ -157,12 +160,20 @@ impl LaneContext {
             lane_id: lane_id.into(),
             green_level,
             branch_freshness,
+            lane_elapsed: Duration::ZERO,
             blocker,
             review_status,
             diff_scope,
             completed,
             reconciled: false,
         }
+    }
+
+    /// Set how long the lane has been running (used by `TimedOut`).
+    #[must_use]
+    pub fn with_lane_elapsed(mut self, lane_elapsed: Duration) -> Self {
+        self.lane_elapsed = lane_elapsed;
+        self
     }
 
     /// Create a lane context that is already reconciled (no further action needed).
@@ -172,6 +183,7 @@ impl LaneContext {
             lane_id: lane_id.into(),
             green_level: 0,
             branch_freshness: Duration::from_secs(0),
+            lane_elapsed: Duration::ZERO,
             blocker: LaneBlocker::None,
             review_status: ReviewStatus::Pending,
             diff_scope: DiffScope::Full,
@@ -468,7 +480,8 @@ mod tests {
             ReviewStatus::Pending,
             DiffScope::Full,
             false,
-        );
+        )
+        .with_lane_elapsed(Duration::from_secs(10));
 
         // when
         let actions = engine.evaluate(&context);
@@ -577,5 +590,53 @@ mod tests {
     fn reconcile_reason_variants_are_distinct() {
         assert_ne!(ReconcileReason::AlreadyMerged, ReconcileReason::Superseded);
         assert_ne!(ReconcileReason::EmptyDiff, ReconcileReason::ManualClose);
+    }
+
+    #[test]
+    fn timed_out_compares_lane_runtime_not_branch_freshness() {
+        // given
+        let engine = PolicyEngine::new(vec![PolicyRule::new(
+            "lane-timeout",
+            PolicyCondition::TimedOut {
+                duration: Duration::from_mins(10),
+            },
+            PolicyAction::Escalate {
+                reason: "lane timed out".to_string(),
+            },
+            10,
+        )]);
+        let stale_but_young = LaneContext::new(
+            "lane-7",
+            0,
+            Duration::from_hours(2),
+            LaneBlocker::None,
+            ReviewStatus::Pending,
+            DiffScope::Full,
+            false,
+        )
+        .with_lane_elapsed(Duration::from_secs(30));
+        let fresh_but_old = LaneContext::new(
+            "lane-8",
+            0,
+            Duration::from_secs(0),
+            LaneBlocker::None,
+            ReviewStatus::Pending,
+            DiffScope::Full,
+            false,
+        )
+        .with_lane_elapsed(Duration::from_mins(15));
+
+        // when
+        let young_actions = engine.evaluate(&stale_but_young);
+        let old_actions = engine.evaluate(&fresh_but_old);
+
+        // then
+        assert!(young_actions.is_empty());
+        assert_eq!(
+            old_actions,
+            vec![PolicyAction::Escalate {
+                reason: "lane timed out".to_string(),
+            }]
+        );
     }
 }

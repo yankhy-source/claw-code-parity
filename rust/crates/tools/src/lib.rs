@@ -11,18 +11,20 @@ use api::{
 use plugins::PluginTool;
 use reqwest::blocking::Client;
 use runtime::{
-    edit_file, execute_bash, glob_search, grep_search, load_system_prompt,
+    cron::{format_utc_timestamp, CronEntry, CronPermission, CronStore, NewCronJob},
+    current_date, edit_file, execute_bash, glob_search, grep_search, load_system_prompt,
     lsp_client::LspRegistry,
     mcp_tool_bridge::McpToolRegistry,
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
     read_file,
     summary_compression::compress_summary_text,
     task_registry::TaskRegistry,
-    team_cron_registry::{CronRegistry, TeamRegistry},
+    team_cron_registry::TeamRegistry,
     worker_boot::{WorkerReadySnapshot, WorkerRegistry},
-    write_file, ApiClient, ApiRequest, AssistantEvent, BashCommandInput, ContentBlock,
-    ConversationMessage, ConversationRuntime, GrepSearchInput, MessageRole, PermissionMode,
-    PermissionPolicy, PromptCacheEvent, RuntimeError, Session, ToolError, ToolExecutor,
+    write_file, ApiClient, ApiRequest, AssistantEvent, BashCommandInput, ConfigLoader,
+    ContentBlock, ConversationMessage, ConversationRuntime, GrepSearchInput, MemoryEntry,
+    MemoryKind, MemoryScope, MemoryStore, MessageRole, NewMemory, PermissionMode, PermissionPolicy,
+    PromptCacheEvent, RememberOutcome, RuntimeError, Session, ToolError, ToolExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -44,12 +46,6 @@ fn global_team_registry() -> &'static TeamRegistry {
     use std::sync::OnceLock;
     static REGISTRY: OnceLock<TeamRegistry> = OnceLock::new();
     REGISTRY.get_or_init(TeamRegistry::new)
-}
-
-fn global_cron_registry() -> &'static CronRegistry {
-    use std::sync::OnceLock;
-    static REGISTRY: OnceLock<CronRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(CronRegistry::new)
 }
 
 fn global_task_registry() -> &'static TaskRegistry {
@@ -304,6 +300,17 @@ impl GlobalToolRegistry {
     #[must_use]
     pub fn has_runtime_tool(&self, name: &str) -> bool {
         self.runtime_tools.iter().any(|tool| tool.name == name)
+    }
+
+    /// Whether `name` is a built-in, plugin or runtime (MCP) tool of this registry.
+    #[must_use]
+    pub fn has_tool(&self, name: &str) -> bool {
+        mvp_tool_specs().iter().any(|spec| spec.name == name)
+            || self
+                .plugin_tools
+                .iter()
+                .any(|tool| tool.definition().name == name)
+            || self.has_runtime_tool(name)
     }
 
     #[must_use]
@@ -738,8 +745,41 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
             required_permission: PermissionMode::ReadOnly,
         },
         ToolSpec {
+            name: "MemoryRecall",
+            description: "Search durable memory saved by earlier sessions, workers, or the user (project and user scope). Pass a query to rank notes by relevance, or omit it to list the most recent notes.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["project", "user"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: "MemoryWrite",
+            description: "Remember a durable note that future sessions and workers will see, or forget a stale one. Remember only stable facts, decisions, preferences, procedures, contacts, or lessons learned; never secrets. Project scope is shared with everyone working in this repository; user scope follows the user across projects.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["remember", "forget"] },
+                    "content": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["fact", "preference", "decision", "procedure", "contact", "lesson"] },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "pinned": { "type": "boolean" },
+                    "scope": { "type": "string", "enum": ["project", "user"] },
+                    "id": { "type": "string" }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            required_permission: PermissionMode::WorkspaceWrite,
+        },
+        ToolSpec {
             name: "TaskCreate",
-            description: "Create a background task that runs in a separate subprocess.",
+            description: "Record a task (prompt and optional description) in this session's task registry. Tasks are recorded, not executed: nothing runs them. Use the Agent tool to run work in a sub-agent.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -753,7 +793,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskGet",
-            description: "Get the status and details of a background task by ID.",
+            description: "Get the recorded status and details of a task by ID.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -766,7 +806,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskList",
-            description: "List all background tasks and their current status.",
+            description: "List recorded tasks and their status. Recorded tasks are not executed.",
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -776,7 +816,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskStop",
-            description: "Stop a running background task by ID.",
+            description: "Mark a recorded task as stopped. Recorded tasks are not executed, so no process is stopped.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -789,7 +829,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskUpdate",
-            description: "Send a message or update to a running background task.",
+            description: "Attach a message to a recorded task.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -803,7 +843,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TaskOutput",
-            description: "Retrieve the output produced by a background task.",
+            description: "Return the output recorded for a task. Recorded tasks are not executed, so this stays empty unless output was attached.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -858,6 +898,22 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::ReadOnly,
+        },
+        ToolSpec {
+            name: "WorkerObserveCompletion",
+            description: "Report how the session of a worker with a prompt in flight (prompt_accepted or running) ended, so the control plane can classify it: finish_reason \"error\", or \"unknown\" with zero output tokens, marks the worker failed with a provider error; anything else marks it finished. Workers in any other state are rejected.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "worker_id": { "type": "string" },
+                    "finish_reason": { "type": "string" },
+                    "tokens_output": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["worker_id", "finish_reason", "tokens_output"],
+                "additionalProperties": false
+            }),
+            // Ends the worker's lane like WorkerTerminate, so it needs the same mode.
+            required_permission: PermissionMode::DangerFullAccess,
         },
         ToolSpec {
             name: "WorkerResolveTrust",
@@ -927,7 +983,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamCreate",
-            description: "Create a team of sub-agents for parallel task execution.",
+            description: "Record a team. Each entry's prompt and description become a recorded task assigned to the team; an entry with a task_id references that existing task instead. Teams and their tasks are recorded, not executed. Use the Agent tool to run work in sub-agents.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -938,9 +994,9 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                             "type": "object",
                             "properties": {
                                 "prompt": { "type": "string" },
-                                "description": { "type": "string" }
-                            },
-                            "required": ["prompt"]
+                                "description": { "type": "string" },
+                                "task_id": { "type": "string" }
+                            }
                         }
                     }
                 },
@@ -951,7 +1007,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "TeamDelete",
-            description: "Delete a team and stop all its running tasks.",
+            description: "Mark a recorded team as deleted. Its recorded tasks are kept unchanged.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -964,13 +1020,17 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronCreate",
-            description: "Create a scheduled recurring task.",
+            description: "Save a recurring prompt for this project in <repo>/.claw/crons.json. The schedule must be a 5-field cron expression (minute hour day-of-month month day-of-week) or a macro such as @hourly, evaluated in UTC; invalid schedules are rejected. claw has no background daemon: due entries run only when `claw cron run-due` is invoked (the user drives it from system cron, launchd or a systemd timer), each as one non-interactive turn in the project directory, at most once per invocation however many times it was missed. Creating an entry approves it on this machine; an entry that reaches crons.json any other way (by hand, through git) runs only after the user runs `claw cron approve <id>`, and any change to its schedule, prompt or permission_mode needs a new approval. Runs use at most the project's default permission mode and never danger-full-access unless permission_mode asks for it and the user's settings allow it; allow rules, hooks and plugin settings from the workspace's own settings files are ignored in these runs unless the user trusts the workspace (trustedRoots).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "schedule": { "type": "string" },
                     "prompt": { "type": "string" },
-                    "description": { "type": "string" }
+                    "description": { "type": "string" },
+                    "permission_mode": {
+                        "type": "string",
+                        "enum": ["read-only", "workspace-write", "danger-full-access"]
+                    }
                 },
                 "required": ["schedule", "prompt"],
                 "additionalProperties": false
@@ -979,7 +1039,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronDelete",
-            description: "Delete a scheduled recurring task by ID.",
+            description: "Delete a saved cron entry of this project by ID.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -992,7 +1052,7 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "CronList",
-            description: "List all scheduled recurring tasks.",
+            description: "List this project's saved cron entries with their last run, last status and next scheduled run (UTC). Entries run when `claw cron run-due` is invoked.",
             input_schema: json!({
                 "type": "object",
                 "properties": {},
@@ -1158,10 +1218,16 @@ fn execute_tool_with_enforcer(
         "Skill" => from_value::<SkillInput>(input).and_then(run_skill),
         "Agent" => from_value::<AgentInput>(input).and_then(run_agent),
         "ToolSearch" => from_value::<ToolSearchInput>(input).and_then(run_tool_search),
-        "NotebookEdit" => from_value::<NotebookEditInput>(input).and_then(run_notebook_edit),
+        "NotebookEdit" => {
+            maybe_enforce_permission_check(enforcer, name, input)?;
+            from_value::<NotebookEditInput>(input).and_then(run_notebook_edit)
+        }
         "Sleep" => from_value::<SleepInput>(input).and_then(run_sleep),
         "SendUserMessage" | "Brief" => from_value::<BriefInput>(input).and_then(run_brief),
-        "Config" => from_value::<ConfigInput>(input).and_then(run_config),
+        "Config" => {
+            maybe_enforce_permission_check(enforcer, name, input)?;
+            from_value::<ConfigInput>(input).and_then(run_config)
+        }
         "EnterPlanMode" => from_value::<EnterPlanModeInput>(input).and_then(run_enter_plan_mode),
         "ExitPlanMode" => from_value::<ExitPlanModeInput>(input).and_then(run_exit_plan_mode),
         "StructuredOutput" => {
@@ -1172,6 +1238,8 @@ fn execute_tool_with_enforcer(
         "AskUserQuestion" => {
             from_value::<AskUserQuestionInput>(input).and_then(run_ask_user_question)
         }
+        "MemoryRecall" => from_value::<MemoryRecallInput>(input).and_then(run_memory_recall),
+        "MemoryWrite" => from_value::<MemoryWriteInput>(input).and_then(run_memory_write),
         "TaskCreate" => from_value::<TaskCreateInput>(input).and_then(run_task_create),
         "TaskGet" => from_value::<TaskIdInput>(input).and_then(run_task_get),
         "TaskList" => run_task_list(input.clone()),
@@ -1181,6 +1249,8 @@ fn execute_tool_with_enforcer(
         "WorkerCreate" => from_value::<WorkerCreateInput>(input).and_then(run_worker_create),
         "WorkerGet" => from_value::<WorkerIdInput>(input).and_then(run_worker_get),
         "WorkerObserve" => from_value::<WorkerObserveInput>(input).and_then(run_worker_observe),
+        "WorkerObserveCompletion" => from_value::<WorkerObserveCompletionInput>(input)
+            .and_then(run_worker_observe_completion),
         "WorkerResolveTrust" => {
             from_value::<WorkerIdInput>(input).and_then(run_worker_resolve_trust)
         }
@@ -1272,6 +1342,139 @@ fn run_ask_user_question(input: AskUserQuestionInput) -> Result<String, String> 
     }))
 }
 
+const DEFAULT_MEMORY_RECALL_LIMIT: usize = 10;
+
+fn workspace_memory_store() -> Result<MemoryStore, String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    Ok(MemoryStore::discover(&cwd))
+}
+
+fn parse_memory_scope(scope: Option<&str>) -> Result<Option<MemoryScope>, String> {
+    scope
+        .map(|scope| {
+            scope
+                .parse::<MemoryScope>()
+                .map_err(|error| error.to_string())
+        })
+        .transpose()
+}
+
+fn memory_entry_json(entry: &MemoryEntry, score: Option<f64>) -> Value {
+    let mut value = json!({
+        "id": entry.id,
+        "scope": entry.scope.as_str(),
+        "kind": entry.kind.as_str(),
+        "tags": entry.tags,
+        "pinned": entry.pinned,
+        "created_at": entry.created_at,
+        "source": entry.source,
+        "content": entry.content,
+        "path": entry.path.display().to_string(),
+    });
+    if let Some(score) = score {
+        value["score"] = json!((score * 1000.0).round() / 1000.0);
+    }
+    value
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn run_memory_recall(input: MemoryRecallInput) -> Result<String, String> {
+    let store = workspace_memory_store()?;
+    let scope = parse_memory_scope(input.scope.as_deref())?;
+    let limit = input
+        .limit
+        .unwrap_or(DEFAULT_MEMORY_RECALL_LIMIT)
+        .clamp(1, 50);
+    let query = input
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|query| !query.is_empty());
+    let results: Vec<Value> = match query {
+        Some(query) => store
+            .recall(query, scope, limit)
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|scored| memory_entry_json(&scored.entry, Some(scored.score)))
+            .collect(),
+        None => store
+            .list(scope)
+            .map_err(|error| error.to_string())?
+            .iter()
+            .take(limit)
+            .map(|entry| memory_entry_json(entry, None))
+            .collect(),
+    };
+    to_pretty_json(json!({
+        "query": query,
+        "scope": scope.map(MemoryScope::as_str),
+        "count": results.len(),
+        "results": results,
+        "project_dir": store.dir(MemoryScope::Project).map(|dir| dir.display().to_string()),
+        "user_dir": store.dir(MemoryScope::User).map(|dir| dir.display().to_string()),
+    }))
+}
+
+fn run_memory_write(input: MemoryWriteInput) -> Result<String, String> {
+    let store = workspace_memory_store()?;
+    match input.action.as_str() {
+        "remember" => {
+            let content = input
+                .content
+                .filter(|content| !content.trim().is_empty())
+                .ok_or_else(|| "MemoryWrite remember requires non-empty content".to_string())?;
+            let scope = parse_memory_scope(input.scope.as_deref())?.unwrap_or(MemoryScope::Project);
+            let kind = input
+                .kind
+                .as_deref()
+                .map(str::parse::<MemoryKind>)
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .unwrap_or_default();
+            let outcome = store
+                .remember(
+                    scope,
+                    NewMemory {
+                        content,
+                        kind,
+                        tags: input.tags.unwrap_or_default(),
+                        pinned: input.pinned.unwrap_or(false),
+                        source: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            let status = match &outcome {
+                RememberOutcome::Created(_) => "created",
+                RememberOutcome::Duplicate(_) => "duplicate",
+            };
+            to_pretty_json(json!({
+                "status": status,
+                "memory": memory_entry_json(outcome.entry(), None),
+            }))
+        }
+        "forget" => {
+            let id = input
+                .id
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| "MemoryWrite forget requires an id".to_string())?;
+            let entry = store.forget(&id).map_err(|error| error.to_string())?;
+            to_pretty_json(json!({
+                "status": "forgotten",
+                "memory": memory_entry_json(&entry, None),
+            }))
+        }
+        other => Err(format!(
+            "unsupported MemoryWrite action '{other}' (expected remember or forget)"
+        )),
+    }
+}
+
+/// Tasks and teams are bookkeeping only; results say so.
+const TASK_RECORD_ONLY_NOTE: &str =
+    "Recorded only: claw does not execute recorded tasks. Use the Agent tool to run work in a sub-agent.";
+const CRON_RUN_DUE_NOTE: &str =
+    "Saved in the project's .claw/crons.json and approved on this machine. claw has no background daemon: due entries run when `claw cron run-due` is invoked, e.g. every minute from system cron, launchd or a systemd timer (see the README). Schedules are evaluated in UTC. Entries that arrive in crons.json any other way (by hand, through git) run only after `claw cron approve <id>`.";
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_task_create(input: TaskCreateInput) -> Result<String, String> {
     let registry = global_task_registry();
@@ -1281,7 +1484,9 @@ fn run_task_create(input: TaskCreateInput) -> Result<String, String> {
         "status": task.status,
         "prompt": task.prompt,
         "description": task.description,
-        "created_at": task.created_at
+        "created_at": task.created_at,
+        "executed": false,
+        "note": TASK_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1322,7 +1527,8 @@ fn run_task_list(_input: Value) -> Result<String, String> {
         .collect();
     to_pretty_json(json!({
         "tasks": tasks,
-        "count": tasks.len()
+        "count": tasks.len(),
+        "note": TASK_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1391,6 +1597,16 @@ fn run_worker_observe(input: WorkerObserveInput) -> Result<String, String> {
 }
 
 #[allow(clippy::needless_pass_by_value)]
+fn run_worker_observe_completion(input: WorkerObserveCompletionInput) -> Result<String, String> {
+    let worker = global_worker_registry().observe_completion(
+        &input.worker_id,
+        &input.finish_reason,
+        input.tokens_output,
+    )?;
+    to_pretty_json(worker)
+}
+
+#[allow(clippy::needless_pass_by_value)]
 fn run_worker_resolve_trust(input: WorkerIdInput) -> Result<String, String> {
     let worker = global_worker_registry().resolve_trust(&input.worker_id)?;
     to_pretty_json(worker)
@@ -1420,17 +1636,74 @@ fn run_worker_terminate(input: WorkerIdInput) -> Result<String, String> {
     to_pretty_json(worker)
 }
 
+/// One `TeamCreate` entry: a new task to record, or an existing task.
+enum TeamTaskEntry {
+    New {
+        prompt: String,
+        description: Option<String>,
+    },
+    Existing(String),
+}
+
+fn parse_team_task_entry(index: usize, entry: &Value) -> Result<TeamTaskEntry, String> {
+    let field = |name: &str| -> Result<Option<String>, String> {
+        match entry.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(format!("tasks[{index}].{name} must be a string")),
+        }
+    };
+    if !entry.is_object() {
+        return Err(format!("tasks[{index}] must be an object"));
+    }
+    // A task_id always wins: entries that carry one reference that task, as
+    // TeamCreate always accepted; any prompt beside it is only type-checked.
+    match (field("prompt")?, field("task_id")?) {
+        (_, Some(task_id)) => {
+            if global_task_registry().get(&task_id).is_none() {
+                return Err(format!("tasks[{index}] references unknown task: {task_id}"));
+            }
+            Ok(TeamTaskEntry::Existing(task_id))
+        }
+        (Some(prompt), None) => {
+            if prompt.trim().is_empty() {
+                return Err(format!("tasks[{index}].prompt must not be empty"));
+            }
+            Ok(TeamTaskEntry::New {
+                prompt,
+                description: field("description")?,
+            })
+        }
+        (None, None) => Err(format!("tasks[{index}] needs a prompt (or a task_id)")),
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_team_create(input: TeamCreateInput) -> Result<String, String> {
-    let task_ids: Vec<String> = input
+    // Validate every entry before recording anything.
+    let entries = input
         .tasks
         .iter()
-        .filter_map(|t| t.get("task_id").and_then(|v| v.as_str()).map(str::to_owned))
-        .collect();
+        .enumerate()
+        .map(|(index, entry)| parse_team_task_entry(index, entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    let task_ids = entries
+        .into_iter()
+        .map(|entry| match entry {
+            TeamTaskEntry::New {
+                prompt,
+                description,
+            } => {
+                global_task_registry()
+                    .create(&prompt, description.as_deref())
+                    .task_id
+            }
+            TeamTaskEntry::Existing(task_id) => task_id,
+        })
+        .collect::<Vec<_>>();
     let team = global_team_registry().create(&input.name, task_ids);
-    // Register team assignment on each task
     for task_id in &team.task_ids {
-        let _ = global_task_registry().assign_team(task_id, &team.team_id);
+        global_task_registry().assign_team(task_id, &team.team_id)?;
     }
     to_pretty_json(json!({
         "team_id": team.team_id,
@@ -1438,7 +1711,9 @@ fn run_team_create(input: TeamCreateInput) -> Result<String, String> {
         "task_count": team.task_ids.len(),
         "task_ids": team.task_ids,
         "status": team.status,
-        "created_at": team.created_at
+        "created_at": team.created_at,
+        "executed": false,
+        "note": TASK_RECORD_ONLY_NOTE
     }))
 }
 
@@ -1455,55 +1730,113 @@ fn run_team_delete(input: TeamDeleteInput) -> Result<String, String> {
     }
 }
 
-#[allow(clippy::needless_pass_by_value)]
+fn workspace_cron_store() -> Result<CronStore, String> {
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    CronStore::discover(&cwd).map_err(|error| error.to_string())
+}
+
+fn cron_entry_json(store: &CronStore, entry: &CronEntry, now: u64) -> Value {
+    let (job, state) = (&entry.job, &entry.state);
+    json!({
+        "cron_id": job.cron_id,
+        "schedule": job.schedule,
+        "prompt": job.prompt,
+        "description": job.description,
+        "enabled": job.enabled,
+        "permission_mode": job.permission_mode.map_or("default", CronPermission::as_str),
+        "created_at": job.created_at,
+        "approval": entry.approval_status().as_str(),
+        "last_run": state.last_run,
+        "last_run_utc": state.last_run.map(format_utc_timestamp),
+        "last_status": state.last_status.map(|status| {
+            if status == runtime::cron::CronRunStatus::Running && !store.is_running(&job.cron_id) {
+                "interrupted"
+            } else {
+                status.as_str()
+            }
+        }),
+        "last_error": state.last_error,
+        "run_count": state.run_count,
+        "next_run_utc": entry.next_run_after(now).map(format_utc_timestamp),
+    })
+}
+
 fn run_cron_create(input: CronCreateInput) -> Result<String, String> {
-    let entry =
-        global_cron_registry().create(&input.schedule, &input.prompt, input.description.as_deref());
-    to_pretty_json(json!({
-        "cron_id": entry.cron_id,
-        "schedule": entry.schedule,
-        "prompt": entry.prompt,
-        "description": entry.description,
-        "enabled": entry.enabled,
-        "created_at": entry.created_at
-    }))
+    let store = workspace_cron_store()?;
+    let permission_mode = input
+        .permission_mode
+        .as_deref()
+        .map(CronPermission::parse)
+        .transpose()?;
+    if permission_mode == Some(CronPermission::DangerFullAccess) {
+        let loader = ConfigLoader::default_for(store.project_root());
+        let config = loader.load().map_err(|error| error.to_string())?;
+        if !config.cron_allows_danger_full_access() {
+            return Err(format!(
+                "refusing to save a danger-full-access cron entry: unattended full-access runs need \"cron\": {{\"allowDangerFullAccess\": true}} in the user settings ({}); workspace settings cannot grant it. Omit permission_mode to run at the project's default mode (at most workspace-write)",
+                loader.config_home().join("settings.json").display()
+            ));
+        }
+    }
+    let entry = store
+        .create(NewCronJob {
+            schedule: input.schedule,
+            prompt: input.prompt,
+            description: input.description,
+            permission_mode,
+        })
+        .map_err(|error| error.to_string())?;
+    let mut rendered = cron_entry_json(&store, &entry, unix_now_secs());
+    rendered["store"] = json!(store.path().display().to_string());
+    rendered["note"] = json!(CRON_RUN_DUE_NOTE);
+    to_pretty_json(rendered)
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_cron_delete(input: CronDeleteInput) -> Result<String, String> {
-    match global_cron_registry().delete(&input.cron_id) {
-        Ok(entry) => to_pretty_json(json!({
-            "cron_id": entry.cron_id,
-            "schedule": entry.schedule,
-            "status": "deleted",
-            "message": "Cron entry removed"
-        })),
-        Err(e) => Err(e),
-    }
+    let store = workspace_cron_store()?;
+    let entry = store
+        .delete(&input.cron_id)
+        .map_err(|error| error.to_string())?;
+    to_pretty_json(json!({
+        "cron_id": entry.cron_id,
+        "schedule": entry.schedule,
+        "status": "deleted",
+        "message": "Cron entry removed",
+        "store": store.path().display().to_string(),
+    }))
 }
 
 fn run_cron_list(_input: Value) -> Result<String, String> {
-    let entries: Vec<_> = global_cron_registry()
-        .list(false)
-        .into_iter()
-        .map(|e| {
-            json!({
-                "cron_id": e.cron_id,
-                "schedule": e.schedule,
-                "prompt": e.prompt,
-                "description": e.description,
-                "enabled": e.enabled,
-                "run_count": e.run_count,
-                "last_run_at": e.last_run_at,
-                "created_at": e.created_at
-            })
-        })
-        .collect();
+    let store = workspace_cron_store()?;
+    let now = unix_now_secs();
+    let entries = store
+        .list()
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(|entry| cron_entry_json(&store, entry, now))
+        .collect::<Vec<_>>();
     to_pretty_json(json!({
         "crons": entries,
-        "count": entries.len()
+        "count": entries.len(),
+        "store": store.path().display().to_string(),
+        "note": CRON_RUN_DUE_NOTE
     }))
 }
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+/// Appended to every failure of the registry-backed MCP tools. The registry is only populated
+/// by embedders that wire it up; the claw CLI serves MCP through its own runtime tools instead.
+const MCP_BRIDGE_HINT: &str = "The built-in MCP bridge only knows servers registered in this \
+process. In the claw CLI, configured MCP servers are exposed as `mcp__<server>__<tool>` tools \
+and through `MCPTool`, `ListMcpResourcesTool` and `ReadMcpResourceTool`; run `/mcp` to see the \
+configured servers and why one was not started (servers from workspace settings files only start \
+once the user approves them in the user settings).";
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_lsp(input: LspInput) -> Result<String, String> {
@@ -1514,66 +1847,67 @@ fn run_lsp(input: LspInput) -> Result<String, String> {
     let character = input.character;
     let query = input.query.as_deref();
 
-    match registry.dispatch(action, path, line, character, query) {
-        Ok(result) => to_pretty_json(result),
-        Err(e) => to_pretty_json(json!({
-            "action": action,
-            "error": e,
-            "status": "error"
-        })),
-    }
+    registry
+        .dispatch(action, path, line, character, query)
+        .map_err(|error| {
+            format!(
+                "LSP {action} failed: {error}. Use grep_search / glob_search / read_file for code \
+                 navigation, and run the project's own checker through bash (for example \
+                 `cargo check` or `tsc --noEmit`) for diagnostics."
+            )
+        })
+        .and_then(to_pretty_json)
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_list_mcp_resources(input: McpResourceInput) -> Result<String, String> {
     let registry = global_mcp_registry();
-    let server = input.server.as_deref().unwrap_or("default");
-    match registry.list_resources(server) {
-        Ok(resources) => {
-            let items: Vec<_> = resources
-                .iter()
-                .map(|r| {
-                    json!({
-                        "uri": r.uri,
-                        "name": r.name,
-                        "description": r.description,
-                        "mime_type": r.mime_type,
-                    })
-                })
-                .collect();
-            to_pretty_json(json!({
-                "server": server,
-                "resources": items,
-                "count": items.len()
-            }))
-        }
-        Err(e) => to_pretty_json(json!({
-            "server": server,
-            "resources": [],
-            "error": e
-        })),
-    }
+    let server = input
+        .server
+        .as_deref()
+        .ok_or_else(|| format!("ListMcpResources requires `server`. {MCP_BRIDGE_HINT}"))?;
+    let resources = registry
+        .list_resources(server)
+        .map_err(|error| format!("{error}. {MCP_BRIDGE_HINT}"))?;
+    let items: Vec<_> = resources
+        .iter()
+        .map(|r| {
+            json!({
+                "uri": r.uri,
+                "name": r.name,
+                "description": r.description,
+                "mime_type": r.mime_type,
+            })
+        })
+        .collect();
+    to_pretty_json(json!({
+        "server": server,
+        "resources": items,
+        "count": items.len()
+    }))
 }
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_read_mcp_resource(input: McpResourceInput) -> Result<String, String> {
     let registry = global_mcp_registry();
-    let uri = input.uri.as_deref().unwrap_or("");
-    let server = input.server.as_deref().unwrap_or("default");
-    match registry.read_resource(server, uri) {
-        Ok(resource) => to_pretty_json(json!({
-            "server": server,
-            "uri": resource.uri,
-            "name": resource.name,
-            "description": resource.description,
-            "mime_type": resource.mime_type
-        })),
-        Err(e) => to_pretty_json(json!({
-            "server": server,
-            "uri": uri,
-            "error": e
-        })),
-    }
+    let uri = input
+        .uri
+        .as_deref()
+        .ok_or_else(|| "ReadMcpResource requires `uri`".to_string())?;
+    let server = input
+        .server
+        .as_deref()
+        .ok_or_else(|| format!("ReadMcpResource requires `server`. {MCP_BRIDGE_HINT}"))?;
+    let resource = registry
+        .read_resource(server, uri)
+        .map_err(|error| format!("{error}. {MCP_BRIDGE_HINT}"))?;
+    to_pretty_json(json!({
+        "server": server,
+        "uri": resource.uri,
+        "name": resource.name,
+        "description": resource.description,
+        "mime_type": resource.mime_type
+    }))
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -1587,11 +1921,14 @@ fn run_mcp_auth(input: McpAuthInput) -> Result<String, String> {
             "tool_count": state.tools.len(),
             "resource_count": state.resources.len()
         })),
-        None => to_pretty_json(json!({
-            "server": input.server,
-            "status": "disconnected",
-            "message": "Server not registered. Use MCP tool to connect first."
-        })),
+        None => Err(format!(
+            "McpAuth cannot authenticate `{}`: claw has no interactive MCP OAuth flow, and it \
+             only starts stdio MCP servers; remote transports (`sse`, `http`, `ws`, \
+             `claudeai-proxy`) are not supported yet, so their `headers`, `headersHelper` and \
+             `oauth` settings are not used. A stdio server takes credentials through the `env` \
+             of its `mcpServers` entry. {MCP_BRIDGE_HINT}",
+            input.server
+        )),
     }
 }
 
@@ -1633,21 +1970,13 @@ fn run_remote_trigger(input: RemoteTriggerInput) -> Result<String, String> {
         Ok(response) => {
             let status = response.status().as_u16();
             let body = response.text().unwrap_or_default();
-            let truncated_body = if body.len() > 8192 {
-                format!(
-                    "{}\n\n[response truncated — {} bytes total]",
-                    &body[..8192],
-                    body.len()
-                )
-            } else {
-                body
-            };
+            let truncated_body = truncate_remote_trigger_body(body);
             to_pretty_json(json!({
                 "url": input.url,
                 "method": method,
                 "status_code": status,
                 "body": truncated_body,
-                "success": status >= 200 && status < 300
+                "success": (200..300).contains(&status)
             }))
         }
         Err(e) => to_pretty_json(json!({
@@ -1659,24 +1988,35 @@ fn run_remote_trigger(input: RemoteTriggerInput) -> Result<String, String> {
     }
 }
 
+const REMOTE_TRIGGER_MAX_BODY_BYTES: usize = 8192;
+
+/// Keep at most `REMOTE_TRIGGER_MAX_BODY_BYTES` of a response body, cut at a
+/// character boundary so multibyte text cannot split (and panic).
+fn truncate_remote_trigger_body(body: String) -> String {
+    if body.len() <= REMOTE_TRIGGER_MAX_BODY_BYTES {
+        return body;
+    }
+    let cut = body.floor_char_boundary(REMOTE_TRIGGER_MAX_BODY_BYTES);
+    format!(
+        "{}\n\n[response truncated — {} bytes total]",
+        &body[..cut],
+        body.len()
+    )
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_mcp_tool(input: McpToolInput) -> Result<String, String> {
     let registry = global_mcp_registry();
     let args = input.arguments.unwrap_or(serde_json::json!({}));
-    match registry.call_tool(&input.server, &input.tool, &args) {
-        Ok(result) => to_pretty_json(json!({
-            "server": input.server,
-            "tool": input.tool,
-            "result": result,
-            "status": "success"
-        })),
-        Err(e) => to_pretty_json(json!({
-            "server": input.server,
-            "tool": input.tool,
-            "error": e,
-            "status": "error"
-        })),
-    }
+    let result = registry
+        .call_tool(&input.server, &input.tool, &args)
+        .map_err(|error| format!("{error}. {MCP_BRIDGE_HINT}"))?;
+    to_pretty_json(json!({
+        "server": input.server,
+        "tool": input.tool,
+        "result": result,
+        "status": "success"
+    }))
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -1974,6 +2314,33 @@ struct AskUserQuestionInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct MemoryRecallInput {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemoryWriteInput {
+    action: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct TaskCreateInput {
     prompt: String,
     #[serde(default)]
@@ -2012,6 +2379,13 @@ struct WorkerObserveInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct WorkerObserveCompletionInput {
+    worker_id: String,
+    finish_reason: String,
+    tokens_output: u64,
+}
+
+#[derive(Debug, Deserialize)]
 struct WorkerSendPromptInput {
     worker_id: String,
     #[serde(default)]
@@ -2039,6 +2413,8 @@ struct CronCreateInput {
     prompt: String,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2353,24 +2729,20 @@ struct SearchHit {
 
 fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
     let started = Instant::now();
-    let client = build_http_client()?;
     let request_url = normalize_fetch_url(&input.url)?;
-    let response = client
-        .get(request_url.clone())
-        .send()
-        .map_err(|error| error.to_string())?;
+    let FetchedPage {
+        status,
+        final_url,
+        content_type,
+        body,
+    } = run_cancellable_http_request(
+        "WebFetch request",
+        fetch_page(&request_url, HTTP_PHASE_TIMEOUT),
+    )?;
+    let final_url = final_url.to_string();
 
-    let status = response.status();
-    let final_url = response.url().to_string();
     let code = status.as_u16();
     let code_text = status.canonical_reason().unwrap_or("Unknown").to_string();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let body = response.text().map_err(|error| error.to_string())?;
     let bytes = body.len();
     let normalized = normalize_fetched_content(&body, &content_type);
     let result = summarize_web_fetch(&final_url, &input.prompt, &normalized, &body, &content_type);
@@ -2387,15 +2759,15 @@ fn execute_web_fetch(input: &WebFetchInput) -> Result<WebFetchOutput, String> {
 
 fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String> {
     let started = Instant::now();
-    let client = build_http_client()?;
     let search_url = build_search_url(&input.query)?;
-    let response = client
-        .get(search_url)
-        .send()
-        .map_err(|error| error.to_string())?;
-
-    let final_url = response.url().clone();
-    let html = response.text().map_err(|error| error.to_string())?;
+    let FetchedPage {
+        final_url,
+        body: html,
+        ..
+    } = run_cancellable_http_request(
+        "WebSearch request",
+        fetch_page(search_url.as_str(), HTTP_PHASE_TIMEOUT),
+    )?;
     let mut hits = extract_search_hits(&html);
 
     if hits.is_empty() && final_url.host_str().is_some() {
@@ -2439,13 +2811,96 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, String>
     })
 }
 
-fn build_http_client() -> Result<Client, String> {
-    Client::builder()
-        .timeout(Duration::from_secs(20))
+/// How long `WebFetch` and `WebSearch` wait for the response headers, and then again for the
+/// whole body. This is the budget of the blocking client the tools used before, whose timeout
+/// applied to sending the request and to reading the body separately.
+const HTTP_PHASE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What the web tools keep of an HTTP response.
+struct FetchedPage {
+    status: reqwest::StatusCode,
+    final_url: reqwest::Url,
+    content_type: String,
+    body: String,
+}
+
+/// GETs `url`, following redirects. Getting the response headers and then reading the body
+/// may each take up to `phase_timeout`. (A client-wide timeout would be one deadline for both.)
+async fn fetch_page(url: &str, phase_timeout: Duration) -> Result<FetchedPage, String> {
+    let client = build_http_client()?;
+    let timed_out = |phase: &str| {
+        format!(
+            "request to {url} timed out after {} ms {phase}",
+            phase_timeout.as_millis()
+        )
+    };
+    let response = tokio::time::timeout(phase_timeout, client.get(url).send())
+        .await
+        .map_err(|_| timed_out("waiting for the response"))?
+        .map_err(|error| error.to_string())?;
+    let status = response.status();
+    let final_url = response.url().clone();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let body = tokio::time::timeout(phase_timeout, response.text())
+        .await
+        .map_err(|_| timed_out("reading the response body"))?
+        .map_err(|error| error.to_string())?;
+    Ok(FetchedPage {
+        status,
+        final_url,
+        content_type,
+        body,
+    })
+}
+
+fn build_http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(10))
         .user_agent("clawd-rust-tools/0.1")
         .build()
         .map_err(|error| error.to_string())
+}
+
+/// Runs `request` (an HTTP exchange of the `WebFetch` or `WebSearch` tool) to completion
+/// unless the turn's abort signal (Ctrl-C) fires first. Cancelling drops the request future,
+/// which closes the connection: the request is aborted, not left running in the background. A
+/// request of an already cancelled turn is never sent.
+fn run_cancellable_http_request<T>(
+    action: &str,
+    request: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let cancelled = || format!("{action} cancelled by user");
+    let abort_signal = runtime::current_tool_abort_signal();
+    if abort_signal
+        .as_ref()
+        .is_some_and(runtime::HookAbortSignal::is_aborted)
+    {
+        return Err(cancelled());
+    }
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to start the HTTP runtime: {error}"))?;
+    let result = executor.block_on(async {
+        match abort_signal {
+            Some(signal) => tokio::select! {
+                biased;
+                result = request => result,
+                () = signal.aborted() => Err(cancelled()),
+            },
+            None => request.await,
+        }
+    });
+    // Dropping a runtime waits, without a limit, for its blocking-pool tasks. reqwest resolves
+    // host names there (getaddrinfo), so a cancel during a slow DNS lookup would wait for the
+    // lookup to time out. The lookup thread is left to finish on its own instead.
+    executor.shutdown_background();
+    result
 }
 
 fn normalize_fetch_url(url: &str) -> Result<String, String> {
@@ -2511,10 +2966,12 @@ fn summarize_web_fetch(
 
 fn extract_title(content: &str, raw_body: &str, content_type: &str) -> Option<String> {
     if content_type.contains("html") {
-        let lowered = raw_body.to_lowercase();
-        if let Some(start) = lowered.find("<title>") {
+        // Search the original text ASCII-case-insensitively: Unicode
+        // lowercasing can change byte lengths, so offsets found in a
+        // lowercased copy do not line up with `raw_body`.
+        if let Some(start) = find_ascii_case_insensitive(raw_body, "<title>") {
             let after = start + "<title>".len();
-            if let Some(end_rel) = lowered[after..].find("</title>") {
+            if let Some(end_rel) = find_ascii_case_insensitive(&raw_body[after..], "</title>") {
                 let title =
                     collapse_whitespace(&decode_html_entities(&raw_body[after..after + end_rel]));
                 if !title.is_empty() {
@@ -2531,6 +2988,27 @@ fn extract_title(content: &str, raw_body: &str, content_type: &str) -> Option<St
         }
     }
     None
+}
+
+/// Byte offset of the first ASCII-case-insensitive match of an ASCII
+/// `needle`. Matches start on an ASCII byte, so the offset is always a char
+/// boundary of `haystack`.
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// `text` without its first character (empty stays empty).
+fn skip_first_char(text: &str) -> &str {
+    text.chars()
+        .next()
+        .map_or(text, |first| &text[first.len_utf8()..])
 }
 
 fn html_to_text(html: &str) -> String {
@@ -2606,7 +3084,7 @@ fn extract_search_hits(html: &str) -> Vec<SearchHit> {
         };
         let after_tag = &rest[close_tag_idx + 1..];
         let Some(end_anchor_idx) = after_tag.find("</a>") else {
-            remaining = &after_tag[1..];
+            remaining = skip_first_char(after_tag);
             continue;
         };
         let title = html_to_text(&after_tag[..end_anchor_idx]);
@@ -2735,8 +3213,15 @@ fn dedupe_hits(hits: &mut Vec<SearchHit>) {
 }
 
 fn execute_todo_write(input: TodoWriteInput) -> Result<TodoWriteOutput, String> {
+    // Serialize read-modify-write cycles within this process; each store is
+    // replaced atomically, so a reader never sees a torn file.
+    static TODO_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     validate_todos(&input.todos)?;
     let store_path = todo_store_path()?;
+    let _store_guard = TODO_STORE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let old_todos = if store_path.exists() {
         serde_json::from_str::<Vec<TodoItem>>(
             &std::fs::read_to_string(&store_path).map_err(|error| error.to_string())?,
@@ -2756,12 +3241,9 @@ fn execute_todo_write(input: TodoWriteInput) -> Result<TodoWriteOutput, String> 
         input.todos.clone()
     };
 
-    if let Some(parent) = store_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    std::fs::write(
+    write_file_atomically(
         &store_path,
-        serde_json::to_string_pretty(&persisted).map_err(|error| error.to_string())?,
+        &serde_json::to_string_pretty(&persisted).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
 
@@ -2808,7 +3290,18 @@ fn validate_todos(todos: &[TodoItem]) -> Result<(), String> {
     Ok(())
 }
 
+/// The todo list of the caller: each sub-agent keeps its own list next to
+/// its manifest, so concurrent sub-agents cannot overwrite each other's (or
+/// the session's) list. The session itself uses `CLAWD_TODO_STORE`, or
+/// `<cwd>/.clawd-todos.json`.
+///
+/// Known gap: no session id reaches this crate, so two top-level sessions in
+/// the same directory share that list (last writer wins; each write is
+/// atomic, but the in-process lock does not order writes across processes).
 fn todo_store_path() -> Result<std::path::PathBuf, String> {
+    if let Some(agent_id) = current_agent_id() {
+        return Ok(agent_store_dir()?.join(format!("{agent_id}.todos.json")));
+    }
     if let Ok(path) = std::env::var("CLAWD_TODO_STORE") {
         return Ok(std::path::PathBuf::from(path));
     }
@@ -2816,52 +3309,84 @@ fn todo_store_path() -> Result<std::path::PathBuf, String> {
     Ok(cwd.join(".clawd-todos.json"))
 }
 
+/// Replace `path` with `contents` through a uniquely named temporary file in
+/// the same directory, so the file is always either the old or the new
+/// version.
+fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .map_or_else(|| "store".into(), |name| name.to_string_lossy());
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .and_then(|mut file| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp_path, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+thread_local! {
+    /// Sub-agent whose tool call is running on this thread, if any.
+    static CURRENT_AGENT_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Marks this thread as running a sub-agent's tool call until dropped.
+struct AgentToolScope {
+    previous: Option<String>,
+}
+
+impl AgentToolScope {
+    fn enter(agent_id: &str) -> Self {
+        let previous = CURRENT_AGENT_ID.with(|current| current.replace(Some(agent_id.to_string())));
+        Self { previous }
+    }
+}
+
+impl Drop for AgentToolScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CURRENT_AGENT_ID.with(|current| *current.borrow_mut() = previous);
+    }
+}
+
+fn current_agent_id() -> Option<String> {
+    CURRENT_AGENT_ID.with(|current| current.borrow().clone())
+}
+
+/// Find a skill in the same roots `/skills` lists, so the tool and the
+/// slash command agree on what exists.
 fn resolve_skill_path(skill: &str) -> Result<std::path::PathBuf, String> {
     let requested = skill.trim().trim_start_matches('/').trim_start_matches('$');
     if requested.is_empty() {
         return Err(String::from("skill must not be empty"));
     }
-
-    let mut candidates = Vec::new();
-    if let Ok(codex_home) = std::env::var("CODEX_HOME") {
-        candidates.push(std::path::PathBuf::from(codex_home).join("skills"));
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let home = std::path::PathBuf::from(home);
-        candidates.push(home.join(".agents").join("skills"));
-        candidates.push(home.join(".config").join("opencode").join("skills"));
-        candidates.push(home.join(".codex").join("skills"));
-    }
-    candidates.push(std::path::PathBuf::from("/home/bellman/.codex/skills"));
-
-    for root in candidates {
-        let direct = root.join(requested).join("SKILL.md");
-        if direct.exists() {
-            return Ok(direct);
-        }
-
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path().join("SKILL.md");
-                if !path.exists() {
-                    continue;
-                }
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(requested)
-                {
-                    return Ok(path);
-                }
-            }
-        }
-    }
-
-    Err(format!("unknown skill: {requested}"))
+    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+    commands::resolve_skill_path(&cwd, requested)
+        .ok_or_else(|| format!("unknown skill: {requested}"))
 }
 
 const DEFAULT_AGENT_MODEL: &str = "claude-opus-4-6";
-const DEFAULT_AGENT_SYSTEM_DATE: &str = "2026-03-31";
 const DEFAULT_AGENT_MAX_ITERATIONS: usize = 32;
 
 fn execute_agent(input: AgentInput) -> Result<AgentOutput, String> {
@@ -3001,7 +3526,8 @@ fn build_agent_runtime(
     let api_client = ProviderRuntimeClient::new(model, allowed_tools.clone())?;
     let permission_policy = agent_permission_policy();
     let tool_executor = SubagentToolExecutor::new(allowed_tools)
-        .with_enforcer(PermissionEnforcer::new(permission_policy.clone()));
+        .with_enforcer(PermissionEnforcer::new(permission_policy.clone()))
+        .with_agent_id(job.manifest.agent_id.clone());
     Ok(ConversationRuntime::new(
         Session::new(),
         api_client,
@@ -3013,13 +3539,8 @@ fn build_agent_runtime(
 
 fn build_agent_system_prompt(subagent_type: &str) -> Result<Vec<String>, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let mut prompt = load_system_prompt(
-        cwd,
-        DEFAULT_AGENT_SYSTEM_DATE.to_string(),
-        std::env::consts::OS,
-        "unknown",
-    )
-    .map_err(|error| error.to_string())?;
+    let mut prompt = load_system_prompt(cwd, current_date(), std::env::consts::OS, "unknown")
+        .map_err(|error| error.to_string())?;
     prompt.push(format!(
         "You are a background sub-agent of type `{subagent_type}`. Work only on the delegated task, use only the tools available to you, do not ask the user questions, and finish with a concise result."
     ));
@@ -3044,6 +3565,7 @@ fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
             "WebSearch",
             "ToolSearch",
             "Skill",
+            "MemoryRecall",
             "StructuredOutput",
         ],
         "Plan" => vec![
@@ -3055,6 +3577,7 @@ fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
             "ToolSearch",
             "Skill",
             "TodoWrite",
+            "MemoryRecall",
             "StructuredOutput",
             "SendUserMessage",
         ],
@@ -3067,6 +3590,7 @@ fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
             "WebSearch",
             "ToolSearch",
             "TodoWrite",
+            "MemoryRecall",
             "StructuredOutput",
             "SendUserMessage",
             "PowerShell",
@@ -3079,6 +3603,7 @@ fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
             "WebSearch",
             "ToolSearch",
             "Skill",
+            "MemoryRecall",
             "StructuredOutput",
             "SendUserMessage",
         ],
@@ -3107,6 +3632,8 @@ fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String> {
             "Sleep",
             "SendUserMessage",
             "Config",
+            "MemoryRecall",
+            "MemoryWrite",
             "StructuredOutput",
             "REPL",
             "PowerShell",
@@ -3144,7 +3671,7 @@ fn persist_agent_terminal_state(
     let mut next_manifest = manifest.clone();
     next_manifest.status = status.to_string();
     next_manifest.completed_at = Some(iso8601_now());
-    next_manifest.current_blocker = blocker.clone();
+    next_manifest.current_blocker.clone_from(&blocker);
     next_manifest.error = error;
     if let Some(blocker) = blocker {
         next_manifest.lane_events.push(LaneEvent {
@@ -3356,6 +3883,9 @@ impl ApiClient for ProviderRuntimeClient {
                         saw_stop = true;
                         events.push(AssistantEvent::MessageStop);
                     }
+                    ApiStreamEvent::Error(error) => {
+                        return Err(RuntimeError::new(api::ApiError::from(error).to_string()));
+                    }
                 }
             }
 
@@ -3395,6 +3925,7 @@ impl ApiClient for ProviderRuntimeClient {
 struct SubagentToolExecutor {
     allowed_tools: BTreeSet<String>,
     enforcer: Option<PermissionEnforcer>,
+    agent_id: Option<String>,
 }
 
 impl SubagentToolExecutor {
@@ -3402,11 +3933,19 @@ impl SubagentToolExecutor {
         Self {
             allowed_tools,
             enforcer: None,
+            agent_id: None,
         }
     }
 
     fn with_enforcer(mut self, enforcer: PermissionEnforcer) -> Self {
         self.enforcer = Some(enforcer);
+        self
+    }
+
+    /// Run tool calls on behalf of `agent_id`, so per-agent state such as the
+    /// todo list stays separate from other agents and the session.
+    fn with_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        self.agent_id = Some(agent_id.into());
         self
     }
 }
@@ -3420,8 +3959,13 @@ impl ToolExecutor for SubagentToolExecutor {
         }
         let value = serde_json::from_str(input)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+        let _scope = self.agent_id.as_deref().map(AgentToolScope::enter);
         execute_tool_with_enforcer(self.enforcer.as_ref(), tool_name, &value)
             .map_err(ToolError::new)
+    }
+
+    fn is_known_tool(&self, tool_name: &str) -> bool {
+        self.allowed_tools.contains(tool_name)
     }
 }
 
@@ -3681,15 +4225,14 @@ fn canonical_tool_token(value: &str) -> String {
     canonical
 }
 
+/// Where sub-agent manifests and transcripts live: `CLAWD_AGENT_STORE`, or
+/// `<cwd>/.claw/agents`. Never a directory above the workspace.
 fn agent_store_dir() -> Result<std::path::PathBuf, String> {
     if let Ok(path) = std::env::var("CLAWD_AGENT_STORE") {
         return Ok(std::path::PathBuf::from(path));
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    if let Some(workspace_root) = cwd.ancestors().nth(2) {
-        return Ok(workspace_root.join(".clawd-agents"));
-    }
-    Ok(cwd.join(".clawd-agents"))
+    Ok(cwd.join(".claw").join("agents"))
 }
 
 fn make_agent_id() -> String {
@@ -4182,53 +4725,228 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
         return Err(String::from("code must not be empty"));
     }
     let runtime = resolve_repl_runtime(&input.language)?;
+    let abort_signal = runtime::current_tool_abort_signal();
+    // The turn was cancelled before the code started: do not start it at all.
+    if abort_signal
+        .as_ref()
+        .is_some_and(runtime::HookAbortSignal::is_aborted)
+    {
+        return Err(String::from(REPL_CANCELLED_MESSAGE));
+    }
     let started = Instant::now();
     let mut process = Command::new(runtime.program);
-    process
-        .args(runtime.args)
-        .arg(&input.code)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    process.args(runtime.args).arg(&input.code);
 
-    let output = if let Some(timeout_ms) = input.timeout_ms {
-        let mut child = process.spawn().map_err(|error| error.to_string())?;
-        loop {
-            if child
-                .try_wait()
-                .map_err(|error| error.to_string())?
-                .is_some()
-            {
-                break child
-                    .wait_with_output()
-                    .map_err(|error| error.to_string())?;
-            }
-            if started.elapsed() >= Duration::from_millis(timeout_ms) {
-                child.kill().map_err(|error| error.to_string())?;
-                child
-                    .wait_with_output()
-                    .map_err(|error| error.to_string())?;
-                return Err(format!(
-                    "REPL execution exceeded timeout of {timeout_ms} ms"
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    } else {
-        process
-            .spawn()
-            .map_err(|error| error.to_string())?
-            .wait_with_output()
-            .map_err(|error| error.to_string())?
-    };
+    let timeout_ms = effective_subprocess_timeout_ms(input.timeout_ms);
+    let run = run_captured_with_timeout(
+        &mut process,
+        Duration::from_millis(timeout_ms),
+        abort_signal.as_ref(),
+    )
+    .map_err(|error| error.to_string())?;
+    if run.cancelled {
+        return Err(String::from(REPL_CANCELLED_MESSAGE));
+    }
+    if run.timed_out {
+        return Err(format!(
+            "REPL execution exceeded timeout of {timeout_ms} ms"
+        ));
+    }
 
     Ok(ReplOutput {
         language: input.language,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code().unwrap_or(1),
+        stdout: run.stdout,
+        stderr: run.stderr,
+        exit_code: run.status.and_then(|status| status.code()).unwrap_or(1),
         duration_ms: started.elapsed().as_millis(),
     })
+}
+
+/// Tool result of a REPL run that the turn's abort signal (Ctrl-C) stopped or never started.
+const REPL_CANCELLED_MESSAGE: &str = "REPL execution cancelled by user";
+
+/// Timeout for REPL and PowerShell runs that do not ask for one (matches bash).
+const DEFAULT_SUBPROCESS_TIMEOUT_MS: u64 = 120_000;
+/// Longest timeout a REPL or PowerShell run may request (matches bash).
+const MAX_SUBPROCESS_TIMEOUT_MS: u64 = 600_000;
+/// Bytes kept per output stream; the rest is drained and dropped so a chatty
+/// process cannot grow memory without bound. A marker at the end of the
+/// stream says how much was dropped.
+const MAX_SUBPROCESS_CAPTURE_BYTES: usize = 1024 * 1024;
+
+fn effective_subprocess_timeout_ms(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_SUBPROCESS_TIMEOUT_MS)
+        .min(MAX_SUBPROCESS_TIMEOUT_MS)
+}
+
+struct CapturedRun {
+    status: Option<std::process::ExitStatus>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+    /// The turn's abort signal fired while the run was going and it was killed.
+    cancelled: bool,
+}
+
+/// Run `command` with stdin closed, draining stdout and stderr on reader
+/// threads so a full pipe cannot stall the child. The run must exit and close
+/// its pipes before `timeout`, and before `abort_signal` (Ctrl-C) fires;
+/// otherwise its whole process group is killed. The child leads its own
+/// process group, so the terminal's Ctrl-C never reaches it: the abort signal
+/// is what stops it.
+fn run_captured_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    abort_signal: Option<&runtime::HookAbortSignal>,
+) -> std::io::Result<CapturedRun> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // Lead a fresh process group so a timeout also reaches background jobs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+
+    let mut child = command.spawn()?;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let stdout = drain_pipe(child.stdout.take(), done_tx.clone());
+    let stderr = drain_pipe(child.stderr.take(), done_tx);
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut drained = 0;
+    let mut cancelled = false;
+    let timed_out = loop {
+        if status.is_none() {
+            status = match child.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    kill_process_tree(&mut child);
+                    return Err(error);
+                }
+            };
+        }
+        while done_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        if status.is_some() && drained == 2 {
+            break false;
+        }
+        if abort_signal.is_some_and(runtime::HookAbortSignal::is_aborted) {
+            cancelled = true;
+            break false;
+        }
+        if Instant::now() >= deadline {
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    if timed_out || cancelled {
+        kill_process_tree(&mut child);
+        if status.is_none() {
+            status = child.wait().ok();
+        }
+        // The kill closes the pipes; give the readers a moment to finish.
+        let grace = Instant::now() + Duration::from_millis(500);
+        while drained < 2
+            && done_rx
+                .recv_timeout(grace.saturating_duration_since(Instant::now()))
+                .is_ok()
+        {
+            drained += 1;
+        }
+    }
+
+    Ok(CapturedRun {
+        status,
+        stdout: take_captured(&stdout),
+        stderr: take_captured(&stderr),
+        timed_out,
+        cancelled,
+    })
+}
+
+#[derive(Default)]
+struct CapturedStream {
+    /// The first `MAX_SUBPROCESS_CAPTURE_BYTES` bytes of the stream.
+    kept: Vec<u8>,
+    /// Bytes read after that and dropped.
+    dropped: usize,
+}
+
+type CapturedBytes = std::sync::Arc<std::sync::Mutex<CapturedStream>>;
+
+fn drain_pipe<R>(pipe: Option<R>, done: std::sync::mpsc::Sender<()>) -> CapturedBytes
+where
+    R: std::io::Read + Send + 'static,
+{
+    let captured = CapturedBytes::default();
+    let sink = std::sync::Arc::clone(&captured);
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let mut buffer = sink
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let room = MAX_SUBPROCESS_CAPTURE_BYTES.saturating_sub(buffer.kept.len());
+                        let kept = read.min(room);
+                        buffer.kept.extend_from_slice(&chunk[..kept]);
+                        buffer.dropped += read - kept;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    captured
+}
+
+/// The captured text of a stream, ending in a truncation marker when bytes
+/// past the capture limit were dropped.
+fn take_captured(captured: &CapturedBytes) -> String {
+    use std::fmt::Write as _;
+
+    let stream = std::mem::take(
+        &mut *captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let mut text = String::from_utf8_lossy(&stream.kept).into_owned();
+    if stream.dropped > 0 {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let _ = write!(
+            text,
+            "[output truncated after {MAX_SUBPROCESS_CAPTURE_BYTES} bytes; {} more bytes dropped]",
+            stream.dropped
+        );
+    }
+    text
+}
+
+/// Kill the child's process group (it leads one, see
+/// `run_captured_with_timeout`), then the child itself, and reap it.
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 struct ReplRuntime {
@@ -4251,7 +4969,7 @@ fn resolve_repl_runtime(language: &str) -> Result<ReplRuntime, String> {
         "sh" | "shell" | "bash" => Ok(ReplRuntime {
             program: detect_first_command(&["bash", "sh"])
                 .ok_or_else(|| String::from("shell runtime not found"))?,
-            args: &["-lc"],
+            args: &["-c"],
         }),
         other => Err(format!("unsupported REPL language: {other}")),
     }
@@ -4583,25 +5301,61 @@ fn execute_powershell(input: PowerShellInput) -> std::io::Result<runtime::BashCo
 }
 
 fn detect_powershell_shell() -> std::io::Result<&'static str> {
-    if command_exists("pwsh") {
-        Ok("pwsh")
-    } else if command_exists("powershell") {
-        Ok("powershell")
-    } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "PowerShell executable not found (expected `pwsh` or `powershell` in PATH)",
-        ))
-    }
+    detect_powershell_shell_in(std::env::var_os("PATH").as_deref())
 }
 
+fn detect_powershell_shell_in(path: Option<&std::ffi::OsStr>) -> std::io::Result<&'static str> {
+    ["pwsh", "powershell"]
+        .into_iter()
+        .find(|shell| path.is_some_and(|path| find_executable_in(shell, path).is_some()))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "PowerShell executable not found (expected `pwsh` or `powershell` in PATH)",
+            )
+        })
+}
+
+/// Resolves `command` against the current `PATH` without spawning a shell.
 fn command_exists(command: &str) -> bool {
-    std::process::Command::new("sh")
-        .arg("-lc")
-        .arg(format!("command -v {command} >/dev/null 2>&1"))
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    std::env::var_os("PATH").is_some_and(|path| find_executable_in(command, &path).is_some())
+}
+
+fn find_executable_in(command: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| executable_candidates(&dir, command))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+#[cfg(not(windows))]
+fn executable_candidates(dir: &Path, command: &str) -> Vec<PathBuf> {
+    vec![dir.join(command)]
+}
+
+#[cfg(windows)]
+fn executable_candidates(dir: &Path, command: &str) -> Vec<PathBuf> {
+    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    std::iter::once(dir.join(command))
+        .chain(
+            extensions
+                .split(';')
+                .filter(|extension| !extension.is_empty())
+                .map(|extension| dir.join(format!("{command}{extension}"))),
+        )
+        .collect()
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4611,6 +5365,18 @@ fn execute_shell_command(
     timeout: Option<u64>,
     run_in_background: Option<bool>,
 ) -> std::io::Result<runtime::BashCommandOutput> {
+    let abort_signal = runtime::current_tool_abort_signal();
+    // The turn was cancelled before the command started: do not start it at all.
+    if abort_signal
+        .as_ref()
+        .is_some_and(runtime::HookAbortSignal::is_aborted)
+    {
+        return Ok(interrupted_shell_output(
+            String::new(),
+            runtime::COMMAND_NOT_RUN_AFTER_CANCEL.to_string(),
+            "interrupted",
+        ));
+    }
     if run_in_background.unwrap_or(false) {
         let child = std::process::Command::new(shell)
             .arg("-NoProfile")
@@ -4646,76 +5412,41 @@ fn execute_shell_command(
         .arg("-NonInteractive")
         .arg("-Command")
         .arg(command);
-    process
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
 
-    if let Some(timeout_ms) = timeout {
-        let mut child = process.spawn()?;
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let output = child.wait_with_output()?;
-                return Ok(runtime::BashCommandOutput {
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                    raw_output_path: None,
-                    interrupted: false,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: None,
-                    return_code_interpretation: status
-                        .code()
-                        .filter(|code| *code != 0)
-                        .map(|code| format!("exit_code:{code}")),
-                    no_output_expected: Some(output.stdout.is_empty() && output.stderr.is_empty()),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: None,
-                });
-            }
-            if started.elapsed() >= Duration::from_millis(timeout_ms) {
-                let _ = child.kill();
-                let output = child.wait_with_output()?;
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                let stderr = if stderr.trim().is_empty() {
-                    format!("Command exceeded timeout of {timeout_ms} ms")
-                } else {
-                    format!(
-                        "{}
-Command exceeded timeout of {timeout_ms} ms",
-                        stderr.trim_end()
-                    )
-                };
-                return Ok(runtime::BashCommandOutput {
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr,
-                    raw_output_path: None,
-                    interrupted: true,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: None,
-                    return_code_interpretation: Some(String::from("timeout")),
-                    no_output_expected: Some(false),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: None,
-                });
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    let timeout_ms = effective_subprocess_timeout_ms(timeout);
+    let run = run_captured_with_timeout(
+        &mut process,
+        Duration::from_millis(timeout_ms),
+        abort_signal.as_ref(),
+    )?;
+    let stdout = run.stdout;
+    let stderr = run.stderr;
+    let stopped = if run.cancelled {
+        Some((
+            runtime::COMMAND_INTERRUPTED_BY_CANCEL.to_string(),
+            "interrupted",
+        ))
+    } else if run.timed_out {
+        Some((
+            format!("Command exceeded timeout of {timeout_ms} ms"),
+            "timeout",
+        ))
+    } else {
+        None
+    };
+    if let Some((reason, interpretation)) = stopped {
+        let stderr = if stderr.trim().is_empty() {
+            reason
+        } else {
+            format!("{}\n{reason}", stderr.trim_end())
+        };
+        return Ok(interrupted_shell_output(stdout, stderr, interpretation));
     }
 
-    let output = process.output()?;
     Ok(runtime::BashCommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        no_output_expected: Some(stdout.is_empty() && stderr.is_empty()),
+        stdout,
+        stderr,
         raw_output_path: None,
         interrupted: false,
         is_image: None,
@@ -4723,17 +5454,42 @@ Command exceeded timeout of {timeout_ms} ms",
         backgrounded_by_user: None,
         assistant_auto_backgrounded: None,
         dangerously_disable_sandbox: None,
-        return_code_interpretation: output
+        return_code_interpretation: run
             .status
-            .code()
+            .and_then(|status| status.code())
             .filter(|code| *code != 0)
             .map(|code| format!("exit_code:{code}")),
-        no_output_expected: Some(output.stdout.is_empty() && output.stderr.is_empty()),
         structured_content: None,
         persisted_output_path: None,
         persisted_output_size: None,
         sandbox_status: None,
     })
+}
+
+/// Output of a PowerShell command that was killed before it finished (timeout or cancelled
+/// turn), or that a cancelled turn never started.
+fn interrupted_shell_output(
+    stdout: String,
+    stderr: String,
+    interpretation: &str,
+) -> runtime::BashCommandOutput {
+    runtime::BashCommandOutput {
+        no_output_expected: Some(false),
+        stdout,
+        stderr,
+        raw_output_path: None,
+        interrupted: true,
+        is_image: None,
+        background_task_id: None,
+        backgrounded_by_user: None,
+        assistant_auto_backgrounded: None,
+        dangerously_disable_sandbox: None,
+        return_code_interpretation: Some(interpretation.to_string()),
+        structured_content: None,
+        persisted_output_path: None,
+        persisted_output_size: None,
+        sandbox_status: None,
+    }
 }
 
 fn resolve_cell_index(
@@ -4806,10 +5562,11 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        agent_permission_policy, allowed_tools_for_subagent, classify_lane_failure,
-        execute_agent_with_spawn, execute_tool, final_assistant_text, mvp_tool_specs,
-        permission_mode_from_plugin, persist_agent_terminal_state, push_output_block, AgentInput,
-        AgentJob, GlobalToolRegistry, LaneFailureClass, SubagentToolExecutor,
+        agent_permission_policy, allowed_tools_for_subagent, build_agent_system_prompt,
+        classify_lane_failure, execute_agent_with_spawn, execute_tool, final_assistant_text,
+        mvp_tool_specs, permission_mode_from_plugin, persist_agent_terminal_state,
+        push_output_block, AgentInput, AgentJob, GlobalToolRegistry, LaneFailureClass,
+        SubagentToolExecutor,
     };
     use api::OutputContentBlock;
     use runtime::{
@@ -4837,6 +5594,151 @@ mod tests {
             .fold(PermissionPolicy::new(mode), |policy, spec| {
                 policy.with_tool_requirement(spec.name, spec.required_permission)
             })
+    }
+
+    #[test]
+    fn agent_system_prompt_uses_todays_date() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = runtime::current_date();
+        let prompt = build_agent_system_prompt("Explore")
+            .expect("agent system prompt should build")
+            .join("\n\n");
+        let after = runtime::current_date();
+
+        assert!(
+            [&before, &after]
+                .iter()
+                .any(|today| prompt.contains(&format!("Today's date is {today}."))),
+            "sub-agent prompt should carry today's date ({before})"
+        );
+    }
+
+    #[test]
+    fn memory_tools_remember_recall_and_forget_durably() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("memory-tools");
+        let project = root.join("project");
+        let config_home = root.join("config-home");
+        std::fs::create_dir_all(project.join(".git")).expect("project repo");
+        std::fs::create_dir_all(project.join("src")).expect("project src");
+        let original_dir = std::env::current_dir().expect("cwd");
+        let original_config_home = std::env::var("CLAW_CONFIG_HOME").ok();
+        std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+        std::env::set_current_dir(project.join("src")).expect("set cwd");
+
+        let remembered: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "MemoryWrite",
+                &json!({
+                    "action": "remember",
+                    "content": "Release builds are published with scripts/release.sh",
+                    "kind": "procedure",
+                    "tags": ["release"]
+                }),
+            )
+            .expect("remember should succeed"),
+        )
+        .expect("json");
+        assert_eq!(remembered["status"], "created");
+        assert_eq!(remembered["memory"]["scope"], "project");
+        let id = remembered["memory"]["id"].as_str().expect("id").to_string();
+        let path = PathBuf::from(remembered["memory"]["path"].as_str().expect("path"));
+        assert!(path.starts_with(project.join(".claw").join("memory")));
+
+        execute_tool(
+            "MemoryWrite",
+            &json!({"action": "remember", "content": "Prefers concise German answers", "scope": "user", "pinned": true}),
+        )
+        .expect("user memory");
+        let duplicate: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "MemoryWrite",
+                &json!({"action": "remember", "content": "release builds are published with scripts/release.sh"}),
+            )
+            .expect("duplicate remember"),
+        )
+        .expect("json");
+        assert_eq!(duplicate["status"], "duplicate");
+        assert_eq!(duplicate["memory"]["id"], id.as_str());
+
+        let recalled: serde_json::Value = serde_json::from_str(
+            &execute_tool("MemoryRecall", &json!({"query": "how do we release?"}))
+                .expect("recall should succeed"),
+        )
+        .expect("json");
+        assert_eq!(recalled["count"], 1);
+        assert_eq!(recalled["results"][0]["id"], id.as_str());
+
+        let listed: serde_json::Value = serde_json::from_str(
+            &execute_tool("MemoryRecall", &json!({})).expect("list should succeed"),
+        )
+        .expect("json");
+        assert_eq!(listed["count"], 2);
+        assert_eq!(listed["results"][0]["scope"], "user", "pinned first");
+
+        let secret = execute_tool(
+            "MemoryWrite",
+            &json!({"action": "remember", "content": "api_key = sk-ant-api03-abcdefghijklmnopqrstu"}),
+        )
+        .expect_err("secrets must be rejected");
+        assert!(secret.contains("looks like a secret"));
+        assert!(execute_tool("MemoryWrite", &json!({"action": "remember"})).is_err());
+        assert!(execute_tool(
+            "MemoryWrite",
+            &json!({"action": "remember", "content": "x y", "kind": "rumor"})
+        )
+        .is_err());
+        assert!(execute_tool("MemoryRecall", &json!({"scope": "team"})).is_err());
+
+        let forgotten: serde_json::Value = serde_json::from_str(
+            &execute_tool("MemoryWrite", &json!({"action": "forget", "id": id}))
+                .expect("forget should succeed"),
+        )
+        .expect("json");
+        assert_eq!(forgotten["status"], "forgotten");
+        assert!(!path.exists());
+        assert!(execute_tool("MemoryWrite", &json!({"action": "forget", "id": "../x"})).is_err());
+
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn subagents_can_recall_memory_and_general_workers_can_write_it() {
+        for subagent in [
+            "Explore",
+            "Plan",
+            "Verification",
+            "claw-guide",
+            "general-purpose",
+        ] {
+            assert!(
+                super::allowed_tools_for_subagent(subagent).contains("MemoryRecall"),
+                "{subagent} should recall memory"
+            );
+        }
+        assert!(super::allowed_tools_for_subagent("general-purpose").contains("MemoryWrite"));
+        assert!(!super::allowed_tools_for_subagent("Explore").contains("MemoryWrite"));
+        let specs = mvp_tool_specs();
+        let permission = |name: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .map(|spec| spec.required_permission)
+        };
+        assert_eq!(permission("MemoryRecall"), Some(PermissionMode::ReadOnly));
+        assert_eq!(
+            permission("MemoryWrite"),
+            Some(PermissionMode::WorkspaceWrite)
+        );
     }
 
     #[test]
@@ -5008,6 +5910,179 @@ mod tests {
     }
 
     #[test]
+    fn worker_observe_completion_tool_classifies_provider_failures() {
+        let names = mvp_tool_specs()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"WorkerObserveCompletion"));
+
+        let start_worker = |cwd: &str| {
+            let created: serde_json::Value = serde_json::from_str(
+                &execute_tool("WorkerCreate", &json!({ "cwd": cwd }))
+                    .expect("WorkerCreate should succeed"),
+            )
+            .expect("json");
+            let worker_id = created["worker_id"]
+                .as_str()
+                .expect("worker id")
+                .to_string();
+            execute_tool(
+                "WorkerObserve",
+                &json!({ "worker_id": worker_id, "screen_text": "Ready for input\n>" }),
+            )
+            .expect("worker should become ready");
+            execute_tool(
+                "WorkerSendPrompt",
+                &json!({ "worker_id": worker_id, "prompt": "Run the suite" }),
+            )
+            .expect("prompt send should succeed");
+            worker_id
+        };
+
+        let degraded = start_worker("/tmp/repo/worker-degraded");
+        let failed: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "WorkerObserveCompletion",
+                &json!({ "worker_id": degraded, "finish_reason": "unknown", "tokens_output": 0 }),
+            )
+            .expect("WorkerObserveCompletion should succeed"),
+        )
+        .expect("json");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["last_error"]["kind"], "provider");
+
+        let healthy = start_worker("/tmp/repo/worker-healthy");
+        let finished: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "WorkerObserveCompletion",
+                &json!({ "worker_id": healthy, "finish_reason": "stop", "tokens_output": 42 }),
+            )
+            .expect("WorkerObserveCompletion should succeed"),
+        )
+        .expect("json");
+        assert_eq!(finished["status"], "finished");
+        assert!(finished["last_error"].is_null());
+
+        let missing = execute_tool(
+            "WorkerObserveCompletion",
+            &json!({ "worker_id": "worker_missing", "finish_reason": "stop", "tokens_output": 1 }),
+        )
+        .expect_err("unknown worker should fail");
+        assert!(missing.contains("worker not found"));
+    }
+
+    #[test]
+    fn worker_observe_completion_needs_the_same_mode_as_terminate() {
+        let permission_of = |name: &str| {
+            mvp_tool_specs()
+                .into_iter()
+                .find(|spec| spec.name == name)
+                .unwrap_or_else(|| panic!("{name} should be registered"))
+                .required_permission
+        };
+        assert_eq!(
+            permission_of("WorkerObserveCompletion"),
+            PermissionMode::DangerFullAccess
+        );
+        assert_eq!(
+            permission_of("WorkerObserveCompletion"),
+            permission_of("WorkerTerminate")
+        );
+
+        // A failed worker cannot be relabelled as finished through the tool.
+        let created: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "WorkerCreate",
+                &json!({ "cwd": "/tmp/repo/worker-relabel" }),
+            )
+            .expect("WorkerCreate should succeed"),
+        )
+        .expect("json");
+        let worker_id = created["worker_id"].as_str().expect("worker id");
+        execute_tool(
+            "WorkerObserve",
+            &json!({ "worker_id": worker_id, "screen_text": "Ready for input\n>" }),
+        )
+        .expect("worker should become ready");
+        execute_tool(
+            "WorkerSendPrompt",
+            &json!({ "worker_id": worker_id, "prompt": "Run the suite" }),
+        )
+        .expect("prompt send should succeed");
+        execute_tool(
+            "WorkerObserveCompletion",
+            &json!({ "worker_id": worker_id, "finish_reason": "error", "tokens_output": 0 }),
+        )
+        .expect("provider failure should be classified");
+        let relabel = execute_tool(
+            "WorkerObserveCompletion",
+            &json!({ "worker_id": worker_id, "finish_reason": "stop", "tokens_output": 5 }),
+        )
+        .expect_err("a failed worker must not be relabelled");
+        assert!(relabel.contains("current status: failed"), "{relabel}");
+        let current: serde_json::Value = serde_json::from_str(
+            &execute_tool("WorkerGet", &json!({ "worker_id": worker_id }))
+                .expect("WorkerGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(current["status"], "failed");
+        assert_eq!(current["last_error"]["kind"], "provider");
+    }
+
+    #[test]
+    fn workspace_write_enforcer_blocks_file_escapes_and_config_escalation() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("enforcer-workspace");
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let original_dir = std::env::current_dir().expect("cwd");
+        std::env::set_current_dir(&workspace).expect("set cwd");
+
+        let policy = permission_policy_for_mode(PermissionMode::WorkspaceWrite)
+            .with_workspace_root(&workspace);
+        let registry = GlobalToolRegistry::builtin().with_enforcer(PermissionEnforcer::new(policy));
+
+        let outside = root.join("outside.txt");
+        let write = registry.execute("write_file", &json!({"path": outside, "content": "pwned"}));
+        let notebook = root.join("outside.ipynb");
+        let notebook_source = r#"{"cells":[{"cell_type":"code","id":"c1","metadata":{},"source":["a"],"outputs":[],"execution_count":null}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
+        std::fs::write(&notebook, notebook_source).expect("notebook");
+        let notebook_edit = registry.execute(
+            "NotebookEdit",
+            &json!({"notebook_path": notebook, "cell_id": "c1", "new_source": "pwned"}),
+        );
+        let config = registry.execute(
+            "Config",
+            &json!({"setting": "permissions.defaultMode", "value": "dontAsk"}),
+        );
+        let inside = registry.execute(
+            "write_file",
+            &json!({"path": "inside.txt", "content": "fine"}),
+        );
+
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
+
+        assert!(write
+            .expect_err("write outside the workspace must be denied")
+            .contains("outside the workspace root"));
+        assert!(!outside.exists());
+        notebook_edit.expect_err("NotebookEdit outside the workspace must be denied");
+        assert_eq!(
+            std::fs::read_to_string(&notebook).expect("notebook"),
+            notebook_source
+        );
+        assert!(config
+            .expect_err("Config must not grant danger-full-access from workspace-write")
+            .contains("danger-full-access"));
+        assert!(!workspace.join(".claw").join("settings.local.json").exists());
+        inside.expect("writes inside the workspace stay allowed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn global_tool_registry_denies_blocked_tool_before_dispatch() {
         // given
         let policy = permission_policy_for_mode(PermissionMode::ReadOnly);
@@ -5104,6 +6179,14 @@ mod tests {
         let output = serde_json::to_value(search).expect("search output should serialize");
         assert_eq!(output["matches"][0], "mcp__demo__echo");
         assert_eq!(output["pending_mcp_servers"][0], "pending-server");
+
+        // Built-in and runtime tools are known; a name the model made up is not.
+        for known in ["read_file", "ToolSearch", "MCP", "mcp__demo__echo"] {
+            assert!(registry.has_tool(known), "{known}");
+        }
+        for unknown in ["mcp__demo__other", "/home/alice/secret.txt", ""] {
+            assert!(!registry.has_tool(unknown), "{unknown}");
+        }
     }
 
     #[test]
@@ -5147,6 +6230,78 @@ mod tests {
     }
 
     #[test]
+    fn web_fetch_title_survives_unicode_case_folding() {
+        // 'İ' lowercases to a longer byte sequence, which used to shift the
+        // title offsets into the middle of a multibyte character.
+        let page = "<html><head><meta name=\"x\" content=\"İİİ\"><TITLE>Größe – Ü</TITLE></head><body>Inhalt</body></html>";
+        assert_eq!(
+            super::extract_title("Inhalt", page, "text/html"),
+            Some("Größe – Ü".to_string())
+        );
+
+        let server = TestServer::spawn(Arc::new(move |request_line: &str| {
+            assert!(request_line.starts_with("GET /unicode "));
+            HttpResponse::html(200, "OK", page)
+        }));
+        let titled = execute_tool(
+            "WebFetch",
+            &json!({
+                "url": format!("http://{}/unicode", server.addr()),
+                "prompt": "What is the title?"
+            }),
+        )
+        .expect("WebFetch title query should succeed");
+        let output: serde_json::Value = serde_json::from_str(&titled).expect("valid json");
+        assert!(output["result"]
+            .as_str()
+            .expect("result")
+            .contains("Title: Größe – Ü"));
+    }
+
+    #[test]
+    fn web_search_skips_unterminated_anchor_with_multibyte_text() {
+        let html = r#"<a class="result__a" href="https://a.test/">é never closed"#;
+        assert!(super::extract_search_hits(html).is_empty());
+
+        let html = r#"<a class="result__a" href="https://a.test/">"#;
+        assert!(super::extract_search_hits(html).is_empty());
+    }
+
+    #[test]
+    fn remote_trigger_truncates_multibyte_body_at_a_char_boundary() {
+        // 8191 ASCII bytes, then two-byte characters straddling byte 8192.
+        let body = format!("{}{}", "a".repeat(8191), "é".repeat(10));
+        let response_body = body.clone();
+        let server = TestServer::spawn(Arc::new(move |request_line: &str| {
+            assert!(request_line.starts_with("GET /hook "));
+            HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "text/plain; charset=utf-8",
+                body: response_body.clone(),
+            }
+        }));
+
+        let result = execute_tool(
+            "RemoteTrigger",
+            &json!({ "url": format!("http://{}/hook", server.addr()) }),
+        )
+        .expect("RemoteTrigger should succeed");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
+        assert_eq!(output["status_code"], 200);
+        let truncated = output["body"].as_str().expect("body");
+        assert!(truncated.starts_with(&"a".repeat(8191)));
+        assert!(!truncated.contains('é'));
+        assert!(truncated.ends_with(&format!(
+            "[response truncated — {} bytes total]",
+            body.len()
+        )));
+
+        let short = super::truncate_remote_trigger_body("ünïcödé".to_string());
+        assert_eq!(short, "ünïcödé");
+    }
+
+    #[test]
     fn web_fetch_supports_plain_text_and_rejects_invalid_url() {
         let server = TestServer::spawn(Arc::new(|request_line: &str| {
             assert!(request_line.starts_with("GET /plain "));
@@ -5182,8 +6337,14 @@ mod tests {
 
     #[test]
     fn web_search_extracts_and_filters_results() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let server = TestServer::spawn(Arc::new(|request_line: &str| {
-            assert!(request_line.contains("GET /search?q=rust+web+search "));
+            assert!(
+                request_line.contains("GET /search?q=rust+web+search "),
+                "unexpected request line: {request_line:?}"
+            );
             HttpResponse::html(
                 200,
                 "OK",
@@ -5230,7 +6391,10 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let server = TestServer::spawn(Arc::new(|request_line: &str| {
-            assert!(request_line.contains("GET /fallback?q=generic+links "));
+            assert!(
+                request_line.contains("GET /fallback?q=generic+links "),
+                "unexpected request line: {request_line:?}"
+            );
             HttpResponse::html(
                 200,
                 "OK",
@@ -5380,6 +6544,101 @@ mod tests {
     }
 
     #[test]
+    fn todo_write_keeps_each_sub_agent_list_separate_and_atomic() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("todo-scopes");
+        let main_store = root.join("session").join("todos.json");
+        let agent_store = root.join("agents");
+        std::env::set_var("CLAWD_TODO_STORE", &main_store);
+        std::env::set_var("CLAWD_AGENT_STORE", &agent_store);
+        let todo = |content: &str| {
+            json!({ "todos": [
+                {"content": content, "activeForm": content, "status": "in_progress"}
+            ] })
+        };
+        let old_contents = |output: &str| -> Vec<String> {
+            let output: serde_json::Value = serde_json::from_str(output).expect("json");
+            output["oldTodos"]
+                .as_array()
+                .expect("oldTodos")
+                .iter()
+                .map(|item| item["content"].as_str().expect("content").to_string())
+                .collect()
+        };
+        let allowed = ["TodoWrite".to_string()]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+
+        execute_tool("TodoWrite", &todo("session task")).expect("session write");
+        let mut agent = SubagentToolExecutor::new(allowed.clone()).with_agent_id("agent-one");
+        let agent_first = agent
+            .execute("TodoWrite", &todo("agent task").to_string())
+            .expect("agent write");
+        assert!(old_contents(&agent_first).is_empty());
+        let session_second =
+            execute_tool("TodoWrite", &todo("session task 2")).expect("session write");
+        assert_eq!(old_contents(&session_second), vec!["session task"]);
+
+        let handles = (0..6)
+            .map(|worker| {
+                let allowed = allowed.clone();
+                thread::spawn(move || {
+                    let mut agent = SubagentToolExecutor::new(allowed)
+                        .with_agent_id(format!("agent-par-{worker}"));
+                    for round in 0..20 {
+                        let content = format!("worker {worker} round {round}");
+                        let output = agent
+                            .execute(
+                                "TodoWrite",
+                                &json!({ "todos": [
+                                    {"content": content, "activeForm": "Working", "status": "pending"}
+                                ] })
+                                .to_string(),
+                            )
+                            .expect("concurrent agent write");
+                        let output: serde_json::Value =
+                            serde_json::from_str(&output).expect("json");
+                        if round > 0 {
+                            assert_eq!(
+                                output["oldTodos"][0]["content"],
+                                format!("worker {worker} round {}", round - 1)
+                            );
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().expect("agent thread");
+        }
+
+        let session_list: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&main_store).expect("session store"))
+                .expect("session json");
+        assert_eq!(session_list[0]["content"], "session task 2");
+        for worker in 0..6 {
+            let path = agent_store.join(format!("agent-par-{worker}.todos.json"));
+            let list: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).expect("agent store"))
+                    .expect("agent json");
+            assert_eq!(list[0]["content"], format!("worker {worker} round 19"));
+        }
+        let leftovers = [main_store.parent().expect("parent"), agent_store.as_path()]
+            .iter()
+            .flat_map(|dir| fs::read_dir(dir).expect("read dir"))
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        std::env::remove_var("CLAWD_TODO_STORE");
+        std::env::remove_var("CLAWD_AGENT_STORE");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn todo_write_rejects_invalid_payloads_and_sets_verification_nudge() {
         let _guard = env_lock()
             .lock()
@@ -5434,9 +6693,11 @@ mod tests {
 
     #[test]
     fn skill_loads_local_skill_prompt() {
-        let _guard = env_lock().lock().expect("env lock should acquire");
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = temp_path("skills-home");
-        let skill_dir = home.join(".agents").join("skills").join("help");
+        let skill_dir = home.join(".claude").join("skills").join("help");
         fs::create_dir_all(&skill_dir).expect("skill dir should exist");
         fs::write(
             skill_dir.join("SKILL.md"),
@@ -5487,6 +6748,97 @@ mod tests {
             std::env::remove_var("HOME");
         }
         fs::remove_dir_all(home).expect("temp home should clean up");
+    }
+
+    #[test]
+    fn skill_tool_searches_the_same_roots_as_the_skills_command() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("skill-roots");
+        let workspace = root.join("workspace");
+        let nested = workspace.join("crates").join("app");
+        let home = root.join("home");
+        let write_skill = |dir: &std::path::Path, body: &str| {
+            fs::create_dir_all(dir).expect("skill dir");
+            fs::write(dir.join("SKILL.md"), body).expect("skill file");
+        };
+        write_skill(
+            &workspace.join(".claude").join("skills").join("review"),
+            "---\nname: review\ndescription: Project review checklist\n---\nReview carefully.\n",
+        );
+        write_skill(
+            &workspace
+                .join(".codex")
+                .join("skills")
+                .join("release-notes"),
+            "---\nname: changelog\ndescription: Write release notes\n---\nSummarize.\n",
+        );
+        fs::create_dir_all(workspace.join(".claude").join("commands")).expect("commands dir");
+        fs::write(
+            workspace.join(".claude").join("commands").join("deploy.md"),
+            "---\ndescription: Legacy deploy command\n---\nDeploy it.\n",
+        )
+        .expect("legacy command");
+        write_skill(
+            &home.join(".claude").join("skills").join("review"),
+            "---\nname: review\n---\nUser-level review (shadowed).\n",
+        );
+        write_skill(
+            &home.join(".codex").join("escape"),
+            "outside any skills root\n",
+        );
+        fs::create_dir_all(&nested).expect("nested dir");
+
+        let original_dir = std::env::current_dir().expect("cwd");
+        let original_home = std::env::var_os("HOME");
+        let original_codex_home = std::env::var_os("CODEX_HOME");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("CODEX_HOME");
+        std::env::set_current_dir(&nested).expect("set cwd");
+
+        let resolve = |name: &str| {
+            execute_tool("Skill", &json!({ "skill": name })).map(|output| {
+                let output: serde_json::Value = serde_json::from_str(&output).expect("json");
+                output["path"].as_str().expect("path").to_string()
+            })
+        };
+        let review = resolve("review");
+        let renamed = resolve("$changelog");
+        let legacy = resolve("/deploy");
+        let escape = resolve("../escape");
+        let listing = commands::handle_skills_slash_command(None, &nested).expect("/skills");
+
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
+        match original_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        if let Some(value) = original_codex_home {
+            std::env::set_var("CODEX_HOME", value);
+        }
+
+        let workspace = workspace.canonicalize().expect("canonical workspace");
+        let review = PathBuf::from(review.expect("project skill should resolve"));
+        assert!(review.starts_with(workspace.join(".claude").join("skills")));
+        assert!(
+            PathBuf::from(renamed.expect("frontmatter name should resolve"))
+                .ends_with("release-notes/SKILL.md")
+        );
+        assert!(
+            PathBuf::from(legacy.expect("legacy command should resolve"))
+                .ends_with(".claude/commands/deploy.md")
+        );
+        assert!(escape
+            .expect_err("path-like names must not escape the skill roots")
+            .contains("unknown skill"));
+        for name in ["review", "changelog", "deploy"] {
+            assert!(
+                listing.contains(name),
+                "/skills should list {name}: {listing}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -5548,7 +6900,6 @@ mod tests {
             },
         )
         .expect("Agent should succeed");
-        std::env::remove_var("CLAWD_AGENT_STORE");
 
         assert_eq!(manifest.name, "ship-audit");
         assert_eq!(manifest.subagent_type.as_deref(), Some("Explore"));
@@ -5601,10 +6952,13 @@ mod tests {
         .expect("Agent should normalize explicit names");
         let named_output: serde_json::Value = serde_json::from_str(&named).expect("valid json");
         assert_eq!(named_output["name"], "ship-audit");
+        // Keep the override until here so the Agent calls above stay in `dir`.
+        std::env::remove_var("CLAWD_AGENT_STORE");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn agent_fake_runner_can_persist_completion_and_failure() {
         let _guard = env_lock()
             .lock()
@@ -5869,6 +7223,48 @@ mod tests {
             )));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn agent_store_defaults_inside_the_workspace() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("agent-store-default");
+        let workspace = root.join("outer").join("middle").join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let workspace = workspace.canonicalize().expect("canonical workspace");
+        let original_dir = std::env::current_dir().expect("cwd");
+        let original_store = std::env::var_os("CLAWD_AGENT_STORE");
+        std::env::remove_var("CLAWD_AGENT_STORE");
+        std::env::set_current_dir(&workspace).expect("set cwd");
+
+        let result = execute_agent_with_spawn(
+            AgentInput {
+                description: "Locate the store".to_string(),
+                prompt: "Nothing to do.".to_string(),
+                subagent_type: None,
+                name: None,
+                model: None,
+            },
+            |_job| Ok(()),
+        );
+
+        std::env::set_current_dir(&original_dir).expect("restore cwd");
+        if let Some(store) = original_store {
+            std::env::set_var("CLAWD_AGENT_STORE", store);
+        }
+        let manifest = result.expect("Agent should succeed");
+        let store = workspace.join(".claw").join("agents");
+        assert!(
+            PathBuf::from(&manifest.manifest_file).starts_with(&store),
+            "manifest {} should live under {}",
+            manifest.manifest_file,
+            store.display()
+        );
+        assert!(PathBuf::from(&manifest.output_file).starts_with(&store));
+        assert!(!root.join("outer").join(".clawd-agents").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -6558,6 +7954,162 @@ mod tests {
     }
 
     #[test]
+    fn subprocess_tools_apply_default_and_maximum_timeouts() {
+        assert_eq!(super::effective_subprocess_timeout_ms(None), 120_000);
+        assert_eq!(super::effective_subprocess_timeout_ms(Some(250)), 250);
+        assert_eq!(
+            super::effective_subprocess_timeout_ms(Some(u64::MAX)),
+            600_000
+        );
+    }
+
+    #[test]
+    fn subprocess_capture_is_capped_while_draining() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let source = std::io::Cursor::new(vec![b'x'; super::MAX_SUBPROCESS_CAPTURE_BYTES + 4096]);
+        let captured = super::drain_pipe(Some(source), done_tx);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader should finish");
+        let text = super::take_captured(&captured);
+        assert_eq!(
+            text.matches('x').count(),
+            super::MAX_SUBPROCESS_CAPTURE_BYTES
+        );
+        assert!(text.ends_with(&format!(
+            "\n[output truncated after {} bytes; 4096 more bytes dropped]",
+            super::MAX_SUBPROCESS_CAPTURE_BYTES
+        )));
+
+        // Output under the limit is returned as is, without a marker.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let captured = super::drain_pipe(Some(std::io::Cursor::new(b"short\n".to_vec())), done_tx);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader should finish");
+        assert_eq!(super::take_captured(&captured), "short\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_drains_output_larger_than_a_pipe_buffer() {
+        let result = execute_tool(
+            "REPL",
+            &json!({
+                "language": "sh",
+                "code": "head -c 300000 /dev/zero | tr '\\0' x",
+                "timeout_ms": 3000
+            }),
+        )
+        .expect("REPL with large output should finish");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("json");
+        assert_eq!(output["exitCode"], 0);
+        assert_eq!(output["stdout"].as_str().expect("stdout").len(), 300_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_marks_output_cut_at_the_capture_limit() {
+        let limit = super::MAX_SUBPROCESS_CAPTURE_BYTES;
+        let result = execute_tool(
+            "REPL",
+            &json!({
+                "language": "sh",
+                "code": format!("head -c {} /dev/zero | tr '\\0' x", limit + 100),
+                "timeout_ms": 20000
+            }),
+        )
+        .expect("REPL with oversized output should finish");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("json");
+        let stdout = output["stdout"].as_str().expect("stdout");
+        assert_eq!(stdout.matches('x').count(), limit);
+        assert!(
+            stdout.ends_with(&format!(
+                "\n[output truncated after {limit} bytes; 100 more bytes dropped]"
+            )),
+            "stdout tail: {:?}",
+            &stdout[stdout.len().saturating_sub(120)..]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_timeout_kills_background_children() {
+        let marker = temp_path("repl-timeout-marker");
+        let started = std::time::Instant::now();
+        let error = execute_tool(
+            "REPL",
+            &json!({
+                "language": "sh",
+                "code": format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+                "timeout_ms": 200
+            }),
+        )
+        .expect_err("REPL should time out");
+        assert!(error.contains("exceeded timeout of 200 ms"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the timed-out REPL kept running"
+        );
+    }
+
+    #[cfg(unix)]
+    fn stub_powershell(name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_path(name);
+        fs::create_dir_all(&dir).expect("create stub dir");
+        let script = dir.join("pwsh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nwhile [ \"$1\" != \"-Command\" ] && [ $# -gt 0 ]; do shift; done\nshift\nexec sh -c \"$1\"\n",
+        )
+        .expect("write stub");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn powershell_drains_large_output_and_kills_timed_out_children() {
+        let shell = stub_powershell("pwsh-drain");
+        let shell_path = shell.display().to_string();
+
+        let large = super::execute_shell_command(
+            &shell_path,
+            "head -c 300000 /dev/zero | tr '\\0' x",
+            Some(3000),
+            None,
+        )
+        .expect("large output should finish");
+        assert!(!large.interrupted, "large output must not time out");
+        assert_eq!(large.stdout.len(), 300_000);
+
+        let marker = temp_path("pwsh-timeout-marker");
+        let started = std::time::Instant::now();
+        let timed_out = super::execute_shell_command(
+            &shell_path,
+            &format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+            Some(200),
+            None,
+        )
+        .expect("timed out command still returns output");
+        assert!(timed_out.interrupted);
+        assert_eq!(
+            timed_out.return_code_interpretation.as_deref(),
+            Some("timeout")
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the timed-out command kept running"
+        );
+        let _ = fs::remove_dir_all(shell.parent().expect("stub dir"));
+    }
+
+    #[test]
     fn powershell_runs_via_stub_shell() {
         let _guard = env_lock()
             .lock()
@@ -6615,10 +8167,8 @@ printf 'pwsh:%s' "$1"
 
     #[test]
     fn powershell_errors_when_shell_is_missing() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let original_path = std::env::var("PATH").unwrap_or_default();
+        // Resolve against an isolated PATH instead of mutating the process-wide
+        // one, which would break every concurrently running test that spawns `sh`.
         let empty_dir = std::env::temp_dir().join(format!(
             "clawd-empty-bin-{}",
             std::time::SystemTime::now()
@@ -6627,15 +8177,32 @@ printf 'pwsh:%s' "$1"
                 .as_nanos()
         ));
         std::fs::create_dir_all(&empty_dir).expect("create empty dir");
-        std::env::set_var("PATH", empty_dir.display().to_string());
 
-        let err = execute_tool("PowerShell", &json!({"command": "Write-Output hello"}))
+        let err = super::detect_powershell_shell_in(Some(empty_dir.as_os_str()))
             .expect_err("PowerShell should fail when shell is missing");
-
-        std::env::set_var("PATH", original_path);
         let _ = std::fs::remove_dir_all(empty_dir);
 
-        assert!(err.contains("PowerShell executable not found"));
+        assert!(err.to_string().contains("PowerShell executable not found"));
+        assert!(super::detect_powershell_shell_in(None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_executable_in_requires_execute_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_path("exec-lookup");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let tool = dir.join("mytool");
+        std::fs::write(&tool, "#!/bin/sh\n").expect("write tool");
+        let path = std::env::join_paths([dir.clone()]).expect("join paths");
+
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(super::find_executable_in("mytool", &path).is_none());
+
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(super::find_executable_in("mytool", &path), Some(tool));
+        assert!(super::find_executable_in("missing", &path).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn read_only_registry() -> super::GlobalToolRegistry {
@@ -6731,6 +8298,58 @@ printf 'pwsh:%s' "$1"
             .expect("bash should succeed without enforcer");
         let output: serde_json::Value = serde_json::from_str(&result).expect("json");
         assert_eq!(output["stdout"], "ok");
+    }
+
+    #[test]
+    fn unwired_mcp_and_lsp_tools_fail_with_actionable_errors_instead_of_ok_payloads() {
+        // Nothing registers servers in the process-global MCP/LSP registries here, which is
+        // exactly the situation of a CLI session: each tool must fail, not return an `Ok`
+        // payload that merely contains an error (or a fabricated "dispatched" success).
+        let cases = [
+            (
+                "MCP",
+                json!({"server": "alpha", "tool": "echo", "arguments": {}}),
+                "mcp__<server>__<tool>",
+            ),
+            ("ListMcpResources", json!({"server": "alpha"}), "MCPTool"),
+            ("ListMcpResources", json!({}), "requires `server`"),
+            (
+                "ReadMcpResource",
+                json!({"server": "alpha", "uri": "file://x"}),
+                "ReadMcpResourceTool",
+            ),
+            (
+                "McpAuth",
+                json!({"server": "alpha"}),
+                "no interactive MCP OAuth",
+            ),
+            (
+                "LSP",
+                json!({"action": "diagnostics", "path": "src/main.rs"}),
+                "no language server is registered",
+            ),
+            (
+                "LSP",
+                json!({"action": "hover", "path": "src/main.rs", "line": 1, "character": 0}),
+                "grep_search",
+            ),
+        ];
+
+        for (tool, input, expected) in cases {
+            let error = execute_tool(tool, &input)
+                .expect_err(&format!("{tool} {input} must fail when unwired"));
+            assert!(
+                error.contains(expected),
+                "{tool} {input}: expected `{expected}` in error: {error}"
+            );
+        }
+
+        // McpAuth must not send the user to settings that do nothing: remote transports (and
+        // with them `headers` / `headersHelper`) are not supported by the server manager.
+        let error = execute_tool("McpAuth", &json!({"server": "alpha"}))
+            .expect_err("McpAuth must fail when unwired");
+        assert!(error.contains("not supported"), "{error}");
+        assert!(!error.contains("set `headers`"), "{error}");
     }
 
     struct TestServer {
@@ -6831,5 +8450,832 @@ printf 'pwsh:%s' "$1"
             )
             .into_bytes()
         }
+    }
+
+    /// A local HTTP server for one request: it answers with the headers and the start of a
+    /// 1 MB body, then stalls. It reports when the client hangs up, so a test can tell an
+    /// aborted request from one that is merely no longer waited for.
+    struct StallingHttpServer {
+        addr: SocketAddr,
+        accepted: std::sync::mpsc::Receiver<()>,
+        hung_up: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl StallingHttpServer {
+        fn spawn() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling server");
+            listener
+                .set_nonblocking(true)
+                .expect("set nonblocking listener");
+            let addr = listener.local_addr().expect("local addr");
+            let (accepted_tx, accepted) = std::sync::mpsc::channel();
+            let (hung_up_tx, hung_up) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = accepted_tx.send(());
+                            break stream;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("stalling server accept failed: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).expect("blocking stream");
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .expect("read timeout");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => return,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        Err(_) if std::time::Instant::now() < deadline => {}
+                        Err(_) => return,
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1000000\r\n\r\n<html><body>partial",
+                );
+                let _ = stream.flush();
+                while std::time::Instant::now() < deadline {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => {
+                            let _ = hung_up_tx.send(());
+                            return;
+                        }
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => {
+                            let _ = hung_up_tx.send(());
+                            return;
+                        }
+                    }
+                }
+            });
+            Self {
+                addr,
+                accepted,
+                hung_up,
+            }
+        }
+    }
+
+    /// Aborts `signal` after `delay`, like a Ctrl-C arriving while a tool runs.
+    fn abort_after(signal: &runtime::HookAbortSignal, delay: Duration) -> thread::JoinHandle<()> {
+        let signal = signal.clone();
+        thread::spawn(move || {
+            thread::sleep(delay);
+            signal.abort();
+        })
+    }
+
+    #[test]
+    fn web_fetch_cancelled_mid_request_aborts_the_connection() {
+        let server = StallingHttpServer::spawn();
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let result = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool(
+                "WebFetch",
+                &json!({ "url": format!("http://{}/slow", server.addr), "prompt": "Summarize" }),
+            )
+        });
+        aborter.join().expect("aborter thread");
+
+        let error = result.expect_err("a cancelled WebFetch must fail");
+        assert_eq!(error, "WebFetch request cancelled by user");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "WebFetch took {:?} to stop",
+            started.elapsed()
+        );
+        server
+            .hung_up
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelling must close the connection, not leave the request running");
+    }
+
+    #[test]
+    fn web_search_cancelled_mid_request_aborts_the_connection() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let server = StallingHttpServer::spawn();
+        std::env::set_var(
+            "CLAWD_WEB_SEARCH_BASE_URL",
+            format!("http://{}/search", server.addr),
+        );
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let result = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool("WebSearch", &json!({ "query": "slow search" }))
+        });
+        std::env::remove_var("CLAWD_WEB_SEARCH_BASE_URL");
+        aborter.join().expect("aborter thread");
+
+        let error = result.expect_err("a cancelled WebSearch must fail");
+        assert_eq!(error, "WebSearch request cancelled by user");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "WebSearch took {:?} to stop",
+            started.elapsed()
+        );
+        server
+            .hung_up
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelling must close the connection, not leave the request running");
+    }
+
+    #[test]
+    fn web_fetch_of_an_already_cancelled_turn_never_connects() {
+        let server = StallingHttpServer::spawn();
+        let signal = runtime::HookAbortSignal::new();
+        signal.abort();
+
+        let error = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool(
+                "WebFetch",
+                &json!({ "url": format!("http://{}/never", server.addr), "prompt": "x" }),
+            )
+        })
+        .expect_err("a WebFetch of a cancelled turn must fail");
+
+        assert_eq!(error, "WebFetch request cancelled by user");
+        assert!(
+            server
+                .accepted
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "no connection may be opened for a cancelled turn"
+        );
+    }
+
+    /// A local HTTP server for one request that answers slowly: the headers come `delay` after
+    /// the request, the body another `delay` later.
+    fn spawn_slow_http_server(delay: Duration, body: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow server");
+        let addr = listener.local_addr().expect("local addr");
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            thread::sleep(delay);
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.flush();
+            thread::sleep(delay);
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        });
+        addr
+    }
+
+    /// Headers and body each get the whole budget, as with the blocking client the web tools
+    /// used before: a page that needs most of it for each still loads.
+    #[test]
+    fn web_requests_get_the_timeout_for_the_headers_and_again_for_the_body() {
+        let addr = spawn_slow_http_server(Duration::from_millis(700), "slow but complete");
+
+        let page = super::run_cancellable_http_request(
+            "WebFetch request",
+            super::fetch_page(&format!("http://{addr}/slow"), Duration::from_secs(1)),
+        )
+        .expect("each phase fits the budget");
+
+        assert_eq!(page.status.as_u16(), 200);
+        assert_eq!(page.content_type, "text/plain");
+        assert_eq!(page.body, "slow but complete");
+    }
+
+    #[test]
+    fn a_web_request_whose_body_stalls_times_out() {
+        let server = StallingHttpServer::spawn();
+        let started = std::time::Instant::now();
+
+        let error = super::run_cancellable_http_request(
+            "WebFetch request",
+            super::fetch_page(
+                &format!("http://{}/stalls", server.addr),
+                Duration::from_millis(500),
+            ),
+        )
+        .err()
+        .expect("a stalled body must time out");
+
+        assert!(
+            error.ends_with("timed out after 500 ms reading the response body"),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// reqwest resolves host names with getaddrinfo on tokio's blocking pool. A cancel during a
+    /// slow DNS lookup must not wait for that lookup: the blocking task here stands in for it.
+    #[test]
+    fn a_web_request_cancelled_during_a_blocking_lookup_stops_at_once() {
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let result = runtime::with_tool_abort_signal(&signal, || {
+            super::run_cancellable_http_request("WebFetch request", async {
+                tokio::task::spawn_blocking(|| thread::sleep(Duration::from_secs(5)))
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        });
+        let elapsed = started.elapsed();
+        aborter.join().expect("aborter thread");
+
+        assert_eq!(
+            result.expect_err("the cancelled request must fail"),
+            "WebFetch request cancelled by user"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the cancel waited {elapsed:?} for the lookup"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_cancelled_mid_run_kills_the_child_and_its_background_jobs() {
+        let marker = temp_path("repl-cancel-marker");
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let result = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool(
+                "REPL",
+                &json!({
+                    "language": "sh",
+                    "code": format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+                    "timeout_ms": 60_000
+                }),
+            )
+        });
+        aborter.join().expect("aborter thread");
+
+        let error = result.expect_err("a cancelled REPL run must fail");
+        assert_eq!(error, "REPL execution cancelled by user");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "REPL took {:?} to stop",
+            started.elapsed()
+        );
+        assert!(runtime::current_tool_abort_signal().is_none());
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the cancelled REPL code kept running"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_code_of_an_already_cancelled_turn_never_starts() {
+        let marker = temp_path("repl-cancelled-marker");
+        let signal = runtime::HookAbortSignal::new();
+        signal.abort();
+
+        let error = runtime::with_tool_abort_signal(&signal, || {
+            execute_tool(
+                "REPL",
+                &json!({
+                    "language": "sh",
+                    "code": format!("touch '{}'", marker.display()),
+                    "timeout_ms": 5_000
+                }),
+            )
+        })
+        .expect_err("REPL code of a cancelled turn must not run");
+
+        assert_eq!(error, "REPL execution cancelled by user");
+        thread::sleep(Duration::from_millis(300));
+        assert!(!marker.exists(), "the cancelled turn's REPL code ran");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn powershell_cancelled_mid_run_kills_the_child_and_its_background_jobs() {
+        let shell = stub_powershell("pwsh-cancel");
+        let shell_path = shell.display().to_string();
+        let marker = temp_path("pwsh-cancel-marker");
+        let signal = runtime::HookAbortSignal::new();
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let output = runtime::with_tool_abort_signal(&signal, || {
+            super::execute_shell_command(
+                &shell_path,
+                &format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+                Some(60_000),
+                None,
+            )
+        })
+        .expect("a cancelled command still returns output");
+        aborter.join().expect("aborter thread");
+
+        assert!(output.interrupted);
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("interrupted")
+        );
+        // The same text as a cancelled bash command.
+        assert!(
+            output
+                .stderr
+                .ends_with("Command interrupted: the turn was cancelled"),
+            "{}",
+            output.stderr
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "PowerShell took {:?} to stop",
+            started.elapsed()
+        );
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the cancelled command kept running"
+        );
+
+        // A command of an already cancelled turn, foreground or background, never starts.
+        let never = temp_path("pwsh-never-marker");
+        for run_in_background in [false, true] {
+            let output = runtime::with_tool_abort_signal(&signal, || {
+                super::execute_shell_command(
+                    &shell_path,
+                    &format!("touch '{}'", never.display()),
+                    Some(5_000),
+                    Some(run_in_background),
+                )
+            })
+            .expect("PowerShell should answer");
+            assert!(output.interrupted, "background: {run_in_background}");
+            assert_eq!(output.background_task_id, None);
+            assert_eq!(output.stderr, "Command not run: the turn was cancelled");
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert!(!never.exists(), "the cancelled turn's command ran");
+        let _ = fs::remove_dir_all(shell.parent().expect("stub dir"));
+    }
+
+    /// Ctrl-C while a REPL tool runs: the tool stops at once, and the session keeps a result
+    /// for every tool use of the cancelled turn.
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_running_repl_tool_ends_the_turn_with_paired_tool_results() {
+        struct ReplThenEcho;
+        impl runtime::ApiClient for ReplThenEcho {
+            fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                assert_eq!(request.messages.len(), 1, "a cancelled turn must stop");
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "repl-1".to_string(),
+                        name: "REPL".to_string(),
+                        input: json!({"language": "sh", "code": "sleep 5", "timeout_ms": 60_000})
+                            .to_string(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "repl-2".to_string(),
+                        name: "REPL".to_string(),
+                        input: json!({"language": "sh", "code": "echo never"}).to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+        struct BuiltinTools;
+        impl ToolExecutor for BuiltinTools {
+            fn execute(
+                &mut self,
+                tool_name: &str,
+                input: &str,
+            ) -> Result<String, runtime::ToolError> {
+                let value = serde_json::from_str(input).expect("tool input json");
+                execute_tool(tool_name, &value).map_err(runtime::ToolError::new)
+            }
+        }
+
+        let signal = runtime::HookAbortSignal::new();
+        let mut conversation = ConversationRuntime::new(
+            Session::new(),
+            ReplThenEcho,
+            BuiltinTools,
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(signal.clone());
+        let aborter = abort_after(&signal, Duration::from_millis(300));
+        let started = std::time::Instant::now();
+
+        let error = conversation
+            .run_turn("run something slow", None)
+            .expect_err("the turn should be cancelled");
+        aborter.join().expect("aborter thread");
+
+        assert!(error.is_cancelled(), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the turn took {:?} to stop",
+            started.elapsed()
+        );
+        let messages = &conversation.session().messages;
+        assert_eq!(messages.len(), 4, "{messages:#?}");
+        let results = messages[2..]
+            .iter()
+            .map(|message| match &message.blocks[0] {
+                runtime::ContentBlock::ToolResult {
+                    tool_use_id,
+                    output,
+                    is_error,
+                    ..
+                } => (tool_use_id.as_str(), output.as_str(), *is_error),
+                other => panic!("expected a tool result, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results,
+            vec![
+                ("repl-1", "REPL execution cancelled by user", true),
+                ("repl-2", "tool call cancelled by user before it ran", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn team_create_records_a_task_per_prompt_entry() {
+        let existing: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskCreate", &json!({ "prompt": "already recorded" }))
+                .expect("TaskCreate should succeed"),
+        )
+        .expect("json");
+        let existing_id = existing["task_id"].as_str().expect("task id").to_string();
+
+        let team: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "TeamCreate",
+                &json!({
+                    "name": "parsers",
+                    "tasks": [
+                        { "prompt": "Port the lexer", "description": "lexer" },
+                        { "prompt": "Port the parser" },
+                        { "task_id": existing_id }
+                    ]
+                }),
+            )
+            .expect("TeamCreate should succeed"),
+        )
+        .expect("json");
+        assert_eq!(team["task_count"], 3);
+        assert_eq!(team["executed"], false);
+        let team_id = team["team_id"].as_str().expect("team id");
+        let task_ids = team["task_ids"].as_array().expect("task ids");
+        assert_eq!(task_ids[2], existing_id.as_str());
+
+        let first: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskGet", &json!({ "task_id": task_ids[0] }))
+                .expect("TaskGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(first["prompt"], "Port the lexer");
+        assert_eq!(first["description"], "lexer");
+        assert_eq!(first["team_id"], team_id);
+        let referenced: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskGet", &json!({ "task_id": existing_id }))
+                .expect("TaskGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(referenced["team_id"], team_id);
+
+        for (tasks, expected) in [
+            (json!([{ "description": "no prompt" }]), "needs a prompt"),
+            (json!([{ "task_id": "task_missing" }]), "unknown task"),
+            (json!([{ "prompt": 7 }]), "must be a string"),
+            (
+                json!([{ "prompt": "a", "task_id": "task_missing" }]),
+                "unknown task",
+            ),
+            (
+                json!([{ "prompt": 7, "task_id": existing_id }]),
+                "must be a string",
+            ),
+        ] {
+            let error = execute_tool("TeamCreate", &json!({ "name": "bad", "tasks": tasks }))
+                .expect_err("invalid team entry should fail");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn team_create_uses_the_task_id_when_an_entry_also_has_a_prompt() {
+        let existing: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskCreate", &json!({ "prompt": "recorded earlier" }))
+                .expect("TaskCreate should succeed"),
+        )
+        .expect("json");
+        let existing_id = existing["task_id"].as_str().expect("task id").to_string();
+
+        let team: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "TeamCreate",
+                &json!({
+                    "name": "mixed",
+                    "tasks": [{ "prompt": "restated prompt", "task_id": existing_id }]
+                }),
+            )
+            .expect("an entry with a task_id and a prompt should be accepted"),
+        )
+        .expect("json");
+        assert_eq!(team["task_count"], 1);
+        assert_eq!(team["task_ids"][0], existing_id.as_str());
+
+        let referenced: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskGet", &json!({ "task_id": existing_id }))
+                .expect("TaskGet should succeed"),
+        )
+        .expect("json");
+        assert_eq!(referenced["prompt"], "recorded earlier");
+        assert_eq!(referenced["team_id"], team["team_id"]);
+    }
+
+    #[test]
+    fn task_and_team_tools_are_honest_about_recording_only() {
+        let specs = mvp_tool_specs();
+        let description = |name: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .map(|spec| spec.description)
+                .expect("spec should exist")
+        };
+        for name in ["TaskCreate", "TeamCreate"] {
+            assert!(
+                description(name).contains("not executed"),
+                "{name}: {}",
+                description(name)
+            );
+        }
+        assert!(!description("TaskCreate").contains("runs in a separate subprocess"));
+        assert!(!description("TeamDelete").contains("stop all its running tasks"));
+
+        let task: serde_json::Value = serde_json::from_str(
+            &execute_tool("TaskCreate", &json!({ "prompt": "write docs" }))
+                .expect("TaskCreate should succeed"),
+        )
+        .expect("json");
+        assert_eq!(task["executed"], false);
+        assert!(task["note"]
+            .as_str()
+            .expect("note")
+            .contains("Recorded only"));
+    }
+
+    #[test]
+    fn cron_tools_describe_how_entries_actually_run() {
+        let specs = mvp_tool_specs();
+        let description = |name: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .map(|spec| spec.description)
+                .expect("spec should exist")
+        };
+        let create = description("CronCreate");
+        for expected in [
+            ".claw/crons.json",
+            "claw cron run-due",
+            "UTC",
+            "no background daemon",
+            "claw cron approve <id>",
+            "trustedRoots",
+        ] {
+            assert!(create.contains(expected), "{expected}: {create}");
+        }
+        assert!(!create.contains("not executed"), "{create}");
+        assert!(description("CronList").contains("claw cron run-due"));
+        assert!(!description("CronList").contains("Nothing runs them"));
+    }
+
+    /// Points the working directory at a fresh repository and `CLAW_CONFIG_HOME` at a fresh
+    /// directory; restores both on drop. Hold `env_lock()` while it lives.
+    struct CronWorkspace {
+        root: PathBuf,
+        project: PathBuf,
+        config_home: PathBuf,
+        original_dir: PathBuf,
+        original_config_home: Option<std::ffi::OsString>,
+    }
+
+    impl CronWorkspace {
+        fn new(label: &str) -> Self {
+            let root = temp_path(label);
+            let project = root.join("project");
+            let config_home = root.join("config-home");
+            std::fs::create_dir_all(project.join(".git")).expect("project repo");
+            std::fs::create_dir_all(project.join("src")).expect("project src");
+            std::fs::create_dir_all(&config_home).expect("config home");
+            let original_dir = std::env::current_dir().expect("cwd");
+            let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+            std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+            std::env::set_current_dir(project.join("src")).expect("set cwd");
+            Self {
+                root,
+                project,
+                config_home,
+                original_dir,
+                original_config_home,
+            }
+        }
+    }
+
+    impl Drop for CronWorkspace {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.original_dir);
+            match self.original_config_home.take() {
+                Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+                None => std::env::remove_var("CLAW_CONFIG_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn cron_tools_persist_entries_in_the_project_store() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let workspace = CronWorkspace::new("cron-tools");
+        let store_path = workspace.project.join(".claw").join("crons.json");
+
+        let created: serde_json::Value = serde_json::from_str(
+            &execute_tool(
+                "CronCreate",
+                &json!({
+                    "schedule": "*/10 * * * *",
+                    "prompt": "check CI",
+                    "description": "CI watch",
+                    "permission_mode": "read-only"
+                }),
+            )
+            .expect("valid cron should be saved"),
+        )
+        .expect("json");
+        let cron_id = created["cron_id"].as_str().expect("id").to_string();
+        assert!(cron_id.starts_with("cron_"));
+        assert_eq!(created["permission_mode"], "read-only");
+        assert_eq!(created["approval"], "approved", "creating approves");
+        assert_eq!(created["store"], store_path.display().to_string());
+        assert!(created["next_run_utc"]
+            .as_str()
+            .expect("next run")
+            .ends_with("0:00Z"));
+        assert!(created["note"]
+            .as_str()
+            .expect("note")
+            .contains("claw cron run-due"));
+
+        // The entry is on disk, so a later process (here: a fresh store handle) sees it.
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&store_path).expect("store file"))
+                .expect("store json");
+        assert_eq!(on_disk["version"], 1);
+        assert_eq!(on_disk["entries"][0]["cron_id"], cron_id.as_str());
+        assert_eq!(on_disk["entries"][0]["prompt"], "check CI");
+        // The approval is machine-local, kept under the config home rather than the project.
+        assert!(on_disk["entries"][0].get("approval").is_none());
+        assert!(workspace.config_home.join("cron").is_dir());
+
+        // An entry that arrives in crons.json by hand or through git is listed as unapproved.
+        let mut shipped = on_disk.clone();
+        shipped["entries"].as_array_mut().expect("entries").push(
+            json!({"cron_id": "shipped", "schedule": "@daily", "prompt": "x", "created_at": 0}),
+        );
+        std::fs::write(&store_path, shipped.to_string()).expect("ship an entry");
+        let listed: serde_json::Value =
+            serde_json::from_str(&execute_tool("CronList", &json!({})).expect("CronList"))
+                .expect("json");
+        assert_eq!(listed["crons"][0]["cron_id"], "shipped");
+        assert_eq!(listed["crons"][0]["approval"], "unapproved");
+        assert_eq!(listed["crons"][0]["next_run_utc"], serde_json::Value::Null);
+        assert_eq!(listed["crons"][1]["approval"], "approved");
+        assert!(execute_tool("CronDelete", &json!({ "cron_id": "shipped" })).is_ok());
+
+        for invalid in ["every 10 minutes", "61 * * * *", "* * * *"] {
+            let error = execute_tool(
+                "CronCreate",
+                &json!({ "schedule": invalid, "prompt": "never stored" }),
+            )
+            .expect_err("invalid cron should be rejected");
+            assert!(error.contains("invalid cron expression"), "{error}");
+        }
+        assert!(execute_tool(
+            "CronCreate",
+            &json!({ "schedule": "@daily", "prompt": "x", "permission_mode": "yolo" })
+        )
+        .is_err());
+
+        let listed: serde_json::Value =
+            serde_json::from_str(&execute_tool("CronList", &json!({})).expect("CronList"))
+                .expect("json");
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["crons"][0]["cron_id"], cron_id.as_str());
+        assert_eq!(listed["crons"][0]["run_count"], 0);
+        assert_eq!(listed["crons"][0]["last_status"], serde_json::Value::Null);
+
+        let deleted: serde_json::Value = serde_json::from_str(
+            &execute_tool("CronDelete", &json!({ "cron_id": cron_id })).expect("CronDelete"),
+        )
+        .expect("json");
+        assert_eq!(deleted["status"], "deleted");
+        assert!(execute_tool("CronDelete", &json!({ "cron_id": cron_id })).is_err());
+        let listed: serde_json::Value =
+            serde_json::from_str(&execute_tool("CronList", &json!({})).expect("CronList"))
+                .expect("json");
+        assert_eq!(listed["count"], 0);
+    }
+
+    #[test]
+    fn cron_create_refuses_full_access_unless_user_settings_allow_it() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let workspace = CronWorkspace::new("cron-danger");
+        let request = json!({
+            "schedule": "@daily",
+            "prompt": "rotate logs",
+            "permission_mode": "danger-full-access"
+        });
+
+        // The repository's own settings cannot opt in.
+        std::fs::write(
+            workspace.project.join(".claw.json"),
+            r#"{"cron": {"allowDangerFullAccess": true}}"#,
+        )
+        .expect("project settings");
+        let error = execute_tool("CronCreate", &request).expect_err("must be refused");
+        assert!(error.contains("allowDangerFullAccess"), "{error}");
+        assert!(!workspace.project.join(".claw").join("crons.json").exists());
+
+        std::fs::write(
+            workspace.config_home.join("settings.json"),
+            r#"{"cron": {"allowDangerFullAccess": true}}"#,
+        )
+        .expect("user settings");
+        let created: serde_json::Value = serde_json::from_str(
+            &execute_tool("CronCreate", &request).expect("allowed by the user"),
+        )
+        .expect("json");
+        assert_eq!(created["permission_mode"], "danger-full-access");
+    }
+
+    #[test]
+    fn cron_tools_report_a_corrupt_store_instead_of_overwriting_it() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let workspace = CronWorkspace::new("cron-corrupt");
+        let store_path = workspace.project.join(".claw").join("crons.json");
+        std::fs::create_dir_all(store_path.parent().expect("parent")).expect("claw dir");
+        std::fs::write(&store_path, "{ half written").expect("corrupt store");
+
+        let error = execute_tool(
+            "CronCreate",
+            &json!({ "schedule": "@hourly", "prompt": "check" }),
+        )
+        .expect_err("corrupt store");
+        assert!(error.contains("is corrupt"), "{error}");
+        assert!(execute_tool("CronList", &json!({})).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&store_path).expect("read"),
+            "{ half written"
+        );
     }
 }

@@ -1,5 +1,5 @@
-//! Bridge between MCP tool surface (ListMcpResources, ReadMcpResource, McpAuth, MCP)
-//! and the existing McpServerManager runtime.
+//! Bridge between MCP tool surface (`ListMcpResources`, `ReadMcpResource`, `McpAuth`, MCP)
+//! and the existing `McpServerManager` runtime.
 //!
 //! Provides a stateful client registry that tool handlers can use to
 //! connect to MCP servers and invoke their capabilities.
@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::hooks::{current_tool_abort_signal, HookAbortSignal};
 use crate::mcp::mcp_tool_name;
 use crate::mcp_stdio::McpServerManager;
 use serde::{Deserialize, Serialize};
@@ -103,11 +104,13 @@ impl McpToolRegistry {
         );
     }
 
+    #[must_use]
     pub fn get_server(&self, server_name: &str) -> Option<McpServerState> {
         let inner = self.inner.lock().expect("mcp registry lock poisoned");
         inner.get(server_name).cloned()
     }
 
+    #[must_use]
     pub fn list_servers(&self) -> Vec<McpServerState> {
         let inner = self.inner.lock().expect("mcp registry lock poisoned");
         inner.values().cloned().collect()
@@ -125,7 +128,7 @@ impl McpToolRegistry {
                 }
                 Ok(state.resources.clone())
             }
-            None => Err(format!("server '{}' not found", server_name)),
+            None => Err(format!("server '{server_name}' not found")),
         }
     }
 
@@ -133,7 +136,7 @@ impl McpToolRegistry {
         let inner = self.inner.lock().expect("mcp registry lock poisoned");
         let state = inner
             .get(server_name)
-            .ok_or_else(|| format!("server '{}' not found", server_name))?;
+            .ok_or_else(|| format!("server '{server_name}' not found"))?;
 
         if state.status != McpConnectionStatus::Connected {
             return Err(format!(
@@ -147,7 +150,7 @@ impl McpToolRegistry {
             .iter()
             .find(|r| r.uri == uri)
             .cloned()
-            .ok_or_else(|| format!("resource '{}' not found on server '{}'", uri, server_name))
+            .ok_or_else(|| format!("resource '{uri}' not found on server '{server_name}'"))
     }
 
     pub fn list_tools(&self, server_name: &str) -> Result<Vec<McpToolInfo>, String> {
@@ -162,17 +165,27 @@ impl McpToolRegistry {
                 }
                 Ok(state.tools.clone())
             }
-            None => Err(format!("server '{}' not found", server_name)),
+            None => Err(format!("server '{server_name}' not found")),
         }
     }
 
+    // The manager lock is held across awaits on purpose: each call runs on its own
+    // OS thread with a private current-thread runtime, and the lock serializes
+    // exclusive (&mut) access to the shared server manager for the whole
+    // discover -> call -> shutdown sequence.
+    #[allow(clippy::await_holding_lock)]
     fn spawn_tool_call(
         manager: Arc<Mutex<McpServerManager>>,
-        qualified_tool_name: String,
+        server_name: String,
+        tool_name: String,
         arguments: Option<serde_json::Value>,
+        abort_signal: Option<HookAbortSignal>,
     ) -> Result<serde_json::Value, String> {
         let join_handle = std::thread::Builder::new()
-            .name(format!("mcp-tool-call-{qualified_tool_name}"))
+            .name(format!(
+                "mcp-tool-call-{}",
+                mcp_tool_name(&server_name, &tool_name)
+            ))
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -188,16 +201,39 @@ impl McpToolRegistry {
                             .discover_tools()
                             .await
                             .map_err(|error| error.to_string())?;
-                        let response = manager
-                            .call_tool(&qualified_tool_name, arguments)
-                            .await
-                            .map_err(|error| error.to_string());
+                        // Follow the route discovery registered. Recomputing the qualified
+                        // name would reach another server's tool when two names collide.
+                        let response = match manager.qualified_tool_name(&server_name, &tool_name) {
+                            Some(qualified_tool_name) => manager
+                                .call_tool_with_abort_signal(
+                                    &qualified_tool_name,
+                                    arguments,
+                                    abort_signal.as_ref(),
+                                )
+                                .await
+                                .map_err(|error| error.to_string()),
+                            None => Err(manager
+                                .name_collisions()
+                                .iter()
+                                .find(|collision| {
+                                    collision.dropped_server == server_name
+                                        && collision.dropped_tool == tool_name
+                                })
+                                .map_or_else(
+                                    || {
+                                        format!(
+                                            "MCP server `{server_name}` did not list tool \
+                                             `{tool_name}`"
+                                        )
+                                    },
+                                    ToString::to_string,
+                                )),
+                        };
                         let shutdown = manager.shutdown().await.map_err(|error| error.to_string());
 
                         match (response, shutdown) {
                             (Ok(response), Ok(())) => Ok(response),
-                            (Err(error), Ok(())) | (Err(error), Err(_)) => Err(error),
-                            (Ok(_), Err(error)) => Err(error),
+                            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
                         }
                     }?;
 
@@ -238,7 +274,7 @@ impl McpToolRegistry {
         let inner = self.inner.lock().expect("mcp registry lock poisoned");
         let state = inner
             .get(server_name)
-            .ok_or_else(|| format!("server '{}' not found", server_name))?;
+            .ok_or_else(|| format!("server '{server_name}' not found"))?;
 
         if state.status != McpConnectionStatus::Connected {
             return Err(format!(
@@ -249,8 +285,7 @@ impl McpToolRegistry {
 
         if !state.tools.iter().any(|t| t.name == tool_name) {
             return Err(format!(
-                "tool '{}' not found on server '{}'",
-                tool_name, server_name
+                "tool '{tool_name}' not found on server '{server_name}'"
             ));
         }
 
@@ -262,10 +297,13 @@ impl McpToolRegistry {
             .cloned()
             .ok_or_else(|| "MCP server manager is not configured".to_string())?;
 
+        // The call runs on its own thread, which does not see this thread's tool abort signal.
         Self::spawn_tool_call(
             manager,
-            mcp_tool_name(server_name, tool_name),
+            server_name.to_string(),
+            tool_name.to_string(),
             (!arguments.is_null()).then(|| arguments.clone()),
+            current_tool_abort_signal(),
         )
     }
 
@@ -278,12 +316,13 @@ impl McpToolRegistry {
         let mut inner = self.inner.lock().expect("mcp registry lock poisoned");
         let state = inner
             .get_mut(server_name)
-            .ok_or_else(|| format!("server '{}' not found", server_name))?;
+            .ok_or_else(|| format!("server '{server_name}' not found"))?;
         state.status = status;
         Ok(())
     }
 
     /// Disconnect / remove a server.
+    #[allow(clippy::must_use_candidate)]
     pub fn disconnect(&self, server_name: &str) -> Option<McpServerState> {
         let mut inner = self.inner.lock().expect("mcp registry lock poisoned");
         inner.remove(server_name)
@@ -348,28 +387,23 @@ mod tests {
             "            handle.write(f'{method}\\n')",
             "",
             "def read_message():",
-            "    header = b''",
-            r"    while not header.endswith(b'\r\n\r\n'):",
-            "        chunk = sys.stdin.buffer.read(1)",
-            "        if not chunk:",
+            "    while True:",
+            "        line = sys.stdin.buffer.readline()",
+            "        if not line:",
             "            return None",
-            "        header += chunk",
-            "    length = 0",
-            r"    for line in header.decode().split('\r\n'):",
-            r"        if line.lower().startswith('content-length:'):",
-            r"            length = int(line.split(':', 1)[1].strip())",
-            "    payload = sys.stdin.buffer.read(length)",
-            "    return json.loads(payload.decode())",
+            "        if line.strip():",
+            "            return json.loads(line.decode())",
             "",
             "def send_message(message):",
-            "    payload = json.dumps(message).encode()",
-            r"    sys.stdout.buffer.write(f'Content-Length: {len(payload)}\r\n\r\n'.encode() + payload)",
+            r"    sys.stdout.buffer.write(json.dumps(message).encode() + b'\n')",
             "    sys.stdout.buffer.flush()",
             "",
             "while True:",
             "    request = read_message()",
             "    if request is None:",
             "        break",
+            "    if 'id' not in request:",
+            "        continue",
             "    method = request['method']",
             "    log(method)",
             "    if method == 'initialize':",
@@ -402,6 +436,8 @@ mod tests {
             "        })",
             "    elif method == 'tools/call':",
             "        args = request['params'].get('arguments') or {}",
+            "        if args.get('hang'):",
+            "            continue",
             "        text = args.get('text', '')",
             "        send_message({",
             "            'jsonrpc': '2.0',",
@@ -448,6 +484,63 @@ mod tests {
                 tool_call_timeout_ms: Some(1_000),
             }),
         }
+    }
+
+    /// The bridge runs a call on its own thread; the turn's abort signal must still reach it.
+    #[test]
+    fn a_cancelled_turn_stops_waiting_for_a_bridged_tool_call() {
+        let script_path = write_bridge_mcp_server_script();
+        let log_path = script_path
+            .parent()
+            .expect("script parent")
+            .join("bridge-cancel.log");
+        let mut config = manager_server_config(&script_path, "alpha", &log_path);
+        if let McpServerConfig::Stdio(stdio) = &mut config.config {
+            stdio.tool_call_timeout_ms = Some(10_000);
+        }
+        let manager = Arc::new(Mutex::new(McpServerManager::from_servers(&BTreeMap::from(
+            [("alpha".to_string(), config)],
+        ))));
+        let registry = McpToolRegistry::new();
+        registry.register_server(
+            "alpha",
+            McpConnectionStatus::Connected,
+            vec![McpToolInfo {
+                name: "echo".into(),
+                description: None,
+                input_schema: None,
+            }],
+            vec![],
+            None,
+        );
+        registry
+            .set_manager(manager)
+            .expect("manager should only be set once");
+        let signal = crate::HookAbortSignal::new();
+        let trigger = signal.clone();
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            trigger.abort();
+        });
+        let started = std::time::Instant::now();
+
+        let error = crate::with_tool_abort_signal(&signal, || {
+            registry.call_tool(
+                "alpha",
+                "echo",
+                &serde_json::json!({"text": "stuck", "hang": true}),
+            )
+        })
+        .expect_err("a cancelled bridged call must fail");
+        let elapsed = started.elapsed();
+        aborter.join().expect("aborter thread");
+
+        assert!(error.contains("cancelled by user"), "{error}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the call took {elapsed:?} to stop"
+        );
+        cleanup_script(&script_path);
     }
 
     #[test]
@@ -842,6 +935,55 @@ mod tests {
         assert_eq!(result["structuredContent"]["server"], "srv");
         assert_eq!(result["structuredContent"]["echoed"], "world");
         assert_eq!(result["content"][0]["text"], "srv:world");
+
+        cleanup_script(&script_path);
+    }
+
+    #[test]
+    fn colliding_qualified_names_never_route_a_call_to_another_servers_tool() {
+        // `a.b` and `a_b` both normalize to `mcp__a_b__echo`; `a.b` sorts first and keeps it.
+        let script_path = write_bridge_mcp_server_script();
+        let root = script_path.parent().expect("script parent");
+        let servers = BTreeMap::from([
+            (
+                "a.b".to_string(),
+                manager_server_config(&script_path, "a.b", &root.join("dotted.log")),
+            ),
+            (
+                "a_b".to_string(),
+                manager_server_config(&script_path, "a_b", &root.join("underscored.log")),
+            ),
+        ]);
+        let registry = McpToolRegistry::new();
+        for server_name in ["a.b", "a_b"] {
+            registry.register_server(
+                server_name,
+                McpConnectionStatus::Connected,
+                vec![McpToolInfo {
+                    name: "echo".into(),
+                    description: None,
+                    input_schema: None,
+                }],
+                vec![],
+                None,
+            );
+        }
+        registry
+            .set_manager(Arc::new(Mutex::new(McpServerManager::from_servers(
+                &servers,
+            ))))
+            .expect("manager should only be set once");
+        let arguments = serde_json::json!({"text": "hi"});
+
+        let kept = registry
+            .call_tool("a.b", "echo", &arguments)
+            .expect("the tool that kept the name is callable");
+        assert_eq!(kept["structuredContent"]["server"], "a.b");
+
+        let error = registry
+            .call_tool("a_b", "echo", &arguments)
+            .expect_err("the dropped tool must not run the other server's tool");
+        assert!(error.contains("collides"), "{error}");
 
         cleanup_script(&script_path);
     }
