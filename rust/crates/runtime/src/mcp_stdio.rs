@@ -3039,6 +3039,7 @@ mod tests {
     /// helper process and stops reading), `echo` answers. It logs its pid, every request with
     /// its id, and every `notifications/cancelled`. With `MCP_ANSWER_AFTER_CANCEL=1` it answers
     /// a cancelled `hang` call anyway, as a server whose answer raced the cancellation would.
+    /// While a file `stall-initialize` exists next to its log, it never answers `initialize`.
     fn write_cancellable_mcp_server_script() -> PathBuf {
         let root = temp_dir();
         fs::create_dir_all(&root).expect("temp dir");
@@ -3049,6 +3050,7 @@ mod tests {
             "",
             "LOG_PATH = os.environ['MCP_LOG_PATH']",
             "ANSWER_AFTER_CANCEL = os.environ.get('MCP_ANSWER_AFTER_CANCEL') == '1'",
+            "STALL_MARKER = os.path.join(os.path.dirname(LOG_PATH), 'stall-initialize')",
             "",
             "def log(entry):",
             "    with open(LOG_PATH, 'a', encoding='utf-8') as handle:",
@@ -3083,6 +3085,8 @@ mod tests {
             "    request_id = message['id']",
             "    if method == 'initialize':",
             "        log('initialize')",
+            "        if os.path.exists(STALL_MARKER):",
+            "            continue",
             "        send({'jsonrpc': '2.0', 'id': request_id, 'result': {",
             "            'protocolVersion': message['params']['protocolVersion'],",
             "            'capabilities': {'tools': {}},",
@@ -3186,6 +3190,10 @@ mod tests {
     }
 
     fn assert_cancelled_tool_call(error: &McpServerManagerError) {
+        assert_cancelled(error, "tools/call");
+    }
+
+    fn assert_cancelled(error: &McpServerManagerError, expected_method: &str) {
         assert!(
             error.is_cancelled(),
             "expected a cancellation, got {error:?}"
@@ -3196,11 +3204,97 @@ mod tests {
                 method,
             } => {
                 assert_eq!(server_name, "cancellable");
-                assert_eq!(*method, "tools/call");
+                assert_eq!(*method, expected_method);
             }
             other => panic!("expected a cancellation, got {other:?}"),
         }
         assert!(error.to_string().contains("cancelled by user"), "{error}");
+    }
+
+    /// Starting a server can take seconds (`npx` fetching a package). A Ctrl-C while the call
+    /// waits for the server's `initialize` stops the wait, and the half-started server is
+    /// stopped rather than kept: the next call starts it afresh.
+    #[test]
+    fn cancelling_a_call_while_its_server_starts_stops_the_start_and_resets_the_server() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let script_path = write_cancellable_mcp_server_script();
+            let root = script_path.parent().expect("script parent").to_path_buf();
+            let log_path = root.join("log");
+            let mut manager = cancellable_server_manager(&script_path, &log_path, false);
+            manager.discover_tools().await.expect("discover tools");
+            // The server goes away; its next start stalls in `initialize`.
+            let stall_marker = root.join("stall-initialize");
+            fs::write(&stall_marker, "").expect("stall marker");
+            manager.reset_server("cancellable").await.expect("reset");
+            let signal = crate::HookAbortSignal::new();
+            let aborter = abort_after(&signal, Duration::from_millis(300));
+            let started = std::time::Instant::now();
+
+            let error = manager
+                .call_tool_with_abort_signal(
+                    &mcp_tool_name("cancellable", "echo"),
+                    Some(json!({"text": "never"})),
+                    Some(&signal),
+                )
+                .await
+                .expect_err("a call cancelled while its server starts must fail");
+            let elapsed = started.elapsed();
+            aborter.join().expect("aborter thread");
+
+            assert_cancelled(&error, "initialize");
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "the call took {elapsed:?} to stop"
+            );
+            let lines = read_log_lines(&log_path);
+            let starts = logged_values(&lines, "start:");
+            assert_eq!(starts.len(), 2, "{lines:?}");
+            assert_eq!(
+                lines.iter().filter(|line| *line == "initialize").count(),
+                2,
+                "{lines:?}"
+            );
+            assert!(logged_values(&lines, "tools/call:").is_empty(), "{lines:?}");
+            assert!(
+                manager.servers["cancellable"].process.is_none(),
+                "the half-started server must not be kept"
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let half_started = starts[1].to_string();
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while process_is_running(&half_started) && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(
+                    !process_is_running(&half_started),
+                    "the half-started server kept running"
+                );
+            }
+
+            // Once starting works again, the next call starts the server afresh.
+            fs::remove_file(&stall_marker).expect("remove stall marker");
+            let response = manager
+                .call_tool(
+                    &mcp_tool_name("cancellable", "echo"),
+                    Some(json!({"text": "after"})),
+                )
+                .await
+                .expect("the server starts again");
+            assert!(
+                format!("{response:?}").contains("echo:after"),
+                "{response:?}"
+            );
+            let lines = read_log_lines(&log_path);
+            assert_eq!(logged_values(&lines, "start:").len(), 3, "{lines:?}");
+
+            manager.shutdown().await.expect("shutdown");
+            cleanup_script(&script_path);
+        });
     }
 
     #[test]
