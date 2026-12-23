@@ -189,6 +189,26 @@ Tab completion now expands not just slash command names, but also common workflo
 | `/session [id]` | Resume a previous session |
 | `/version` | Show version |
 
+## Cancelling a Turn (Ctrl-C)
+
+Ctrl-C while a turn runs cancels it; a second Ctrl-C quits (exit code 130). A running tool stops
+at once instead of at the next tool boundary:
+
+- `bash`, `REPL` and `PowerShell` kill the command's whole process group, so background jobs it
+  started stop too.
+- `WebFetch` and `WebSearch` abort the HTTP request (the connection is closed).
+- MCP tool calls stop waiting for the server. Claw sends the server the MCP
+  `notifications/cancelled` notification with the request id, then a `ping`: a server that
+  answers within a second keeps running for the next call (an answer it still sends for the
+  cancelled call is ignored); a server that does not, for example because it is still busy with
+  the call, is restarted, together with every process it started. MCP servers run in their own
+  process group, so the terminal's Ctrl-C does not kill them.
+
+The interrupted tool returns a `cancelled by user` result, tool calls of the turn that had not
+started are answered `tool call cancelled by user before it ran`, and nothing is started once the
+turn is cancelled. Every tool use in the saved session keeps its result, so the session can be
+resumed.
+
 ## Workspace Layout
 
 ```
