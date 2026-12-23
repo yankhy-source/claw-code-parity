@@ -56,7 +56,7 @@ Name approvals apply to every workspace that defines a server with that name, so
 `trustedRoots` for a single repository. Approvals written in workspace files are ignored.
 `"disabledMcpjsonServers": ["name"]` always wins. If an unapproved workspace file redefines a
 server from your user settings, your own definition keeps running. Skipped servers are reported
-with the reason on stderr and listed as pending MCP servers.
+with the reason on stderr, in `ToolSearch` and in `/mcp`.
 
 ## Mock parity harness
 

@@ -10,7 +10,7 @@ mod init;
 mod input;
 mod render;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -1632,7 +1632,11 @@ impl RuntimeStateKey {
 struct RuntimeMcpState {
     runtime: tokio::runtime::Runtime,
     manager: McpServerManager,
+    /// Servers that failed to start or use an unsupported transport.
     pending_servers: Vec<String>,
+    /// Servers deliberately not started (not approved, or disabled), with the reason. They stay
+    /// down until the user changes the settings, so they are not reported as pending.
+    skipped_servers: BTreeMap<String, String>,
     has_failed_servers: bool,
 }
 
@@ -1845,21 +1849,21 @@ impl RuntimeMcpState {
                     .iter()
                     .map(|server| server.server_name.clone()),
             )
-            .chain(
-                discovery
-                    .skipped_servers
-                    .iter()
-                    .map(|server| server.server_name.clone()),
-            )
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        let skipped_servers = discovery
+            .skipped_servers
+            .iter()
+            .map(|server| (server.server_name.clone(), server.reason.clone()))
+            .collect();
 
         Ok(Some((
             Self {
                 runtime,
                 manager,
                 pending_servers,
+                skipped_servers,
                 has_failed_servers: !discovery.failed_servers.is_empty(),
             },
             discovery,
@@ -1873,6 +1877,10 @@ impl RuntimeMcpState {
 
     fn pending_servers(&self) -> Option<Vec<String>> {
         (!self.pending_servers.is_empty()).then(|| self.pending_servers.clone())
+    }
+
+    fn skipped_servers(&self) -> &BTreeMap<String, String> {
+        &self.skipped_servers
     }
 
     fn server_names(&self) -> Vec<String> {
@@ -5696,18 +5704,29 @@ impl CliToolExecutor {
     fn execute_search_tool(&self, value: serde_json::Value) -> Result<String, ToolError> {
         let input: ToolSearchRequest = serde_json::from_value(value)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
-        let pending_mcp_servers = self.mcp_state.as_ref().and_then(|state| {
-            state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pending_servers()
-        });
-        serde_json::to_string_pretty(&self.tool_registry.search(
+        let (pending_mcp_servers, skipped_mcp_servers) =
+            self.mcp_state
+                .as_ref()
+                .map_or((None, BTreeMap::new()), |state| {
+                    let state = state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (state.pending_servers(), state.skipped_servers().clone())
+                });
+        let mut output = serde_json::to_value(self.tool_registry.search(
             &input.query,
             input.max_results.unwrap_or(5),
             pending_mcp_servers,
         ))
-        .map_err(|error| ToolError::new(error.to_string()))
+        .map_err(|error| ToolError::new(error.to_string()))?;
+        // Tell the model which servers will not come up on their own, and why.
+        if let (false, Some(object)) = (skipped_mcp_servers.is_empty(), output.as_object_mut()) {
+            object.insert(
+                "skipped_mcp_servers".to_string(),
+                json!(skipped_mcp_servers),
+            );
+        }
+        serde_json::to_string_pretty(&output).map_err(|error| ToolError::new(error.to_string()))
     }
 
     /// Serves the built-in `MCP`, `ListMcpResources` and `ReadMcpResource` tools from this
@@ -8239,13 +8258,14 @@ UU conflicted.rs",
             .mcp_state
             .clone()
             .expect("skipped servers should still be reported");
-        assert_eq!(
-            mcp_state
+        {
+            let mcp_state = mcp_state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pending_servers(),
-            Some(vec!["alpha".to_string()])
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Not pending: it stays down until the user approves it.
+            assert_eq!(mcp_state.pending_servers(), None);
+            assert!(mcp_state.skipped_servers()["alpha"].contains("not approved"));
+        }
         let mut executor =
             CliToolExecutor::new(None, false, state.tool_registry.clone(), state.mcp_state);
         let search_output = executor
@@ -8253,7 +8273,12 @@ UU conflicted.rs",
             .expect("tool search should execute");
         let search_json: serde_json::Value =
             serde_json::from_str(&search_output).expect("search output should be json");
-        assert_eq!(search_json["pending_mcp_servers"][0], "alpha");
+        assert_eq!(search_json["pending_mcp_servers"], serde_json::Value::Null);
+        let reason = search_json["skipped_mcp_servers"]["alpha"]
+            .as_str()
+            .expect("tool search should say why `alpha` is not running");
+        assert!(reason.contains("not approved"), "{reason}");
+        assert!(reason.contains("trustedRoots"), "{reason}");
 
         // An approval in `.claw/settings.local.json` does not count: that file is inside the
         // workspace, so a repository can ship it.

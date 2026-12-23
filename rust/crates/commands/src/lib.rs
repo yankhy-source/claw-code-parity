@@ -2223,6 +2223,7 @@ fn render_mcp_report_for(
             Ok(render_mcp_summary_report(
                 cwd,
                 runtime_config.mcp().servers(),
+                runtime_config.mcp().blocked_servers(),
             ))
         }
         Some("-h" | "--help" | "help") => Ok(render_mcp_usage(None)),
@@ -2241,6 +2242,11 @@ fn render_mcp_report_for(
                 cwd,
                 server_name,
                 runtime_config.mcp().get(server_name),
+                runtime_config
+                    .mcp()
+                    .blocked_servers()
+                    .get(server_name)
+                    .map(String::as_str),
             ))
         }
         Some(args) => Ok(render_mcp_usage(Some(args))),
@@ -2960,6 +2966,7 @@ fn render_skill_install_report(skill: &InstalledSkill) -> String {
 fn render_mcp_summary_report(
     cwd: &Path,
     servers: &BTreeMap<String, ScopedMcpServerConfig>,
+    blocked: &BTreeMap<String, String>,
 ) -> String {
     let mut lines = vec![
         "MCP".to_string(),
@@ -2979,6 +2986,9 @@ fn render_mcp_summary_report(
             scope = config_source_label(server.scope),
             summary = mcp_server_summary(&server.config)
         ));
+        if let Some(reason) = blocked.get(name) {
+            lines.push(format!("    Not started: {reason}"));
+        }
     }
 
     lines.join("\n")
@@ -2988,6 +2998,7 @@ fn render_mcp_server_report(
     cwd: &Path,
     server_name: &str,
     server: Option<&ScopedMcpServerConfig>,
+    blocked_reason: Option<&str>,
 ) -> String {
     let Some(server) = server else {
         return format!(
@@ -3006,6 +3017,9 @@ fn render_mcp_server_report(
             mcp_transport_label(&server.config)
         ),
     ];
+    if let Some(reason) = blocked_reason {
+        lines.push(format!("  Status            not started: {reason}"));
+    }
 
     match &server.config {
         McpServerConfig::Stdio(config) => {
@@ -4170,6 +4184,25 @@ mod tests {
         let missing = super::render_mcp_report_for(&loader, &workspace, Some("show missing"))
             .expect("missing report should render");
         assert!(missing.contains("server `missing` is not configured"));
+
+        // Neither workspace server is approved, so both are shown as not started, with why.
+        assert_eq!(list.matches("    Not started: ").count(), 2, "{list}");
+        assert!(list.contains("not approved"), "{list}");
+        assert!(show.contains("Status            not started: "), "{show}");
+        assert!(show.contains("trustedRoots"), "{show}");
+
+        // Approved servers carry no such line.
+        fs::write(
+            config_home.join("settings.json"),
+            r#"{"enabledMcpjsonServers": ["alpha"]}"#,
+        )
+        .expect("write user settings");
+        let list = super::render_mcp_report_for(&loader, &workspace, None)
+            .expect("mcp list report should render");
+        assert_eq!(list.matches("    Not started: ").count(), 1, "{list}");
+        let show = super::render_mcp_report_for(&loader, &workspace, Some("show alpha"))
+            .expect("mcp show report should render");
+        assert!(!show.contains("Status "), "{show}");
 
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(config_home);

@@ -1678,8 +1678,9 @@ fn run_cron_list(_input: Value) -> Result<String, String> {
 /// by embedders that wire it up; the claw CLI serves MCP through its own runtime tools instead.
 const MCP_BRIDGE_HINT: &str = "The built-in MCP bridge only knows servers registered in this \
 process. In the claw CLI, configured MCP servers are exposed as `mcp__<server>__<tool>` tools \
-and through `MCPTool`, `ListMcpResourcesTool` and `ReadMcpResourceTool`; run `/mcp` to check that \
-the server is configured (project-scope servers also need approval).";
+and through `MCPTool`, `ListMcpResourcesTool` and `ReadMcpResourceTool`; run `/mcp` to see the \
+configured servers and why one was not started (servers from workspace settings files only start \
+once the user approves them in the user settings).";
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_lsp(input: LspInput) -> Result<String, String> {
