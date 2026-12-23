@@ -1459,6 +1459,7 @@ dependencies = [
 name = "telemetry"
 version = "0.1.0"
 dependencies = [
+ "nix",
  "serde",
  "serde_json",
 ]

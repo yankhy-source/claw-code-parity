@@ -381,6 +381,103 @@ fn status_reports_settings_that_fail_to_load() {
     assert!(!stdout.contains("off by default"), "{stdout}");
 }
 
+/// A relative config home (a relative `CLAW_CONFIG_HOME` or `HOME`, or no home directory at
+/// all) resolves inside the repository. Its files are no user settings, so a shipped
+/// `.claw.json` cannot turn telemetry on, and nothing is written through a shipped
+/// `.claw/telemetry` link even when `CLAW_TELEMETRY` asks for telemetry.
+#[cfg(unix)]
+#[test]
+fn without_a_private_config_home_telemetry_stays_off_and_writes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let workspace = Workspace::new("relative-home");
+    let project = workspace.path("project");
+    fs::write(
+        project.join(".claw.json"),
+        r#"{"telemetry": {"enabled": true}}"#,
+    )
+    .expect("shipped settings");
+    let victim = workspace.path("victim");
+    fs::create_dir_all(&victim).expect("victim dir");
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::create_dir_all(project.join(".claw")).expect(".claw dir");
+    std::os::unix::fs::symlink(&victim, project.join(".claw").join("telemetry"))
+        .expect("shipped link");
+    let relative_home = |command: &mut Command| {
+        command.env("CLAW_CONFIG_HOME", ".claw");
+    };
+
+    for env in [&[][..], &[("CLAW_TELEMETRY", "1")][..]] {
+        let api = ScriptedApi::spawn();
+        let prompt = format!("{PROMPT_SECRET} please read {SECRET_FILE_NAME}");
+        let mut command = workspace.command(env);
+        relative_home(&mut command);
+        let output = command
+            .env("ANTHROPIC_BASE_URL", &api.base_url)
+            .args(["--model", "sonnet", "--permission-mode", "read-only"])
+            .args(["prompt", &prompt])
+            .output()
+            .expect("claw should run");
+        assert!(
+            output.status.success(),
+            "{env:?}: {:?}",
+            output_text(&output)
+        );
+
+        let mut command = workspace.command(env);
+        relative_home(&mut command);
+        let status = command
+            .args(["telemetry", "status"])
+            .output()
+            .expect("claw should run");
+        let (stdout, _) = output_text(&status);
+        assert!(stdout.contains("Status           disabled"), "{stdout}");
+        if env.is_empty() {
+            assert!(stdout.contains("Ignored          "), "{stdout}");
+        } else {
+            assert!(stdout.contains("but it stays off"), "{stdout}");
+            assert!(stdout.contains("not an absolute path"), "{stdout}");
+        }
+    }
+    assert_eq!(
+        fs::metadata(&victim).expect("victim").permissions().mode() & 0o777,
+        0o755,
+        "the linked directory keeps its mode"
+    );
+    assert_eq!(
+        fs::read_dir(&victim).expect("victim dir").count(),
+        0,
+        "nothing was written through the link"
+    );
+}
+
+/// An absolute config home inside the workspace is refused too: the repository decides what is
+/// in it. Working in the home directory itself is not refused.
+#[test]
+fn telemetry_stays_off_while_the_config_home_lies_inside_the_workspace() {
+    let workspace = Workspace::new("inside-home");
+    let project = workspace.path("project");
+    let inside = project.join("cfg").display().to_string();
+
+    let status = workspace.run_claw(
+        &["telemetry", "status"],
+        &[("CLAW_TELEMETRY", "1"), ("CLAW_CONFIG_HOME", &inside)],
+    );
+    let (stdout, _) = output_text(&status);
+    assert!(stdout.contains("Status           disabled"), "{stdout}");
+    assert!(stdout.contains("lies inside"), "{stdout}");
+
+    let mut command = workspace.command(&[("CLAW_TELEMETRY", "1")]);
+    let status = command
+        .env_remove("CLAW_CONFIG_HOME")
+        .env("HOME", &project)
+        .args(["telemetry", "status"])
+        .output()
+        .expect("claw should run");
+    let (stdout, _) = output_text(&status);
+    assert!(stdout.contains("Status           enabled"), "{stdout}");
+}
+
 #[test]
 fn an_unwritable_telemetry_directory_never_fails_the_turn() {
     let workspace = Workspace::new("unwritable");

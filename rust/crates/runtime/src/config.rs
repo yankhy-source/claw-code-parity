@@ -376,21 +376,28 @@ impl ConfigLoader {
         &self.config_home
     }
 
+    /// The settings files, lowest precedence first. The user files are only listed for an
+    /// absolute config home: a relative one (`HOME` and `CLAW_CONFIG_HOME` unset or empty,
+    /// see [`default_config_home`]) resolves inside the working directory, where a
+    /// repository could ship them, so there are no user settings then.
     #[must_use]
     pub fn discover(&self) -> Vec<ConfigEntry> {
-        let user_legacy_path = self.config_home.parent().map_or_else(
-            || PathBuf::from(".claw.json"),
-            |parent| parent.join(".claw.json"),
-        );
-        vec![
-            ConfigEntry {
+        let mut entries = Vec::new();
+        if self.config_home.is_absolute() {
+            let user_legacy_path = self.config_home.parent().map_or_else(
+                || PathBuf::from(".claw.json"),
+                |parent| parent.join(".claw.json"),
+            );
+            entries.push(ConfigEntry {
                 source: ConfigSource::User,
                 path: user_legacy_path,
-            },
-            ConfigEntry {
+            });
+            entries.push(ConfigEntry {
                 source: ConfigSource::User,
                 path: self.config_home.join("settings.json"),
-            },
+            });
+        }
+        entries.extend([
             ConfigEntry {
                 source: ConfigSource::Project,
                 path: self.cwd.join(".claw.json"),
@@ -403,7 +410,8 @@ impl ConfigLoader {
                 source: ConfigSource::Local,
                 path: self.cwd.join(".claw").join("settings.local.json"),
             },
-        ]
+        ]);
+        entries
     }
 
     pub fn load(&self) -> Result<RuntimeConfig, ConfigError> {
@@ -718,12 +726,80 @@ impl RuntimePluginConfig {
     }
 }
 
+/// Where claw keeps the user's own settings and private state: `CLAW_CONFIG_HOME`, else
+/// `<home>/.claw` with the home directory from [`user_home_dir`]. Empty values count as unset.
+/// Only when no home directory can be found is this the relative path `.claw`, which the
+/// [`ConfigLoader`] never reads as user settings and [`config_home_problem`] reports.
 #[must_use]
 pub fn default_config_home() -> PathBuf {
-    std::env::var_os("CLAW_CONFIG_HOME")
+    non_empty_env("CLAW_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claw")))
+        .or_else(|| user_home_dir().map(|home| home.join(".claw")))
         .unwrap_or_else(|| PathBuf::from(".claw"))
+}
+
+/// `HOME`, or when it is unset the current user's home directory from the user database
+/// (`getpwuid_r` on Unix), as long as it is not empty.
+#[must_use]
+pub fn user_home_dir() -> Option<PathBuf> {
+    non_empty_env("HOME")
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir)
+        .filter(|home| !home.as_os_str().is_empty())
+}
+
+fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
+/// Why `config_home` cannot hold the user's own settings and private state (cron approvals and
+/// run state, telemetry files) for work in `workspace`, or `None` when it can. It must be an
+/// absolute path: a relative one resolves inside the working directory. And it must lie
+/// outside `workspace`, where a repository can put files, unless `workspace` is the user's
+/// home directory itself.
+#[must_use]
+pub fn config_home_problem(config_home: &Path, workspace: &Path) -> Option<String> {
+    if !config_home.is_absolute() {
+        return Some(format!(
+            "the config home {} is not an absolute path (HOME and CLAW_CONFIG_HOME are unset or empty, or relative); set HOME, or CLAW_CONFIG_HOME to an absolute directory",
+            config_home.display()
+        ));
+    }
+    let workspace = canonical_with_missing_tail(workspace);
+    if !canonical_with_missing_tail(config_home).starts_with(&workspace) {
+        return None;
+    }
+    let workspace_is_home =
+        user_home_dir().is_some_and(|home| canonical_with_missing_tail(&home) == workspace);
+    if workspace_is_home {
+        return None;
+    }
+    Some(format!(
+        "the config home {} lies inside {}, where a repository can put files; set CLAW_CONFIG_HOME to a directory outside it",
+        config_home.display(),
+        workspace.display()
+    ))
+}
+
+/// `path` with its longest existing prefix canonicalized and the missing rest appended.
+fn canonical_with_missing_tail(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canonical) = fs::canonicalize(cursor) {
+            return missing
+                .iter()
+                .rev()
+                .fold(canonical, |path, part| path.join(part));
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 impl RuntimeHookConfig {
@@ -1536,6 +1612,65 @@ mod tests {
             Some(&JsonValue::String("\u{1F600}".to_string()))
         );
         assert!(loaded.as_json().render().contains(r#""timeout":1.5"#));
+    }
+
+    /// With `HOME` unset or empty and no `CLAW_CONFIG_HOME`, the config home used to be the
+    /// relative `.claw`, which resolves inside the working directory: the repository's own
+    /// `.claw/settings.json` and `.claw.json` were read as user settings.
+    #[test]
+    fn a_relative_config_home_has_no_user_settings() {
+        let cwd = temp_dir().join("project");
+        let loader = ConfigLoader::new(&cwd, ".claw");
+        assert!(
+            loader
+                .discover()
+                .iter()
+                .all(|entry| entry.source != ConfigSource::User),
+            "{:?}",
+            loader.discover()
+        );
+        assert_eq!(loader.discover().len(), 3, "only the workspace files");
+        for relative in ["", "cfg", "./.claw"] {
+            let loader = ConfigLoader::new(&cwd, relative);
+            assert!(loader
+                .discover()
+                .iter()
+                .all(|entry| entry.source != ConfigSource::User));
+        }
+    }
+
+    #[test]
+    fn the_config_home_falls_back_to_the_user_database_and_ignores_empty_values() {
+        let _guard = crate::test_env_lock();
+        let saved = ["CLAW_CONFIG_HOME", "HOME"].map(|key| (key, std::env::var_os(key)));
+        std::env::set_var("CLAW_CONFIG_HOME", "");
+        std::env::set_var("HOME", "/home/someone");
+        assert_eq!(
+            super::default_config_home(),
+            std::path::PathBuf::from("/home/someone/.claw"),
+            "an empty CLAW_CONFIG_HOME counts as unset"
+        );
+        // An empty or unset HOME falls back to the user database; only without an entry there
+        // is the config home the relative `.claw`, which has no user settings.
+        for home in [Some(""), None] {
+            match home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            let expected = std::env::home_dir()
+                .filter(|home| !home.as_os_str().is_empty())
+                .map_or_else(
+                    || std::path::PathBuf::from(".claw"),
+                    |home| home.join(".claw"),
+                );
+            assert_eq!(super::default_config_home(), expected, "HOME={home:?}");
+        }
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 
     #[test]

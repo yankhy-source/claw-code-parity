@@ -345,11 +345,34 @@ fn current_loader() -> ConfigLoader {
 }
 
 /// Settings that fail to load keep telemetry off (unless the environment turns it on) and the
-/// report shows the error; the turn reports it too.
+/// report shows the error; the turn reports it too. A config home that is not private keeps it
+/// off whatever turns it on (see [`keep_off_without_private_config_home`]).
 fn current_decision(loader: &ConfigLoader) -> TelemetryDecision {
-    match loader.load() {
+    let decision = match loader.load() {
         Ok(config) => decide_from_env(Ok(config.telemetry())),
         Err(error) => decide_from_env(Err(&error.to_string())),
+    };
+    let workspace = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    keep_off_without_private_config_home(
+        decision,
+        runtime::config_home_problem(loader.config_home(), &workspace),
+    )
+}
+
+/// The telemetry files go to the config home, so telemetry stays off when it is relative or
+/// inside the workspace (`problem`, from [`runtime::config_home_problem`]): a repository could
+/// then decide where they are written, and the files would land in the working tree.
+pub(crate) fn keep_off_without_private_config_home(
+    decision: TelemetryDecision,
+    problem: Option<String>,
+) -> TelemetryDecision {
+    match problem {
+        Some(problem) if decision.enabled => TelemetryDecision {
+            enabled: false,
+            reason: format!("{}, but it stays off: {problem}", decision.reason),
+            ..decision
+        },
+        _ => decision,
     }
 }
 

@@ -473,6 +473,11 @@ fn ends_with_line_break(file: &mut File) -> io::Result<bool> {
     Ok(last[0] == b'\n')
 }
 
+/// Creates `dir` (mode 0700 on Unix) and makes sure it is a private directory of the current
+/// user before anything is written into it. On Unix an existing `dir` that is a symbolic link,
+/// or that another user owns, is refused (a repository could ship such a link into a config
+/// home inside it, and claw must never write through it or change the target's mode); one that
+/// others can read is tightened to 0700.
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -482,33 +487,64 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(dir)?;
+    let metadata = fs::symlink_metadata(dir)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::other(format!(
+            "{} is a symbolic link; telemetry is only written to a real directory",
+            dir.display()
+        )));
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        ensure_owned_by_current_user(dir, metadata.uid())?;
         // A directory created before (or by something else) may be listable by others, who
         // would see the session ids and file sizes.
-        if fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+        if metadata.permissions().mode() & 0o077 != 0 {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
     }
     Ok(())
 }
 
-/// Opened for reading too, to see how an existing file ends; writes always go to its end.
+#[cfg(unix)]
+fn ensure_owned_by_current_user(path: &Path, owner: u32) -> io::Result<()> {
+    let current = nix::unistd::geteuid().as_raw();
+    if owner == current {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{} belongs to another user (uid {owner}); telemetry is only written to files of the current user",
+            path.display()
+        )))
+    }
+}
+
+/// Opened for reading too, to see how an existing file ends; writes always go to its end. On
+/// Unix the file is opened without following a symbolic link, and an existing file must be a
+/// regular file of the current user; one that others can read is tightened to 0600.
 fn open_private_append(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
     }
     let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        ensure_owned_by_current_user(path, metadata.uid())?;
         // A file created before (or by something else) may be readable by others.
-        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        if metadata.permissions().mode() & 0o077 != 0 {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
     }
@@ -723,6 +759,59 @@ mod tests {
 
         let mode = fs::metadata(&dir).expect("dir").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A repository can ship `.claw/telemetry` as a link to any directory; when the config home
+    /// lies in it, nothing may be written there and the target's mode must stay as it is.
+    #[cfg(unix)]
+    #[test]
+    fn never_writes_through_or_changes_a_symlinked_directory_or_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("symlink");
+        let victim = root.join("victim");
+        fs::create_dir_all(&victim).expect("victim dir");
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let victim_file = victim.join("notes.txt");
+        fs::write(&victim_file, "keep\n").expect("victim file");
+        fs::set_permissions(&victim_file, fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        // The telemetry directory itself is a link.
+        let linked_dir = root.join("home-a").join("telemetry");
+        fs::create_dir_all(linked_dir.parent().expect("parent")).expect("home");
+        std::os::unix::fs::symlink(&victim, &linked_dir).expect("dir link");
+        // A session file is a link (in a real directory).
+        let real_dir = root.join("home-b").join("telemetry");
+        fs::create_dir_all(&real_dir).expect("real dir");
+        let linked_file = real_dir.join("session-link.jsonl");
+        std::os::unix::fs::symlink(&victim_file, &linked_file).expect("file link");
+
+        for (path, label) in [
+            (linked_dir.join("session-link.jsonl"), "directory link"),
+            (linked_file.clone(), "file link"),
+        ] {
+            let (warning, warnings) = collecting_warning();
+            let sink = Arc::new(FileTelemetrySink::with_options(
+                &path,
+                FileSinkLimits::default(),
+                warning,
+            ));
+            SessionTracer::new("session-link", sink.clone()).record("turn_started", Map::new());
+            assert!(sink.flush(Duration::from_secs(5)));
+            let warnings = warnings.lock().expect("warnings").clone();
+            assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+        }
+
+        let mode = |path: &Path| fs::metadata(path).expect("victim").permissions().mode() & 0o777;
+        assert_eq!(mode(&victim), 0o755, "the linked directory keeps its mode");
+        assert_eq!(mode(&victim_file), 0o644, "the linked file keeps its mode");
+        assert_eq!(
+            fs::read_to_string(&victim_file).expect("victim file"),
+            "keep\n"
+        );
+        let entries = fs::read_dir(&victim).expect("victim dir").count();
+        assert_eq!(entries, 1, "nothing was written into the linked directory");
         let _ = fs::remove_dir_all(root);
     }
 

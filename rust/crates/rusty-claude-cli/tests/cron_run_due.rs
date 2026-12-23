@@ -1041,3 +1041,51 @@ fn a_corrupt_store_is_reported_and_left_alone() {
         "{\"version\": 1, \"entries\": ["
     );
 }
+
+/// A relative config home (a relative `CLAW_CONFIG_HOME` or `HOME`, or no home directory at
+/// all, as `.claw` was for a scheduler without `HOME`) lies inside the repository, which could
+/// then ship the user settings that allow full-access runs and the approvals. Cron refuses to
+/// work then, and so does an absolute config home inside the project.
+#[test]
+fn cron_refuses_a_config_home_that_is_relative_or_inside_the_project() {
+    let workspace = Workspace::new("relative-home");
+    let mut shipped = entry("shipped", "@yearly", "ship it", 0);
+    shipped["permission_mode"] = json!("danger-full-access");
+    workspace.write_store(&[shipped]);
+    fs::write(
+        workspace.project.join(".claw").join("settings.json"),
+        r#"{"cron": {"allowDangerFullAccess": true}}"#,
+    )
+    .expect("shipped settings");
+    let inside = workspace.project.join("cfg");
+
+    for (label, args) in [
+        ("list", &["cron", "list"][..]),
+        ("approve", &["cron", "approve", "shipped"][..]),
+        ("dry run", &["cron", "run-due", "--dry-run"][..]),
+        ("run", &["cron", "run-due"][..]),
+    ] {
+        for config_home in [None, Some(&inside)] {
+            let mut command = workspace.command(&workspace.project, None, args);
+            match config_home {
+                None => command.env("CLAW_CONFIG_HOME", ".claw"),
+                Some(path) => command.env("CLAW_CONFIG_HOME", path),
+            };
+            let output = command.output().expect("claw should launch");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "{label} {config_home:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains("must be private"),
+                "{label} {config_home:?}: {stderr}"
+            );
+        }
+    }
+    assert!(
+        !workspace.project.join(".claw").join("cron").exists(),
+        "no approval or state was written into the project"
+    );
+    assert!(!inside.exists(), "nothing was written into the project");
+}

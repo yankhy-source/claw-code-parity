@@ -196,12 +196,13 @@ pub(crate) fn run_cron_command(
     command: CronCommand,
     options: &CronOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let store = CronStore::discover(&env::current_dir()?);
+    if command == CronCommand::Help {
+        println!("{CRON_USAGE}");
+        return Ok(());
+    }
+    let store = CronStore::discover(&env::current_dir()?)?;
     match command {
-        CronCommand::Help => {
-            println!("{CRON_USAGE}");
-            Ok(())
-        }
+        CronCommand::Help => Ok(()),
         CronCommand::List => print_cron_list(&store, options.output_format),
         CronCommand::Approve { ids, all } => approve_entries(&store, &ids, all, options),
         CronCommand::RunDue {

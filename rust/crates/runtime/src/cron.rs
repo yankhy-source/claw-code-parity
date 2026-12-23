@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::config::default_config_home;
+use crate::config::{config_home_problem, default_config_home};
 use crate::memory::project_root;
 use crate::oauth::write_private_file_atomically;
 use crate::permissions::PermissionMode;
@@ -869,10 +869,19 @@ impl CronStore {
 
     /// The store of the project containing `cwd`: the nearest repository or `.claw` root, with
     /// git worktrees resolved to their main checkout, and the default config home.
-    #[must_use]
-    pub fn discover(cwd: &Path) -> Self {
+    ///
+    /// Fails when the config home is relative or inside the project (see
+    /// [`config_home_problem`]): approvals kept there could be shipped by the repository,
+    /// and so could the user settings that allow full-access runs.
+    pub fn discover(cwd: &Path) -> Result<Self, CronStoreError> {
         let config_home = default_config_home();
-        Self::new(project_root(cwd, &config_home), &config_home)
+        let project_root = project_root(cwd, &config_home);
+        if let Some(problem) = config_home_problem(&config_home, &project_root) {
+            return Err(CronStoreError::Invalid(format!(
+                "cron keeps approvals and run state in the config home, so it must be private: {problem}"
+            )));
+        }
+        Ok(Self::new(project_root, &config_home))
     }
 
     /// The directory cron turns run in.
@@ -2336,15 +2345,54 @@ mod tests {
         )
         .expect("git file");
 
-        assert_eq!(CronStore::discover(&main.join("src")).project_root(), main);
-        let shared = CronStore::discover(&worktree);
+        let discover = |cwd: &Path| CronStore::discover(cwd).expect("private config home");
+        assert_eq!(discover(&main.join("src")).project_root(), main);
+        let shared = discover(&worktree);
         assert_eq!(shared.project_root(), main);
         assert_eq!(shared.path(), main.join(".claw").join("crons.json"));
         assert_eq!(
             shared.state_path(),
-            CronStore::discover(&main).state_path(),
+            discover(&main).state_path(),
             "worktrees share the main checkout's approvals"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discover_refuses_a_config_home_that_is_relative_or_inside_the_project() {
+        let _guard = crate::test_env_lock();
+        let root = temp_dir("discover-home");
+        let project = root.join("project");
+        fs::create_dir_all(project.join(".git")).expect("git");
+        let saved = ["CLAW_CONFIG_HOME", "HOME"].map(|key| (key, std::env::var_os(key)));
+        std::env::set_var("HOME", root.join("home"));
+        for (config_home, expected) in [
+            (PathBuf::from(".claw"), "not an absolute path"),
+            (project.join(".claw"), "lies inside"),
+            (project.join("nested").join("cfg"), "lies inside"),
+        ] {
+            std::env::set_var("CLAW_CONFIG_HOME", &config_home);
+            let error = CronStore::discover(&project)
+                .expect_err("the config home must be private")
+                .to_string();
+            assert!(
+                error.contains(expected),
+                "{}: {error}",
+                config_home.display()
+            );
+        }
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("home").join(".claw"));
+        assert!(CronStore::discover(&project).is_ok());
+        // Working in the home directory itself keeps using its `.claw`.
+        std::env::remove_var("CLAW_CONFIG_HOME");
+        std::env::set_var("HOME", &project);
+        assert!(CronStore::discover(&project).is_ok());
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2448,9 +2496,13 @@ mod tests {
                 .count(),
             1
         );
+        // A pass that a loaded machine starts only after the run finished sees it as not due.
         assert!(outcomes.iter().all(|outcome| matches!(
             outcome,
-            CronDueOutcome::Ran { .. } | CronDueOutcome::Busy | CronDueOutcome::AlreadyHandled
+            CronDueOutcome::Ran { .. }
+                | CronDueOutcome::Busy
+                | CronDueOutcome::AlreadyHandled
+                | CronDueOutcome::NotDue { .. }
         )));
         assert_eq!(store.list().expect("list")[0].state.run_count, 1);
         let _ = fs::remove_dir_all(root);

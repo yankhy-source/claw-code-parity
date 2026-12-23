@@ -1732,7 +1732,7 @@ fn run_team_delete(input: TeamDeleteInput) -> Result<String, String> {
 
 fn workspace_cron_store() -> Result<CronStore, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    Ok(CronStore::discover(&cwd))
+    CronStore::discover(&cwd).map_err(|error| error.to_string())
 }
 
 fn cron_entry_json(store: &CronStore, entry: &CronEntry, now: u64) -> Value {
