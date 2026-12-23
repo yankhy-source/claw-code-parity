@@ -4574,51 +4574,169 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
     let runtime = resolve_repl_runtime(&input.language)?;
     let started = Instant::now();
     let mut process = Command::new(runtime.program);
-    process
-        .args(runtime.args)
-        .arg(&input.code)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    process.args(runtime.args).arg(&input.code);
 
-    let output = if let Some(timeout_ms) = input.timeout_ms {
-        let mut child = process.spawn().map_err(|error| error.to_string())?;
-        loop {
-            if child
-                .try_wait()
-                .map_err(|error| error.to_string())?
-                .is_some()
-            {
-                break child
-                    .wait_with_output()
-                    .map_err(|error| error.to_string())?;
-            }
-            if started.elapsed() >= Duration::from_millis(timeout_ms) {
-                child.kill().map_err(|error| error.to_string())?;
-                child
-                    .wait_with_output()
-                    .map_err(|error| error.to_string())?;
-                return Err(format!(
-                    "REPL execution exceeded timeout of {timeout_ms} ms"
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    } else {
-        process
-            .spawn()
-            .map_err(|error| error.to_string())?
-            .wait_with_output()
-            .map_err(|error| error.to_string())?
-    };
+    let timeout_ms = effective_subprocess_timeout_ms(input.timeout_ms);
+    let run = run_captured_with_timeout(&mut process, Duration::from_millis(timeout_ms))
+        .map_err(|error| error.to_string())?;
+    if run.timed_out {
+        return Err(format!(
+            "REPL execution exceeded timeout of {timeout_ms} ms"
+        ));
+    }
 
     Ok(ReplOutput {
         language: input.language,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code().unwrap_or(1),
+        stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+        exit_code: run.status.and_then(|status| status.code()).unwrap_or(1),
         duration_ms: started.elapsed().as_millis(),
     })
+}
+
+/// Timeout for REPL and PowerShell runs that do not ask for one (matches bash).
+const DEFAULT_SUBPROCESS_TIMEOUT_MS: u64 = 120_000;
+/// Longest timeout a REPL or PowerShell run may request (matches bash).
+const MAX_SUBPROCESS_TIMEOUT_MS: u64 = 600_000;
+/// Bytes kept per output stream; the rest is drained and dropped so a chatty
+/// process cannot grow memory without bound.
+const MAX_SUBPROCESS_CAPTURE_BYTES: usize = 1024 * 1024;
+
+fn effective_subprocess_timeout_ms(requested: Option<u64>) -> u64 {
+    requested
+        .unwrap_or(DEFAULT_SUBPROCESS_TIMEOUT_MS)
+        .min(MAX_SUBPROCESS_TIMEOUT_MS)
+}
+
+struct CapturedRun {
+    status: Option<std::process::ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+}
+
+/// Run `command` with stdin closed, draining stdout and stderr on reader
+/// threads so a full pipe cannot stall the child. The run must exit and close
+/// its pipes before `timeout`; otherwise its whole process group is killed.
+fn run_captured_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<CapturedRun> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // Lead a fresh process group so a timeout also reaches background jobs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+
+    let mut child = command.spawn()?;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let stdout = drain_pipe(child.stdout.take(), done_tx.clone());
+    let stderr = drain_pipe(child.stderr.take(), done_tx);
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut drained = 0;
+    let timed_out = loop {
+        if status.is_none() {
+            status = match child.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    kill_process_tree(&mut child);
+                    return Err(error);
+                }
+            };
+        }
+        while done_rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        if status.is_some() && drained == 2 {
+            break false;
+        }
+        if Instant::now() >= deadline {
+            break true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    if timed_out {
+        kill_process_tree(&mut child);
+        if status.is_none() {
+            status = child.wait().ok();
+        }
+        // The kill closes the pipes; give the readers a moment to finish.
+        let grace = Instant::now() + Duration::from_millis(500);
+        while drained < 2
+            && done_rx
+                .recv_timeout(grace.saturating_duration_since(Instant::now()))
+                .is_ok()
+        {
+            drained += 1;
+        }
+    }
+
+    Ok(CapturedRun {
+        status,
+        stdout: take_captured(&stdout),
+        stderr: take_captured(&stderr),
+        timed_out,
+    })
+}
+
+type CapturedBytes = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+fn drain_pipe<R>(pipe: Option<R>, done: std::sync::mpsc::Sender<()>) -> CapturedBytes
+where
+    R: std::io::Read + Send + 'static,
+{
+    let captured = CapturedBytes::default();
+    let sink = std::sync::Arc::clone(&captured);
+    std::thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let mut buffer = sink
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let room = MAX_SUBPROCESS_CAPTURE_BYTES.saturating_sub(buffer.len());
+                        buffer.extend_from_slice(&chunk[..read.min(room)]);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    captured
+}
+
+fn take_captured(captured: &CapturedBytes) -> Vec<u8> {
+    std::mem::take(
+        &mut *captured
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// Kill the child's process group (it leads one, see
+/// `run_captured_with_timeout`), then the child itself, and reap it.
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(child.id()) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 struct ReplRuntime {
@@ -5072,76 +5190,44 @@ fn execute_shell_command(
         .arg("-NonInteractive")
         .arg("-Command")
         .arg(command);
-    process
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
 
-    if let Some(timeout_ms) = timeout {
-        let mut child = process.spawn()?;
-        let started = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let output = child.wait_with_output()?;
-                return Ok(runtime::BashCommandOutput {
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                    raw_output_path: None,
-                    interrupted: false,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: None,
-                    return_code_interpretation: status
-                        .code()
-                        .filter(|code| *code != 0)
-                        .map(|code| format!("exit_code:{code}")),
-                    no_output_expected: Some(output.stdout.is_empty() && output.stderr.is_empty()),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: None,
-                });
-            }
-            if started.elapsed() >= Duration::from_millis(timeout_ms) {
-                let _ = child.kill();
-                let output = child.wait_with_output()?;
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                let stderr = if stderr.trim().is_empty() {
-                    format!("Command exceeded timeout of {timeout_ms} ms")
-                } else {
-                    format!(
-                        "{}
+    let timeout_ms = effective_subprocess_timeout_ms(timeout);
+    let run = run_captured_with_timeout(&mut process, Duration::from_millis(timeout_ms))?;
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    if run.timed_out {
+        let stderr = if stderr.trim().is_empty() {
+            format!("Command exceeded timeout of {timeout_ms} ms")
+        } else {
+            format!(
+                "{}
 Command exceeded timeout of {timeout_ms} ms",
-                        stderr.trim_end()
-                    )
-                };
-                return Ok(runtime::BashCommandOutput {
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr,
-                    raw_output_path: None,
-                    interrupted: true,
-                    is_image: None,
-                    background_task_id: None,
-                    backgrounded_by_user: None,
-                    assistant_auto_backgrounded: None,
-                    dangerously_disable_sandbox: None,
-                    return_code_interpretation: Some(String::from("timeout")),
-                    no_output_expected: Some(false),
-                    structured_content: None,
-                    persisted_output_path: None,
-                    persisted_output_size: None,
-                    sandbox_status: None,
-                });
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+                stderr.trim_end()
+            )
+        };
+        return Ok(runtime::BashCommandOutput {
+            stdout,
+            stderr,
+            raw_output_path: None,
+            interrupted: true,
+            is_image: None,
+            background_task_id: None,
+            backgrounded_by_user: None,
+            assistant_auto_backgrounded: None,
+            dangerously_disable_sandbox: None,
+            return_code_interpretation: Some(String::from("timeout")),
+            no_output_expected: Some(false),
+            structured_content: None,
+            persisted_output_path: None,
+            persisted_output_size: None,
+            sandbox_status: None,
+        });
     }
 
-    let output = process.output()?;
     Ok(runtime::BashCommandOutput {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        no_output_expected: Some(stdout.is_empty() && stderr.is_empty()),
+        stdout,
+        stderr,
         raw_output_path: None,
         interrupted: false,
         is_image: None,
@@ -5149,12 +5235,11 @@ Command exceeded timeout of {timeout_ms} ms",
         backgrounded_by_user: None,
         assistant_auto_backgrounded: None,
         dangerously_disable_sandbox: None,
-        return_code_interpretation: output
+        return_code_interpretation: run
             .status
-            .code()
+            .and_then(|status| status.code())
             .filter(|code| *code != 0)
             .map(|code| format!("exit_code:{code}")),
-        no_output_expected: Some(output.stdout.is_empty() && output.stderr.is_empty()),
         structured_content: None,
         persisted_output_path: None,
         persisted_output_size: None,
@@ -7555,6 +7640,124 @@ mod tests {
 
         let error = result.expect_err("timed out REPL execution should fail");
         assert!(error.contains("REPL execution exceeded timeout of 10 ms"));
+    }
+
+    #[test]
+    fn subprocess_tools_apply_default_and_maximum_timeouts() {
+        assert_eq!(super::effective_subprocess_timeout_ms(None), 120_000);
+        assert_eq!(super::effective_subprocess_timeout_ms(Some(250)), 250);
+        assert_eq!(
+            super::effective_subprocess_timeout_ms(Some(u64::MAX)),
+            600_000
+        );
+    }
+
+    #[test]
+    fn subprocess_capture_is_capped_while_draining() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let source = std::io::Cursor::new(vec![b'x'; super::MAX_SUBPROCESS_CAPTURE_BYTES + 4096]);
+        let captured = super::drain_pipe(Some(source), done_tx);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader should finish");
+        assert_eq!(
+            super::take_captured(&captured).len(),
+            super::MAX_SUBPROCESS_CAPTURE_BYTES
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_drains_output_larger_than_a_pipe_buffer() {
+        let result = execute_tool(
+            "REPL",
+            &json!({
+                "language": "sh",
+                "code": "head -c 300000 /dev/zero | tr '\\0' x",
+                "timeout_ms": 3000
+            }),
+        )
+        .expect("REPL with large output should finish");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("json");
+        assert_eq!(output["exitCode"], 0);
+        assert_eq!(output["stdout"].as_str().expect("stdout").len(), 300_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_timeout_kills_background_children() {
+        let marker = temp_path("repl-timeout-marker");
+        let started = std::time::Instant::now();
+        let error = execute_tool(
+            "REPL",
+            &json!({
+                "language": "sh",
+                "code": format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+                "timeout_ms": 200
+            }),
+        )
+        .expect_err("REPL should time out");
+        assert!(error.contains("exceeded timeout of 200 ms"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the timed-out REPL kept running"
+        );
+    }
+
+    #[cfg(unix)]
+    fn stub_powershell(name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_path(name);
+        fs::create_dir_all(&dir).expect("create stub dir");
+        let script = dir.join("pwsh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nwhile [ \"$1\" != \"-Command\" ] && [ $# -gt 0 ]; do shift; done\nshift\nexec sh -c \"$1\"\n",
+        )
+        .expect("write stub");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn powershell_drains_large_output_and_kills_timed_out_children() {
+        let shell = stub_powershell("pwsh-drain");
+        let shell_path = shell.display().to_string();
+
+        let large = super::execute_shell_command(
+            &shell_path,
+            "head -c 300000 /dev/zero | tr '\\0' x",
+            Some(3000),
+            None,
+        )
+        .expect("large output should finish");
+        assert!(!large.interrupted, "large output must not time out");
+        assert_eq!(large.stdout.len(), 300_000);
+
+        let marker = temp_path("pwsh-timeout-marker");
+        let started = std::time::Instant::now();
+        let timed_out = super::execute_shell_command(
+            &shell_path,
+            &format!("(sleep 1; touch '{}') & sleep 5", marker.display()),
+            Some(200),
+            None,
+        )
+        .expect("timed out command still returns output");
+        assert!(timed_out.interrupted);
+        assert_eq!(
+            timed_out.return_code_interpretation.as_deref(),
+            Some("timeout")
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the timed-out command kept running"
+        );
+        let _ = fs::remove_dir_all(shell.parent().expect("stub dir"));
     }
 
     #[test]
