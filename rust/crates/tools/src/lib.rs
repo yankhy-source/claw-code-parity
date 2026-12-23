@@ -3152,6 +3152,10 @@ fn validate_todos(todos: &[TodoItem]) -> Result<(), String> {
 /// its manifest, so concurrent sub-agents cannot overwrite each other's (or
 /// the session's) list. The session itself uses `CLAWD_TODO_STORE`, or
 /// `<cwd>/.clawd-todos.json`.
+///
+/// Known gap: no session id reaches this crate, so two top-level sessions in
+/// the same directory share that list (last writer wins; each write is
+/// atomic, but the in-process lock does not order writes across processes).
 fn todo_store_path() -> Result<std::path::PathBuf, String> {
     if let Some(agent_id) = current_agent_id() {
         return Ok(agent_store_dir()?.join(format!("{agent_id}.todos.json")));
