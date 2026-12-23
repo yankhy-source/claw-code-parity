@@ -1744,6 +1744,9 @@ impl RuntimeMcpState {
         let runtime = tokio::runtime::Runtime::new()?;
         let discovery = runtime.block_on(manager.discover_tools_best_effort());
         warn_skipped_mcp_servers(&discovery.skipped_servers);
+        for collision in &discovery.name_collisions {
+            warn_once(&collision.to_string());
+        }
         let pending_servers = discovery
             .failed_servers
             .iter()
@@ -1891,17 +1894,51 @@ impl RuntimeMcpState {
     }
 }
 
-/// Tells the user, once per process and server, why a configured MCP server was not started.
-fn warn_skipped_mcp_servers(skipped: &[runtime::SkippedMcpServer]) {
+/// Prints `message` as a warning on stderr, at most once per process. The runtime (and with it
+/// the MCP state) is rebuilt in several places, which must not repeat the same warning.
+fn warn_once(message: &str) {
     static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-    let mut warned = WARNED
+    if WARNED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for server in skipped {
-        if warned.insert(server.server_name.clone()) {
-            eprintln!("warning: {}", server.reason);
-        }
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(message.to_string())
+    {
+        eprintln!("warning: {message}");
     }
+}
+
+/// Tells the user why a configured MCP server was not started.
+fn warn_skipped_mcp_servers(skipped: &[runtime::SkippedMcpServer]) {
+    for server in skipped {
+        warn_once(&server.reason);
+    }
+}
+
+/// Drops runtime (MCP) tools whose names are already taken by a built-in or plugin tool, or by
+/// an earlier runtime tool, and warns about each one. A clash must cost that one tool, not stop
+/// the CLI from starting.
+fn without_shadowing_runtime_tools(
+    registry: &GlobalToolRegistry,
+    runtime_tools: Vec<RuntimeToolDefinition>,
+) -> Vec<RuntimeToolDefinition> {
+    let mut taken = registry
+        .definitions(None)
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect::<BTreeSet<_>>();
+    runtime_tools
+        .into_iter()
+        .filter(|tool| {
+            let available = taken.insert(tool.name.clone());
+            if !available {
+                warn_once(&format!(
+                    "MCP tool `{}` is unavailable: another tool already uses that name",
+                    tool.name
+                ));
+            }
+            available
+        })
+        .collect()
 }
 
 type RuntimeMcpBootstrap = (
@@ -4080,8 +4117,9 @@ fn build_runtime_plugin_state_with_loader(
         .clone()
         .with_hooks(runtime_config.hooks().merged(&plugin_hook_config));
     let (mcp_state, runtime_tools) = build_runtime_mcp_state(runtime_config)?;
-    let tool_registry = GlobalToolRegistry::with_plugin_tools(plugin_registry.aggregated_tools()?)?
-        .with_runtime_tools(runtime_tools)?;
+    let tool_registry = GlobalToolRegistry::with_plugin_tools(plugin_registry.aggregated_tools()?)?;
+    let runtime_tools = without_shadowing_runtime_tools(&tool_registry, runtime_tools);
+    let tool_registry = tool_registry.with_runtime_tools(runtime_tools)?;
     Ok(RuntimePluginState {
         feature_config,
         tool_registry,
@@ -7941,6 +7979,77 @@ UU conflicted.rs",
         }
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn colliding_mcp_tool_names_do_not_stop_the_cli_from_starting() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        // `a.b` and `a_b` both expose `echo` as `mcp__a_b__echo`.
+        fs::write(
+            config_home.join("settings.json"),
+            format!(
+                r#"{{"mcpServers": {{
+                  "a.b": {{"command": "python3", "args": ["{0}"]}},
+                  "a_b": {{"command": "python3", "args": ["{0}"]}}
+                }}}}"#,
+                script_path.to_string_lossy()
+            ),
+        )
+        .expect("write mcp settings");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("a name collision must not stop the CLI from starting");
+
+        assert!(state.tool_registry.has_runtime_tool("mcp__a_b__echo"));
+        assert_eq!(
+            state
+                .tool_registry
+                .definitions(None)
+                .iter()
+                .filter(|definition| definition.name == "mcp__a_b__echo")
+                .count(),
+            1
+        );
+        if let Some(mcp_state) = state.mcp_state {
+            mcp_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .shutdown()
+                .expect("mcp shutdown should succeed");
+        }
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn runtime_tools_that_shadow_existing_tools_are_dropped_not_fatal() {
+        let registry = GlobalToolRegistry::builtin();
+        let tool = |name: &str| tools::RuntimeToolDefinition {
+            name: name.to_string(),
+            description: None,
+            input_schema: json!({"type": "object"}),
+            required_permission: PermissionMode::ReadOnly,
+        };
+        let kept = super::without_shadowing_runtime_tools(
+            &registry,
+            vec![tool("bash"), tool("mcp__x__y"), tool("mcp__x__y")],
+        );
+        assert_eq!(
+            kept.iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mcp__x__y"]
+        );
+        registry
+            .with_runtime_tools(kept)
+            .expect("filtered runtime tools must register");
     }
 
     #[test]
