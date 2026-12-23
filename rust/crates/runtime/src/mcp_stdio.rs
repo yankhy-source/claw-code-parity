@@ -239,8 +239,8 @@ pub struct McpDiscoveryFailure {
     pub error: String,
 }
 
-/// A configured server that was deliberately not started (for example a project-scope server
-/// the user has not approved).
+/// A configured server that was deliberately not started (for example a server from a workspace
+/// settings file the user has not approved).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedMcpServer {
     pub server_name: String,
@@ -417,7 +417,7 @@ pub struct McpServerManager {
 }
 
 impl McpServerManager {
-    /// Builds a manager for the servers the configuration allows to start. Project-scope
+    /// Builds a manager for the servers the configuration allows to start. Workspace-scope
     /// servers the user has not approved are never spawned; they are listed in
     /// [`McpServerManager::skipped_servers`] and in the discovery report instead.
     #[must_use]

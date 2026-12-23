@@ -665,8 +665,8 @@ impl McpConfigCollection {
         self.servers.get(name)
     }
 
-    /// The servers that may be started: user- and local-scope servers, plus the project-scope
-    /// servers the user approved (see [`McpConfigCollection::blocked_servers`]).
+    /// The servers that may be started: user-scope servers, plus the workspace-scope (project
+    /// and local) servers the user approved (see [`McpConfigCollection::blocked_servers`]).
     #[must_use]
     pub fn startable_servers(&self) -> BTreeMap<String, ScopedMcpServerConfig> {
         self.servers
@@ -676,8 +676,9 @@ impl McpConfigCollection {
             .collect()
     }
 
-    /// Configured project-scope servers that must not be started, mapped to the reason:
-    /// not approved by the user, or explicitly disabled.
+    /// Configured workspace-scope (project or local) servers that must not be started, mapped
+    /// to the reason: not approved by the user, or explicitly disabled. A workspace server that
+    /// only redefines a user server is not listed: the user's definition runs instead.
     #[must_use]
     pub fn blocked_servers(&self) -> &BTreeMap<String, String> {
         &self.blocked
