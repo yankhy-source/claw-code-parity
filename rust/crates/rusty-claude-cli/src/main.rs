@@ -590,6 +590,11 @@ fn resolve_model_alias(model: &str) -> &str {
 }
 
 fn normalize_allowed_tools(values: &[String]) -> Result<Option<AllowedToolSet>, String> {
+    // Without `--allowedTools` there is nothing to validate. Building the registry would load
+    // the plugins and spawn (and tear down) every MCP server just to parse the arguments.
+    if values.is_empty() {
+        return Ok(None);
+    }
     current_tool_registry()?.normalize_allowed_tools(values)
 }
 
@@ -1600,12 +1605,35 @@ struct RuntimePluginState {
     tool_registry: GlobalToolRegistry,
     plugin_registry: PluginRegistry,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
+    reuse_key: RuntimeStateKey,
+}
+
+/// The inputs that shaped a runtime's plugins and MCP servers. While they are unchanged, the
+/// next turn can reuse the running plugins and servers instead of re-initializing them.
+#[derive(Debug, Clone, PartialEq)]
+struct RuntimeStateKey {
+    cwd: PathBuf,
+    config_home: PathBuf,
+    mcp: runtime::McpConfigCollection,
+    plugins: runtime::RuntimePluginConfig,
+}
+
+impl RuntimeStateKey {
+    fn new(cwd: &Path, loader: &ConfigLoader, runtime_config: &runtime::RuntimeConfig) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            config_home: loader.config_home().to_path_buf(),
+            mcp: runtime_config.mcp().clone(),
+            plugins: runtime_config.plugins().clone(),
+        }
+    }
 }
 
 struct RuntimeMcpState {
     runtime: tokio::runtime::Runtime,
     manager: McpServerManager,
     pending_servers: Vec<String>,
+    has_failed_servers: bool,
 }
 
 struct BuiltRuntime {
@@ -1614,20 +1642,80 @@ struct BuiltRuntime {
     plugins_active: bool,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     mcp_active: bool,
+    tool_registry: GlobalToolRegistry,
+    reuse_key: RuntimeStateKey,
+    /// Set while this runtime runs on plugins and MCP servers owned by another runtime; see
+    /// [`BuiltRuntime::take_over_from`].
+    borrows_state: bool,
 }
 
 impl BuiltRuntime {
     fn new(
         runtime: ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>,
-        plugin_registry: PluginRegistry,
-        mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
+        state: RuntimePluginState,
+        owns_state: bool,
     ) -> Self {
         Self {
             runtime: Some(runtime),
-            plugin_registry,
-            plugins_active: true,
-            mcp_state,
-            mcp_active: true,
+            plugin_registry: state.plugin_registry,
+            plugins_active: owns_state,
+            mcp_state: state.mcp_state,
+            mcp_active: owns_state,
+            tool_registry: state.tool_registry,
+            reuse_key: state.reuse_key,
+            borrows_state: !owns_state,
+        }
+    }
+
+    /// The plugin and MCP state for the next turn, reused from this runtime when the settings
+    /// that shaped it are unchanged and its MCP servers all came up. Everything else (hooks,
+    /// permission rules, sandbox, model settings, ...) is re-read from the settings files, so
+    /// edits still apply from the next turn on. Returns `None` when a full rebuild is needed.
+    fn reusable_state(&self) -> Result<Option<RuntimePluginState>, Box<dyn std::error::Error>> {
+        let mcp_healthy = self.mcp_state.as_ref().is_none_or(|state| {
+            !state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_failed_servers
+        });
+        // Servers that failed to start are retried by a rebuild, as before.
+        if !self.plugins_active || !self.mcp_active || !mcp_healthy {
+            return Ok(None);
+        }
+        let cwd = env::current_dir()?;
+        let loader = ConfigLoader::default_for(&cwd);
+        let runtime_config = loader.load()?;
+        if RuntimeStateKey::new(&cwd, &loader, &runtime_config) != self.reuse_key {
+            return Ok(None);
+        }
+        let plugin_hook_config =
+            runtime_hook_config_from_plugin_hooks(self.plugin_registry.aggregated_hooks()?);
+        Ok(Some(RuntimePluginState {
+            feature_config: runtime_config
+                .feature_config()
+                .clone()
+                .with_hooks(runtime_config.hooks().merged(&plugin_hook_config)),
+            tool_registry: self.tool_registry.clone(),
+            plugin_registry: self.plugin_registry.clone(),
+            mcp_state: self.mcp_state.clone(),
+            reuse_key: self.reuse_key.clone(),
+        }))
+    }
+
+    /// Makes `self` the runtime that replaces `previous`. A runtime built on `previous`'s
+    /// plugins and MCP servers takes over their lifecycle, so nothing is shut down; otherwise
+    /// `previous`'s plugins are shut down (its MCP servers stop when it is dropped).
+    fn take_over_from(
+        &mut self,
+        previous: &mut BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.borrows_state {
+            self.plugins_active = std::mem::replace(&mut previous.plugins_active, false);
+            self.mcp_active = std::mem::replace(&mut previous.mcp_active, false);
+            self.borrows_state = false;
+            Ok(())
+        } else {
+            previous.shutdown_plugins()
         }
     }
 
@@ -1772,6 +1860,7 @@ impl RuntimeMcpState {
                 runtime,
                 manager,
                 pending_servers,
+                has_failed_servers: !discovery.failed_servers.is_empty(),
             },
             discovery,
         )))
@@ -2215,25 +2304,43 @@ impl LiveCli {
         emit_output: bool,
     ) -> Result<(BuiltRuntime, HookAbortMonitor), Box<dyn std::error::Error>> {
         let hook_abort_signal = runtime::HookAbortSignal::new();
-        let runtime = build_runtime(
-            self.runtime.session().clone(),
-            &self.session.id,
-            self.model.clone(),
-            self.system_prompt.clone(),
-            true,
-            emit_output,
-            self.allowed_tools.clone(),
-            self.permission_mode,
-            None,
-        )?
+        // Each turn gets a fresh conversation runtime (hook abort signal, output mode, settings),
+        // but keeps the running plugins and MCP servers when nothing about them changed, instead
+        // of re-running plugin init/shutdown and respawning every MCP server per turn.
+        let runtime = match self.runtime.reusable_state()? {
+            Some(shared_state) => build_runtime_with_shared_state(
+                self.runtime.session().clone(),
+                &self.session.id,
+                self.model.clone(),
+                self.system_prompt.clone(),
+                emit_output,
+                self.allowed_tools.clone(),
+                self.permission_mode,
+                shared_state,
+            )?,
+            None => build_runtime(
+                self.runtime.session().clone(),
+                &self.session.id,
+                self.model.clone(),
+                self.system_prompt.clone(),
+                true,
+                emit_output,
+                self.allowed_tools.clone(),
+                self.permission_mode,
+                None,
+            )?,
+        }
         .with_hook_abort_signal(hook_abort_signal.clone());
         let hook_abort_monitor = HookAbortMonitor::spawn(hook_abort_signal);
 
         Ok((runtime, hook_abort_monitor))
     }
 
-    fn replace_runtime(&mut self, runtime: BuiltRuntime) -> Result<(), Box<dyn std::error::Error>> {
-        self.runtime.shutdown_plugins()?;
+    fn replace_runtime(
+        &mut self,
+        mut runtime: BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        runtime.take_over_from(&mut self.runtime)?;
         self.runtime = runtime;
         Ok(())
     }
@@ -4125,6 +4232,7 @@ fn build_runtime_plugin_state_with_loader(
         tool_registry,
         plugin_registry,
         mcp_state,
+        reuse_key: RuntimeStateKey::new(cwd, loader, runtime_config),
     })
 }
 
@@ -4542,14 +4650,66 @@ fn build_runtime_with_plugin_state(
     progress_reporter: Option<InternalPromptProgressReporter>,
     runtime_plugin_state: RuntimePluginState,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
-    let RuntimePluginState {
-        feature_config,
-        tool_registry,
-        plugin_registry,
-        mcp_state,
-    } = runtime_plugin_state;
-    plugin_registry.initialize()?;
-    let policy = permission_policy(permission_mode, &feature_config, &tool_registry)
+    runtime_plugin_state.plugin_registry.initialize()?;
+    assemble_runtime(
+        session,
+        session_id,
+        model,
+        system_prompt,
+        enable_tools,
+        emit_output,
+        allowed_tools,
+        permission_mode,
+        progress_reporter,
+        runtime_plugin_state,
+        true,
+    )
+}
+
+/// Builds a runtime on plugins and MCP servers that another runtime owns (see
+/// [`BuiltRuntime::reusable_state`]): plugins are not initialized again, and the new runtime only
+/// owns them once it replaces the previous one via [`BuiltRuntime::take_over_from`].
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_with_shared_state(
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    emit_output: bool,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    shared_state: RuntimePluginState,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    assemble_runtime(
+        session,
+        session_id,
+        model,
+        system_prompt,
+        true,
+        emit_output,
+        allowed_tools,
+        permission_mode,
+        None,
+        shared_state,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_runtime(
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    enable_tools: bool,
+    emit_output: bool,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    progress_reporter: Option<InternalPromptProgressReporter>,
+    state: RuntimePluginState,
+    owns_state: bool,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    let policy = permission_policy(permission_mode, &state.feature_config, &state.tool_registry)
         .map_err(std::io::Error::other)?;
     let mut runtime = ConversationRuntime::new_with_features(
         session,
@@ -4559,23 +4719,23 @@ fn build_runtime_with_plugin_state(
             enable_tools,
             emit_output,
             allowed_tools.clone(),
-            tool_registry.clone(),
+            state.tool_registry.clone(),
             progress_reporter,
         )?,
         CliToolExecutor::new(
-            allowed_tools.clone(),
+            allowed_tools,
             emit_output,
-            tool_registry.clone(),
-            mcp_state.clone(),
+            state.tool_registry.clone(),
+            state.mcp_state.clone(),
         ),
         policy,
         system_prompt,
-        &feature_config,
+        &state.feature_config,
     );
     if emit_output {
         runtime = runtime.with_hook_progress_reporter(Box::new(CliHookProgressReporter));
     }
-    Ok(BuiltRuntime::new(runtime, plugin_registry, mcp_state))
+    Ok(BuiltRuntime::new(runtime, state, owns_state))
 }
 
 struct CliHookProgressReporter;
@@ -8115,6 +8275,198 @@ UU conflicted.rs",
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
+    }
+
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvRestore {
+        fn set(vars: &[(&'static str, &std::ffi::OsStr)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(key, value)| {
+                    let previous = std::env::var_os(key);
+                    std::env::set_var(key, value);
+                    (*key, previous)
+                })
+                .collect();
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..) {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parsing_args_without_allowed_tools_neither_loads_plugins_nor_spawns_mcp_servers() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        let marker = workspace.join("spawned.marker");
+        fs::write(
+            config_home.join("settings.json"),
+            json!({"mcpServers": {"alpha": {
+                "command": "sh",
+                "args": ["-c", format!("echo spawn >> '{}'", marker.display())]
+            }}})
+            .to_string(),
+        )
+        .expect("write mcp settings");
+        let _env = EnvRestore::set(&[("CLAW_CONFIG_HOME", config_home.as_os_str())]);
+
+        let allowed = with_current_dir(&workspace, || super::normalize_allowed_tools(&[]));
+
+        assert_eq!(allowed, Ok(None));
+        assert!(
+            !marker.exists(),
+            "argument parsing must not spawn MCP servers"
+        );
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    /// Installs a plugin whose init/shutdown append to `lifecycle.log` and configures an MCP
+    /// server that appends to `spawn.log` each time it is spawned. Returns both log paths and
+    /// the written user settings.
+    fn write_lifecycle_plugin_and_logging_mcp_server(
+        config_home: &Path,
+        workspace: &Path,
+        source_root: &Path,
+    ) -> (PathBuf, PathBuf, serde_json::Value) {
+        write_plugin_fixture(source_root, "reuse-runtime-demo", false, true);
+        let install = PluginManager::new(PluginManagerConfig::new(config_home))
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        let script_path = workspace.join("fixture-mcp.py");
+        write_mcp_server_fixture(&script_path);
+        let spawn_log = workspace.join("spawn.log");
+        // Keep what the plugin install wrote (its enabled state) and add the MCP server.
+        let mut settings: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(config_home.join("settings.json")).unwrap_or_else(|_| "{}".into()),
+        )
+        .expect("settings should be json");
+        settings["mcpServers"] = json!({"alpha": {
+            "command": "sh",
+            "args": ["-c", format!(
+                "echo spawn >> '{}'; exec python3 '{}'",
+                spawn_log.display(),
+                script_path.display()
+            )]
+        }});
+        fs::write(config_home.join("settings.json"), settings.to_string())
+            .expect("write mcp settings");
+        (
+            install.install_path.join("lifecycle.log"),
+            spawn_log,
+            settings,
+        )
+    }
+
+    #[test]
+    fn turn_runtimes_reuse_plugins_and_mcp_servers_while_their_settings_are_unchanged() {
+        let _guard = env_lock();
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        let _env = EnvRestore::set(&[
+            ("CLAW_CONFIG_HOME", config_home.as_os_str()),
+            (
+                "ANTHROPIC_API_KEY",
+                std::ffi::OsStr::new("test-dummy-key-for-runtime-reuse"),
+            ),
+        ]);
+        let (lifecycle_log, spawn_log, settings) =
+            write_lifecycle_plugin_and_logging_mcp_server(&config_home, &workspace, &source_root);
+        let read_log = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+
+        let loader = ConfigLoader::default_for(&workspace);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("plugin state should load");
+        let build_turn = |state| {
+            super::build_runtime_with_shared_state(
+                Session::new(),
+                "runtime-reuse",
+                DEFAULT_MODEL.to_string(),
+                vec!["test system prompt".to_string()],
+                false,
+                None,
+                PermissionMode::DangerFullAccess,
+                state,
+            )
+            .expect("turn runtime should build")
+        };
+        let mut current = build_runtime_with_plugin_state(
+            Session::new(),
+            "runtime-reuse",
+            DEFAULT_MODEL.to_string(),
+            vec!["test system prompt".to_string()],
+            true,
+            false,
+            None,
+            PermissionMode::DangerFullAccess,
+            None,
+            state,
+        )
+        .expect("runtime should build");
+        assert_eq!(read_log(&lifecycle_log), "init\n");
+        assert_eq!(read_log(&spawn_log), "spawn\n");
+
+        for turn in 0..2 {
+            // An unrelated settings edit (a new deny rule) still lets the state be reused.
+            let mut edited = settings.clone();
+            edited["permissions"] = json!({"deny": [format!("Bash(turn-{turn})")]});
+            fs::write(config_home.join("settings.json"), edited.to_string())
+                .expect("edit settings");
+            let shared = with_current_dir(&workspace, || current.reusable_state())
+                .expect("settings should load")
+                .expect("unchanged plugin and MCP settings should be reusable");
+            let mut next = build_turn(shared);
+            next.take_over_from(&mut current)
+                .expect("handover should succeed");
+            drop(std::mem::replace(&mut current, next));
+        }
+
+        // The MCP server from startup is still the one answering: no respawn happened.
+        let output = current
+            .mcp_state
+            .as_ref()
+            .expect("mcp state")
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .call_tool("mcp__alpha__echo", Some(json!({"text": "still here"})))
+            .expect("mcp tool should still be callable");
+        assert!(output.contains("still here"));
+        assert_eq!(read_log(&lifecycle_log), "init\n");
+        assert_eq!(read_log(&spawn_log), "spawn\n");
+
+        // Changing the MCP configuration requires a full rebuild.
+        let mut changed = settings.clone();
+        changed["mcpServers"]["beta"] = json!({"command": "true"});
+        fs::write(config_home.join("settings.json"), changed.to_string())
+            .expect("change mcp settings");
+        assert!(with_current_dir(&workspace, || current.reusable_state())
+            .expect("settings should load")
+            .is_none());
+
+        drop(current);
+        assert_eq!(read_log(&lifecycle_log), "init\nshutdown\n");
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
     }
 
     #[test]
