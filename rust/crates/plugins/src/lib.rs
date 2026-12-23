@@ -124,6 +124,7 @@ pub struct PluginManifest {
     pub lifecycle: PluginLifecycle,
     #[serde(default)]
     pub tools: Vec<PluginToolManifest>,
+    /// Metadata only; see [`PluginCommandManifest`].
     #[serde(default)]
     pub commands: Vec<PluginCommandManifest>,
 }
@@ -211,6 +212,13 @@ pub struct PluginToolDefinition {
     pub input_schema: Value,
 }
 
+/// A `commands` entry of a plugin manifest.
+///
+/// Commands are parsed and validated for shape only (non-empty `name`,
+/// `description` and `command`, unique names). They are **not** loaded: no slash
+/// command is registered for them and `command` is never executed, so the file it
+/// names is not required to exist. Use `hooks`, `lifecycle` or `tools` for plugin
+/// behaviour that should run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCommandManifest {
     pub name: String,
@@ -1712,7 +1720,7 @@ fn build_plugin_manifest(
         &mut errors,
     );
     let tools = build_manifest_tools(root, raw.tools, &mut errors);
-    let commands = build_manifest_commands(root, raw.commands, &mut errors);
+    let commands = build_manifest_commands(raw.commands, &mut errors);
 
     if !errors.is_empty() {
         return Err(PluginError::ManifestValidation(errors));
@@ -1844,7 +1852,6 @@ fn build_manifest_tools(
 }
 
 fn build_manifest_commands(
-    root: &Path,
     commands: Vec<PluginCommandManifest>,
     errors: &mut Vec<PluginManifestValidationError>,
 ) -> Vec<PluginCommandManifest> {
@@ -1875,14 +1882,14 @@ fn build_manifest_commands(
                 name: Some(name.clone()),
             });
         }
+        // Commands are metadata only (see `PluginCommandManifest`): their target is never
+        // executed, so only its presence is checked, not that the file exists.
         if command.command.trim().is_empty() {
             errors.push(PluginManifestValidationError::EmptyEntryField {
                 kind: "command",
                 field: "command",
                 name: Some(name.clone()),
             });
-        } else {
-            validate_command_entry(root, &command.command, "command", errors);
         }
         validated.push(command);
     }
@@ -2726,14 +2733,51 @@ mod tests {
                     PluginManifestValidationError::PathIsDirectory { kind, path }
                     if *kind == "tool" && path.ends_with(Path::new("tools/tool-dir"))
                 )));
-                assert!(errors.iter().any(|error| matches!(
+                // Manifest `commands` are metadata only (never executed), so their
+                // `command` path is not required to exist or to be a file.
+                assert!(!errors.iter().any(|error| matches!(
                     error,
-                    PluginManifestValidationError::PathIsDirectory { kind, path }
-                    if *kind == "command" && path.ends_with(Path::new("commands/sync-dir"))
+                    PluginManifestValidationError::PathIsDirectory { kind, .. }
+                        | PluginManifestValidationError::MissingPath { kind, .. }
+                    if *kind == "command"
                 )));
             }
             other => panic!("expected manifest validation errors, got {other}"),
         }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn load_plugin_from_directory_does_not_require_files_for_metadata_only_commands() {
+        // given
+        let root = temp_dir("manifest-metadata-commands");
+        write_file(
+            root.join(MANIFEST_FILE_NAME).as_path(),
+            r#"{
+  "name": "metadata-commands",
+  "version": "1.0.0",
+  "description": "Commands are parsed but not loaded",
+  "commands": [
+    {"name": "sync", "description": "Sync command", "command": "./commands/missing.sh"},
+    {"name": "review", "description": "Review prompt", "command": "commands/review.md"}
+  ]
+}"#,
+        );
+
+        // when
+        let manifest = load_plugin_from_directory(&root);
+
+        // then
+        let manifest = manifest.expect("metadata-only commands should not require files");
+        assert_eq!(
+            manifest
+                .commands
+                .iter()
+                .map(|command| command.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sync", "review"]
+        );
 
         let _ = fs::remove_dir_all(root);
     }
