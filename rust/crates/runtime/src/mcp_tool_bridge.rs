@@ -175,11 +175,15 @@ impl McpToolRegistry {
     #[allow(clippy::await_holding_lock)]
     fn spawn_tool_call(
         manager: Arc<Mutex<McpServerManager>>,
-        qualified_tool_name: String,
+        server_name: String,
+        tool_name: String,
         arguments: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, String> {
         let join_handle = std::thread::Builder::new()
-            .name(format!("mcp-tool-call-{qualified_tool_name}"))
+            .name(format!(
+                "mcp-tool-call-{}",
+                mcp_tool_name(&server_name, &tool_name)
+            ))
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -195,10 +199,30 @@ impl McpToolRegistry {
                             .discover_tools()
                             .await
                             .map_err(|error| error.to_string())?;
-                        let response = manager
-                            .call_tool(&qualified_tool_name, arguments)
-                            .await
-                            .map_err(|error| error.to_string());
+                        // Follow the route discovery registered. Recomputing the qualified
+                        // name would reach another server's tool when two names collide.
+                        let response = match manager.qualified_tool_name(&server_name, &tool_name) {
+                            Some(qualified_tool_name) => manager
+                                .call_tool(&qualified_tool_name, arguments)
+                                .await
+                                .map_err(|error| error.to_string()),
+                            None => Err(manager
+                                .name_collisions()
+                                .iter()
+                                .find(|collision| {
+                                    collision.dropped_server == server_name
+                                        && collision.dropped_tool == tool_name
+                                })
+                                .map_or_else(
+                                    || {
+                                        format!(
+                                            "MCP server `{server_name}` did not list tool \
+                                             `{tool_name}`"
+                                        )
+                                    },
+                                    ToString::to_string,
+                                )),
+                        };
                         let shutdown = manager.shutdown().await.map_err(|error| error.to_string());
 
                         match (response, shutdown) {
@@ -269,7 +293,8 @@ impl McpToolRegistry {
 
         Self::spawn_tool_call(
             manager,
-            mcp_tool_name(server_name, tool_name),
+            server_name.to_string(),
+            tool_name.to_string(),
             (!arguments.is_null()).then(|| arguments.clone()),
         )
     }
@@ -843,6 +868,55 @@ mod tests {
         assert_eq!(result["structuredContent"]["server"], "srv");
         assert_eq!(result["structuredContent"]["echoed"], "world");
         assert_eq!(result["content"][0]["text"], "srv:world");
+
+        cleanup_script(&script_path);
+    }
+
+    #[test]
+    fn colliding_qualified_names_never_route_a_call_to_another_servers_tool() {
+        // `a.b` and `a_b` both normalize to `mcp__a_b__echo`; `a.b` sorts first and keeps it.
+        let script_path = write_bridge_mcp_server_script();
+        let root = script_path.parent().expect("script parent");
+        let servers = BTreeMap::from([
+            (
+                "a.b".to_string(),
+                manager_server_config(&script_path, "a.b", &root.join("dotted.log")),
+            ),
+            (
+                "a_b".to_string(),
+                manager_server_config(&script_path, "a_b", &root.join("underscored.log")),
+            ),
+        ]);
+        let registry = McpToolRegistry::new();
+        for server_name in ["a.b", "a_b"] {
+            registry.register_server(
+                server_name,
+                McpConnectionStatus::Connected,
+                vec![McpToolInfo {
+                    name: "echo".into(),
+                    description: None,
+                    input_schema: None,
+                }],
+                vec![],
+                None,
+            );
+        }
+        registry
+            .set_manager(Arc::new(Mutex::new(McpServerManager::from_servers(
+                &servers,
+            ))))
+            .expect("manager should only be set once");
+        let arguments = serde_json::json!({"text": "hi"});
+
+        let kept = registry
+            .call_tool("a.b", "echo", &arguments)
+            .expect("the tool that kept the name is callable");
+        assert_eq!(kept["structuredContent"]["server"], "a.b");
+
+        let error = registry
+            .call_tool("a_b", "echo", &arguments)
+            .expect_err("the dropped tool must not run the other server's tool");
+        assert!(error.contains("collides"), "{error}");
 
         cleanup_script(&script_path);
     }
