@@ -3071,8 +3071,15 @@ fn dedupe_hits(hits: &mut Vec<SearchHit>) {
 }
 
 fn execute_todo_write(input: TodoWriteInput) -> Result<TodoWriteOutput, String> {
+    // Serialize read-modify-write cycles within this process; each store is
+    // replaced atomically, so a reader never sees a torn file.
+    static TODO_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     validate_todos(&input.todos)?;
     let store_path = todo_store_path()?;
+    let _store_guard = TODO_STORE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let old_todos = if store_path.exists() {
         serde_json::from_str::<Vec<TodoItem>>(
             &std::fs::read_to_string(&store_path).map_err(|error| error.to_string())?,
@@ -3092,12 +3099,9 @@ fn execute_todo_write(input: TodoWriteInput) -> Result<TodoWriteOutput, String> 
         input.todos.clone()
     };
 
-    if let Some(parent) = store_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    std::fs::write(
+    write_file_atomically(
         &store_path,
-        serde_json::to_string_pretty(&persisted).map_err(|error| error.to_string())?,
+        &serde_json::to_string_pretty(&persisted).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
 
@@ -3144,12 +3148,84 @@ fn validate_todos(todos: &[TodoItem]) -> Result<(), String> {
     Ok(())
 }
 
+/// The todo list of the caller: each sub-agent keeps its own list next to
+/// its manifest, so concurrent sub-agents cannot overwrite each other's (or
+/// the session's) list. The session itself uses `CLAWD_TODO_STORE`, or
+/// `<cwd>/.clawd-todos.json`.
 fn todo_store_path() -> Result<std::path::PathBuf, String> {
+    if let Some(agent_id) = current_agent_id() {
+        return Ok(agent_store_dir()?.join(format!("{agent_id}.todos.json")));
+    }
     if let Ok(path) = std::env::var("CLAWD_TODO_STORE") {
         return Ok(std::path::PathBuf::from(path));
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     Ok(cwd.join(".clawd-todos.json"))
+}
+
+/// Replace `path` with `contents` through a uniquely named temporary file in
+/// the same directory, so the file is always either the old or the new
+/// version.
+fn write_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .map_or_else(|| "store".into(), |name| name.to_string_lossy());
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .and_then(|mut file| {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp_path, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+thread_local! {
+    /// Sub-agent whose tool call is running on this thread, if any.
+    static CURRENT_AGENT_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Marks this thread as running a sub-agent's tool call until dropped.
+struct AgentToolScope {
+    previous: Option<String>,
+}
+
+impl AgentToolScope {
+    fn enter(agent_id: &str) -> Self {
+        let previous = CURRENT_AGENT_ID.with(|current| current.replace(Some(agent_id.to_string())));
+        Self { previous }
+    }
+}
+
+impl Drop for AgentToolScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CURRENT_AGENT_ID.with(|current| *current.borrow_mut() = previous);
+    }
+}
+
+fn current_agent_id() -> Option<String> {
+    CURRENT_AGENT_ID.with(|current| current.borrow().clone())
 }
 
 fn resolve_skill_path(skill: &str) -> Result<std::path::PathBuf, String> {
@@ -3336,7 +3412,8 @@ fn build_agent_runtime(
     let api_client = ProviderRuntimeClient::new(model, allowed_tools.clone())?;
     let permission_policy = agent_permission_policy();
     let tool_executor = SubagentToolExecutor::new(allowed_tools)
-        .with_enforcer(PermissionEnforcer::new(permission_policy.clone()));
+        .with_enforcer(PermissionEnforcer::new(permission_policy.clone()))
+        .with_agent_id(job.manifest.agent_id.clone());
     Ok(ConversationRuntime::new(
         Session::new(),
         api_client,
@@ -3731,6 +3808,7 @@ impl ApiClient for ProviderRuntimeClient {
 struct SubagentToolExecutor {
     allowed_tools: BTreeSet<String>,
     enforcer: Option<PermissionEnforcer>,
+    agent_id: Option<String>,
 }
 
 impl SubagentToolExecutor {
@@ -3738,11 +3816,19 @@ impl SubagentToolExecutor {
         Self {
             allowed_tools,
             enforcer: None,
+            agent_id: None,
         }
     }
 
     fn with_enforcer(mut self, enforcer: PermissionEnforcer) -> Self {
         self.enforcer = Some(enforcer);
+        self
+    }
+
+    /// Run tool calls on behalf of `agent_id`, so per-agent state such as the
+    /// todo list stays separate from other agents and the session.
+    fn with_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        self.agent_id = Some(agent_id.into());
         self
     }
 }
@@ -3756,6 +3842,7 @@ impl ToolExecutor for SubagentToolExecutor {
         }
         let value = serde_json::from_str(input)
             .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
+        let _scope = self.agent_id.as_deref().map(AgentToolScope::enter);
         execute_tool_with_enforcer(self.enforcer.as_ref(), tool_name, &value)
             .map_err(ToolError::new)
     }
@@ -6090,6 +6177,101 @@ mod tests {
             3
         );
         assert!(second_output["verificationNudgeNeeded"].is_null());
+    }
+
+    #[test]
+    fn todo_write_keeps_each_sub_agent_list_separate_and_atomic() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = temp_path("todo-scopes");
+        let main_store = root.join("session").join("todos.json");
+        let agent_store = root.join("agents");
+        std::env::set_var("CLAWD_TODO_STORE", &main_store);
+        std::env::set_var("CLAWD_AGENT_STORE", &agent_store);
+        let todo = |content: &str| {
+            json!({ "todos": [
+                {"content": content, "activeForm": content, "status": "in_progress"}
+            ] })
+        };
+        let old_contents = |output: &str| -> Vec<String> {
+            let output: serde_json::Value = serde_json::from_str(output).expect("json");
+            output["oldTodos"]
+                .as_array()
+                .expect("oldTodos")
+                .iter()
+                .map(|item| item["content"].as_str().expect("content").to_string())
+                .collect()
+        };
+        let allowed = ["TodoWrite".to_string()]
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+
+        execute_tool("TodoWrite", &todo("session task")).expect("session write");
+        let mut agent = SubagentToolExecutor::new(allowed.clone()).with_agent_id("agent-one");
+        let agent_first = agent
+            .execute("TodoWrite", &todo("agent task").to_string())
+            .expect("agent write");
+        assert!(old_contents(&agent_first).is_empty());
+        let session_second =
+            execute_tool("TodoWrite", &todo("session task 2")).expect("session write");
+        assert_eq!(old_contents(&session_second), vec!["session task"]);
+
+        let handles = (0..6)
+            .map(|worker| {
+                let allowed = allowed.clone();
+                thread::spawn(move || {
+                    let mut agent = SubagentToolExecutor::new(allowed)
+                        .with_agent_id(format!("agent-par-{worker}"));
+                    for round in 0..20 {
+                        let content = format!("worker {worker} round {round}");
+                        let output = agent
+                            .execute(
+                                "TodoWrite",
+                                &json!({ "todos": [
+                                    {"content": content, "activeForm": "Working", "status": "pending"}
+                                ] })
+                                .to_string(),
+                            )
+                            .expect("concurrent agent write");
+                        let output: serde_json::Value =
+                            serde_json::from_str(&output).expect("json");
+                        if round > 0 {
+                            assert_eq!(
+                                output["oldTodos"][0]["content"],
+                                format!("worker {worker} round {}", round - 1)
+                            );
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().expect("agent thread");
+        }
+
+        let session_list: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&main_store).expect("session store"))
+                .expect("session json");
+        assert_eq!(session_list[0]["content"], "session task 2");
+        for worker in 0..6 {
+            let path = agent_store.join(format!("agent-par-{worker}.todos.json"));
+            let list: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&path).expect("agent store"))
+                    .expect("agent json");
+            assert_eq!(list[0]["content"], format!("worker {worker} round 19"));
+        }
+        let leftovers = [main_store.parent().expect("parent"), agent_store.as_path()]
+            .iter()
+            .flat_map(|dir| fs::read_dir(dir).expect("read dir"))
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        std::env::remove_var("CLAWD_TODO_STORE");
+        std::env::remove_var("CLAWD_AGENT_STORE");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
