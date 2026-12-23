@@ -2177,7 +2177,9 @@ fn run_lifecycle_commands(
 fn resolve_local_source(source: &str) -> Result<PathBuf, PluginError> {
     let path = PathBuf::from(source);
     if path.exists() {
-        Ok(path)
+        // Store a canonical absolute path: the source is re-read by `update`, which
+        // may run from a different working directory than the original install.
+        Ok(fs::canonicalize(&path)?)
     } else {
         Err(PluginError::NotFound(format!(
             "plugin source `{source}` was not found"
@@ -3230,6 +3232,46 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(bundled_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_records_canonical_absolute_path_for_relative_local_sources() {
+        // given
+        let config_home = temp_dir("relative-home");
+        let source_root = temp_dir("relative-source");
+        write_external_plugin(&source_root, "relative-demo", "1.0.0");
+        // Reach the source through a relative path from the (unchanged) process cwd.
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut relative_source = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            relative_source.push("..");
+        }
+        let relative_source =
+            relative_source.join(source_root.strip_prefix("/").expect("absolute temp dir"));
+        assert!(relative_source.is_relative());
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+
+        // when
+        manager
+            .install(relative_source.to_str().expect("utf8 path"))
+            .expect("install from relative path should succeed");
+
+        // then
+        let registry = manager.load_registry().expect("registry should load");
+        let record = registry
+            .plugins
+            .get("relative-demo@external")
+            .expect("installed record");
+        assert_eq!(
+            record.source,
+            PluginInstallSource::LocalPath {
+                path: fs::canonicalize(&source_root).expect("canonical source"),
+            }
+        );
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
     }
 
     #[test]
