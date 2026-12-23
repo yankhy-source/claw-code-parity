@@ -801,14 +801,31 @@ impl PluginRegistry {
         self.plugins.iter().map(RegisteredPlugin::summary).collect()
     }
 
+    /// Hooks of all enabled plugins as shell command lines, ready for `sh -c`.
+    ///
+    /// Path entries from a manifest are resolved to absolute paths at load time; here
+    /// they are quoted (so paths with spaces or quotes survive the shell) and scripts
+    /// without the executable bit are run through `sh`.
     pub fn aggregated_hooks(&self) -> Result<PluginHooks, PluginError> {
-        self.plugins
+        let hooks = self
+            .plugins
             .iter()
             .filter(|plugin| plugin.is_enabled())
             .try_fold(PluginHooks::default(), |acc, plugin| {
                 plugin.validate()?;
-                Ok(acc.merged_with(plugin.hooks()))
-            })
+                Ok::<_, PluginError>(acc.merged_with(plugin.hooks()))
+            })?;
+        let to_command_lines = |entries: Vec<String>| -> Vec<String> {
+            entries
+                .iter()
+                .map(|entry| hook_command_line(entry))
+                .collect()
+        };
+        Ok(PluginHooks {
+            pre_tool_use: to_command_lines(hooks.pre_tool_use),
+            post_tool_use: to_command_lines(hooks.post_tool_use),
+            post_tool_use_failure: to_command_lines(hooks.post_tool_use_failure),
+        })
     }
 
     pub fn aggregated_tools(&self) -> Result<Vec<PluginTool>, PluginError> {
@@ -2049,6 +2066,48 @@ fn is_literal_command(entry: &str) -> bool {
     !entry.starts_with("./") && !entry.starts_with("../") && !Path::new(entry).is_absolute()
 }
 
+/// Turns a resolved hook entry into a shell command line. Literal commands are
+/// already shell syntax; path entries become a quoted path (see [`path_command_line`]).
+fn hook_command_line(entry: &str) -> String {
+    if is_literal_command(entry) {
+        entry.to_string()
+    } else {
+        path_command_line(Path::new(entry))
+    }
+}
+
+/// Shell command line that runs the file at `path`: executables run directly (so any
+/// shebang interpreter or binary works) and other files are handed to `sh`, so plain
+/// scripts without the executable bit keep working. The path is always quoted.
+pub(crate) fn path_command_line(path: &Path) -> String {
+    let display = path.display().to_string();
+    if cfg!(windows) {
+        format!("\"{display}\"")
+    } else if is_executable_file(path) {
+        shell_quote(&display)
+    } else {
+        format!("sh {}", shell_quote(&display))
+    }
+}
+
+/// POSIX single-quote escaping: `it's` becomes `'it'\''s'`.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(_path: &Path) -> bool {
+    false
+}
+
 fn run_lifecycle_commands(
     metadata: &PluginMetadata,
     lifecycle: &PluginLifecycle,
@@ -2060,7 +2119,12 @@ fn run_lifecycle_commands(
     }
 
     for command in commands {
-        let mut process = if Path::new(command).exists() {
+        let path = Path::new(command);
+        let mut process = if is_executable_file(path) {
+            // Run executables (python scripts, binaries, ...) directly instead of
+            // feeding them to `sh`, which only understands shell scripts.
+            Command::new(path)
+        } else if path.exists() {
             if cfg!(windows) {
                 let mut process = Command::new("cmd");
                 process.arg("/C").arg(command);
@@ -3508,6 +3572,98 @@ mod tests {
         );
         assert_eq!(ignored_output, Ok("ignored stdin".to_string()));
         assert_eq!(chatty_output.map(|output| output.len()), Ok(262_144));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aggregated_hooks_are_shell_safe_for_spaced_and_non_executable_paths() {
+        // given
+        let config_home = temp_dir("hook quoting home");
+        let source_root = temp_dir("hook quoting source");
+        write_file(
+            &source_root.join("hooks").join("plain hook.sh"),
+            "printf 'plain hook ran'\n",
+        );
+        write_executable(
+            &source_root.join("hooks").join("it's python.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.stdout.write('python hook ran')\n",
+        );
+        write_file(
+            &source_root.join(MANIFEST_FILE_NAME),
+            r#"{"name":"quoting","version":"1.0.0","description":"hook quoting","hooks":{"PreToolUse":["./hooks/plain hook.sh","./hooks/it's python.py"]}}"#,
+        );
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(source_root.to_str().expect("utf8 path"))
+            .expect("install should succeed");
+
+        // when
+        let hooks = manager.aggregated_hooks().expect("hooks should aggregate");
+
+        // then
+        assert_eq!(hooks.pre_tool_use.len(), 2);
+        for (command, expected) in hooks
+            .pre_tool_use
+            .iter()
+            .zip(["plain hook ran", "python hook ran"])
+        {
+            // The runtime hook runner executes plugin hooks through `sh -c`.
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(command)
+                .output()
+                .expect("sh should start");
+            assert!(
+                output.status.success(),
+                "`{command}` failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        }
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_path_commands_run_executables_directly_and_scripts_through_sh() {
+        // given
+        let root = temp_dir("lifecycle direct exec");
+        write_executable(
+            &root.join("lifecycle").join("init.py"),
+            "#!/usr/bin/env python3\nwith open('lifecycle.log', 'a') as log:\n    log.write('init python\\n')\n",
+        );
+        write_file(
+            &root.join("lifecycle").join("shutdown.sh"),
+            "printf 'shutdown sh\\n' >> lifecycle.log\n",
+        );
+        write_file(
+            &root.join(MANIFEST_FILE_NAME),
+            r#"{"name":"direct","version":"1.0.0","description":"direct exec","lifecycle":{"Init":["./lifecycle/init.py"],"Shutdown":["./lifecycle/shutdown.sh"]}}"#,
+        );
+        let definition = load_plugin_definition(
+            &root,
+            PluginKind::External,
+            root.display().to_string(),
+            EXTERNAL_MARKETPLACE,
+        )
+        .expect("plugin should load");
+        let registry = PluginRegistry::new(vec![RegisteredPlugin::new(definition, true)]);
+
+        // when
+        let init = registry.initialize();
+        let shutdown = registry.shutdown();
+
+        // then
+        assert!(init.is_ok(), "{init:?}");
+        assert!(shutdown.is_ok(), "{shutdown:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("lifecycle.log")).expect("log"),
+            "init python\nshutdown sh\n"
+        );
 
         let _ = fs::remove_dir_all(root);
     }

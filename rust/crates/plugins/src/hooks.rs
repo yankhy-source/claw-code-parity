@@ -286,10 +286,14 @@ fn shell_command(command: &str) -> CommandWithStdin {
         CommandWithStdin::new(command_builder)
     };
 
+    // A bare path (as opposed to the quoted command lines produced by
+    // `PluginRegistry::aggregated_hooks`) runs directly when executable, else via `sh`.
     #[cfg(not(windows))]
     let command_builder = if Path::new(command).exists() {
         let mut command_builder = Command::new("sh");
-        command_builder.arg(command);
+        command_builder
+            .arg("-c")
+            .arg(crate::path_command_line(Path::new(command)));
         CommandWithStdin::new(command_builder)
     } else {
         let mut command_builder = Command::new("sh");
@@ -502,6 +506,41 @@ mod tests {
             post,
             HookRunResult::allow(vec!["ignored stdin".to_string()])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_hook_paths_run_executables_directly_and_scripts_through_sh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // given
+        let root = temp_dir("bare paths");
+        fs::create_dir_all(&root).expect("root");
+        let python = root.join("hook with space.py");
+        fs::write(
+            &python,
+            "#!/usr/bin/env python3\nimport sys\nsys.stdout.write('python hook')\n",
+        )
+        .expect("write python hook");
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let script = root.join("plain.sh");
+        fs::write(&script, "printf 'plain hook'\n").expect("write plain hook");
+        let runner = HookRunner::new(crate::PluginHooks {
+            pre_tool_use: vec![python.display().to_string(), script.display().to_string()],
+            post_tool_use: Vec::new(),
+            post_tool_use_failure: Vec::new(),
+        });
+
+        // when
+        let result = runner.run_pre_tool_use("Read", r#"{"path":"README.md"}"#);
+
+        // then
+        assert_eq!(
+            result,
+            HookRunResult::allow(vec!["python hook".to_string(), "plain hook".to_string()])
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

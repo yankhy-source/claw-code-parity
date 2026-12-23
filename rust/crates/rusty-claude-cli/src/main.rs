@@ -7574,10 +7574,20 @@ UU conflicted.rs",
             .expect("plugin state should load");
         let pre_hooks = state.feature_config.hooks().pre_tool_use();
         assert_eq!(pre_hooks.len(), 1);
+        // Plugin hooks are merged as quoted shell command lines (the fixture script has
+        // no exec bit, so it runs through `sh`) and must actually run via `sh -c`.
         assert!(
-            pre_hooks[0].ends_with("hooks/pre.sh"),
-            "expected installed plugin hook path, got {pre_hooks:?}"
+            pre_hooks[0].ends_with("hooks/pre.sh'"),
+            "expected quoted installed plugin hook path, got {pre_hooks:?}"
         );
+        let hook_result = runtime::HookRunner::from_feature_config(&state.feature_config)
+            .run_pre_tool_use("Read", r#"{"path":"README.md"}"#);
+        assert!(
+            !hook_result.is_failed() && !hook_result.is_denied(),
+            "plugin hook should run: {:?}",
+            hook_result.messages()
+        );
+        assert_eq!(hook_result.messages(), ["plugin pre hook".to_string()]);
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
