@@ -33,6 +33,10 @@ pub const MAX_MEMORY_PROMPT_CHARS: usize = 6_000;
 const MAX_PROMPT_ENTRY_CHARS: usize = 500;
 /// Setting this environment variable to `1`/`true` disables prompt injection.
 pub const MEMORY_DISABLE_ENV: &str = "CLAW_DISABLE_MEMORY";
+/// Overrides where the user-scope memory lives, e.g. a folder that iCloud
+/// Drive, Dropbox or Syncthing keeps in sync so every device shares one
+/// personal memory. A leading `~/` is expanded from `$HOME`.
+pub const MEMORY_DIR_ENV: &str = "CLAW_MEMORY_DIR";
 
 const MEMORY_DIR: &str = "memory";
 const ENTRY_EXTENSION: &str = "md";
@@ -255,7 +259,7 @@ impl MemoryStore {
     #[must_use]
     pub fn discover(cwd: &Path) -> Self {
         let config_home = default_config_home();
-        let user_dir = config_home.join(MEMORY_DIR);
+        let user_dir = user_memory_dir(&config_home);
         let project_dir = project_root(cwd, &config_home)
             .join(".claw")
             .join(MEMORY_DIR);
@@ -628,6 +632,17 @@ fn detect_secret(content: &str) -> Option<&'static str> {
         .iter()
         .find(|(_, regex)| regex.is_match(content))
         .map(|(label, _)| *label)
+}
+
+fn user_memory_dir(config_home: &Path) -> PathBuf {
+    let Some(raw) = std::env::var_os(MEMORY_DIR_ENV).filter(|value| !value.is_empty()) else {
+        return config_home.join(MEMORY_DIR);
+    };
+    let raw = PathBuf::from(raw);
+    match (raw.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => raw,
+    }
 }
 
 fn project_root(cwd: &Path, config_home: &Path) -> PathBuf {
@@ -1148,6 +1163,38 @@ mod tests {
             "the user's config home is not a project marker"
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn user_memory_dir_can_point_at_a_synced_folder() {
+        let _guard = crate::test_env_lock();
+        let original_dir = std::env::var_os(super::MEMORY_DIR_ENV);
+        let original_home = std::env::var_os("HOME");
+        let config_home = PathBuf::from("/cfg/.claw");
+
+        std::env::remove_var(super::MEMORY_DIR_ENV);
+        let default_dir = super::user_memory_dir(&config_home);
+        std::env::set_var(super::MEMORY_DIR_ENV, "/sync/claw-memory");
+        let absolute = super::user_memory_dir(&config_home);
+        std::env::set_var("HOME", "/home/modou");
+        std::env::set_var(super::MEMORY_DIR_ENV, "~/iCloud/claw");
+        let tilde = super::user_memory_dir(&config_home);
+        std::env::set_var(super::MEMORY_DIR_ENV, "");
+        let empty = super::user_memory_dir(&config_home);
+
+        match original_dir {
+            Some(value) => std::env::set_var(super::MEMORY_DIR_ENV, value),
+            None => std::env::remove_var(super::MEMORY_DIR_ENV),
+        }
+        match original_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+
+        assert_eq!(default_dir, config_home.join("memory"));
+        assert_eq!(absolute, PathBuf::from("/sync/claw-memory"));
+        assert_eq!(tilde, PathBuf::from("/home/modou/iCloud/claw"));
+        assert_eq!(empty, config_home.join("memory"));
     }
 
     #[test]

@@ -89,7 +89,7 @@ pub use mcp_stdio::{
 pub use memory::{
     render_memory_section, MemoryEntry, MemoryError, MemoryKind, MemoryScope, MemoryStats,
     MemoryStore, NewMemory, RememberOutcome, ScoredMemory, MAX_MEMORY_CHARS,
-    MAX_MEMORY_PROMPT_CHARS, MEMORY_DISABLE_ENV,
+    MAX_MEMORY_PROMPT_CHARS, MEMORY_DIR_ENV, MEMORY_DISABLE_ENV,
 };
 pub use oauth::{
     clear_oauth_credentials, code_challenge_s256, credentials_path, generate_pkce_pair,
