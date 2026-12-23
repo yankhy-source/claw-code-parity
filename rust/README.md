@@ -229,13 +229,15 @@ WantedBy=timers.target
 Claw can record a local, metadata-only trace of each session. It is **off by default** and nothing
 is sent anywhere: the trace is a file on your machine.
 
-- **Turn it on** with `"telemetry": {"enabled": true}` in your user settings
-  (`~/.claw/settings.json`, `~/.claw.json`), or with `CLAW_TELEMETRY=1` (`1`/`true`/`yes`/`on`;
+- **Turn it on** with `"telemetry": {"enabled": true}` (or the short form `"telemetry": true`;
+  `false` turns it off) in your user settings (`~/.claw/settings.json`, `~/.claw.json`), or with `CLAW_TELEMETRY=1` (`1`/`true`/`yes`/`on`;
   `0`/`false`/`no`/`off` turns it off and overrides the settings; other values are ignored). The
   workspace files (`.claw.json`, `.claw/settings.json` and `.claw/settings.local.json`) can come
   from the repository, so they can turn telemetry off but not on; such an attempt is shown in
   `/telemetry`. Settings that fail to load keep it off (unless `CLAW_TELEMETRY` turns it on), and
-  `/telemetry` shows the error.
+  `/telemetry` shows the error. Any other value of `telemetry` (a string, or a non-boolean
+  `enabled`) is a settings error like any malformed setting, and fails the settings load (and with
+  it every turn) until it is fixed.
 - **`CLAW_DISABLE_TELEMETRY=1` always turns it off** (any non-empty value except
   `0`/`false`/`no`/`off`), whatever the settings and `CLAW_TELEMETRY` say.
 - **Where:** `$CLAW_CONFIG_HOME/telemetry/<session-id>.jsonl` (default
@@ -243,9 +245,14 @@ is sent anywhere: the trace is a file on your machine.
   while the config home is a relative path or lies inside the working directory (unless that is
   your home directory itself): a repository could then decide where the files go. A relative
   config home (a relative `CLAW_CONFIG_HOME` or `HOME`, or no home directory at all) never
-  holds user settings either. The directory is kept at mode `0700` and the files
-  at `0600`; an existing directory or file that others can read is tightened. A file is rotated when the next line would take it past 4 MiB: the active
-  file becomes `<session-id>.jsonl.1`, older ones shift to `.2`, and only 2 rotated files are kept.
+  holds user settings either. On Unix the directory is kept at mode `0700` and the files at
+  `0600`, and an existing directory or file that others can read is tightened; a telemetry
+  directory or file that is a symbolic link or belongs to another user is not written to. On
+  other systems the files get the permissions they inherit from the directory. A file is rotated
+  when the next line would take it past 4 MiB: the active file becomes `<session-id>.jsonl.1`,
+  older ones shift to `.2`, and only 2 rotated files are kept. That limit is per session: every
+  REPL session, `claw prompt` and cron turn adds a file, and claw never deletes them, so the
+  directory keeps growing until you delete old files yourself.
 - **Never blocks or fails a turn:** lines are handed to a background writer through a bounded
   queue; if it falls behind, events are dropped (and counted in `/telemetry`). If the file cannot
   be written, one `warning: telemetry: could not write …` line goes to stderr and later errors are
@@ -253,8 +260,11 @@ is sent anywhere: the trace is a file on your machine.
   lack its last events and `session_ended`.
 - **`/telemetry`** in the REPL (or `/telemetry` with `--resume`), and `claw telemetry status`
   outside it, show whether telemetry is on and why, the directory, this session's file and its
-  size, and how to turn it on or off. Settings changes apply from the next turn: turning
-  telemetry off ends the recording (`session_ended`), turning it on starts a new one.
+  size, and how to turn it on or off. Settings changes apply from the next turn (and from the
+  next `/compact`, `/clear`, `/resume` or `/session`): turning telemetry off ends the recording
+  (`session_ended`), turning it on starts a new one. `telemetry` is a subcommand:
+  `claw telemetry <words>` no longer sends `telemetry <words>` as a one-shot prompt (use
+  `claw prompt "telemetry ..."` for that), and anything but `claw telemetry [status]` is an error.
 - **What is recorded:** the turns of the REPL and of `claw prompt`, plus `/compact` and session
   switches (`/clear`, `/resume`, `/session`) in the REPL. Commands run with `--resume` are not
   recorded (a `/compact` there leaves no `session_compacted` event), and neither are HTTP-level
@@ -276,16 +286,18 @@ attributes written; anything else is dropped before it reaches the file:
 | `turn_started` | none |
 | `assistant_iteration_completed` | `iteration`, `duration_ms` (model request), `assistant_blocks`, `pending_tool_use_count`, `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` |
 | `tool_execution_started` | `iteration`, `tool_name` |
-| `tool_execution_finished` | `iteration`, `tool_name`, `outcome` (`success`, `error`, `denied`, `cancelled`), `is_error`, `duration_ms` (only for tools that ran) |
+| `tool_execution_finished` | `iteration`, `tool_name`, `outcome` (`success`, `error`, `denied`, `cancelled`), `is_error`, `duration_ms` (only for tools that ran). `cancelled`: the turn was cancelled (Ctrl-C, or a cron timeout) before the tool started (no `duration_ms`) or while it ran and stopped it (with `duration_ms`) |
 | `turn_completed` | `iterations`, `duration_ms`, `assistant_messages`, `tool_results`, `prompt_cache_events`, and this turn's `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` |
 | `turn_failed` | `iteration`, `duration_ms`, `error_kind` (`api_request`, `invalid_response`, `max_iterations`, `cancelled`, `session_write`), `cancelled` |
 | `session_compacted` | `trigger` (`auto` or `manual`), `removed_message_count`, `context_input_tokens` (auto only) |
 
 Text attributes (`model`, `cli_version`, `tool_name`, `outcome`, `error_kind`, `trigger`) are kept
 only if they look like a label (letters, digits and `_-.:/@`, at most 128 characters) and are
-written as `invalid` otherwise. The model chooses the tool name of each tool call, so `tool_name`
-is written only for a tool claw has (built-in, plugin or MCP); any other name, which could be a
-path or a token, is written as `unknown`. Telemetry **never** records prompts, assistant text, tool
+written as `invalid` otherwise. That is a check of the shape only: a path or a token such as
+`/home/alice/notes.txt` or `sk-ant-…` passes it. What keeps such text out is that claw only puts
+fixed values and names it knows into these attributes: the model chooses the tool name of each
+tool call, so `tool_name` is written only for a tool claw has (built-in, plugin or MCP); any
+other name is written as `unknown`. Telemetry **never** records prompts, assistant text, tool
 inputs or outputs, file names or contents, error messages, secrets, or environment values.
 
 ## Model Aliases

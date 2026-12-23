@@ -78,8 +78,12 @@ impl TelemetryConfig {
             return Ok(());
         };
         let context = format!("{}: telemetry", path.display());
-        let telemetry = expect_object(telemetry, &context)?;
-        let Some(enabled) = optional_bool(telemetry, "enabled", &context)? else {
+        // `"telemetry": false` (or `true`) is short for `{"enabled": false}`.
+        let enabled = match telemetry {
+            JsonValue::Bool(enabled) => Some(*enabled),
+            telemetry => optional_bool(expect_object(telemetry, &context)?, "enabled", &context)?,
+        };
+        let Some(enabled) = enabled else {
             return Ok(());
         };
         if enabled && owner != ConfigSource::User {
@@ -2879,8 +2883,27 @@ mod tests {
         fs::write(cwd.join(".claw").join("settings.json"), off).expect("write project settings");
         assert_eq!(load().telemetry().enabled(), Some(false));
 
-        // Malformed values fail the load like other settings.
+        // `"telemetry": false` / `true` is short for `{"enabled": ...}`: switching telemetry
+        // off the natural way must not break the settings (and every turn with them).
+        fs::remove_file(cwd.join(".claw").join("settings.json")).expect("remove settings");
+        fs::write(&project, r#"{"telemetry": false}"#).expect("write project settings");
         fs::write(&user, r#"{"telemetry": true}"#).expect("write user settings");
+        let loaded = load();
+        assert_eq!(loaded.telemetry().enabled(), Some(false));
+        assert_eq!(loaded.telemetry().source(), Some(project.as_path()));
+        fs::remove_file(&project).expect("remove project settings");
+        let loaded = load();
+        assert_eq!(loaded.telemetry().enabled(), Some(true));
+        assert_eq!(loaded.telemetry().source(), Some(user.as_path()));
+        fs::write(&project, r#"{"telemetry": true}"#).expect("write project settings");
+        assert_eq!(
+            load().telemetry().ignored_workspace_enables(),
+            std::slice::from_ref(&project),
+            "the shorthand cannot turn it on from the workspace either"
+        );
+
+        // Other malformed values fail the load like other settings.
+        fs::write(&user, r#"{"telemetry": "on"}"#).expect("write user settings");
         let error = ConfigLoader::new(&cwd, &home)
             .load()
             .expect_err("a non-object telemetry value should fail");

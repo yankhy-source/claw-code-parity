@@ -356,6 +356,47 @@ fn settings_changes_turn_telemetry_on_and_off_from_the_next_turn() {
     assert_eq!(sequences, [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
 }
 
+/// Session switches read the settings again too: a user who turned telemetry off after the
+/// last turn gets no new session file from `/clear` (or `/resume`, `/session`).
+#[test]
+fn a_session_switch_after_turning_telemetry_off_records_nothing() {
+    const ON: &str = r#"{"telemetry": {"enabled": true}}"#;
+    const OFF: &str = r#"{"telemetry": {"enabled": false}}"#;
+    let workspace = Workspace::new("switch-off");
+    let settings = workspace.path("config-home").join("settings.json");
+    fs::write(&settings, ON).expect("user settings");
+    let flip = settings.clone();
+    // The user turns telemetry off while the first turn runs.
+    let api = ScriptedApi::spawn_with(move |index| {
+        fs::write(&flip, OFF).expect("turn telemetry off");
+        text_sse(&format!("answer {index}"))
+    });
+
+    let output = workspace.run_repl(&api.base_url, "first prompt\n/clear --confirm\n/exit\n");
+
+    let (stdout, stderr) = output_text(&output);
+    assert!(
+        output.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let files = workspace.telemetry_files();
+    assert_eq!(
+        files.len(),
+        1,
+        "only the session of the recorded turn has a file: {files:?}"
+    );
+    assert_eq!(
+        names(&records(&files[0])),
+        [
+            "session_started",
+            "turn_started",
+            "assistant_iteration_completed",
+            "turn_completed",
+            "session_ended",
+        ]
+    );
+}
+
 #[test]
 fn status_reports_settings_that_fail_to_load() {
     let workspace = Workspace::new("broken-settings");

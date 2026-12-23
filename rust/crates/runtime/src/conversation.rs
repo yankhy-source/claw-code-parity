@@ -518,6 +518,9 @@ where
                                 Err(error) => (error.to_string(), true),
                             };
                         let tool_duration = tool_started.elapsed();
+                        // A tool that Ctrl-C cut off returns an error; it was cancelled, not
+                        // failing.
+                        let cut_off = is_error && self.hook_abort_signal.is_aborted();
                         output = merge_hook_feedback(pre_hook_result.messages(), output, false);
 
                         let post_hook_result = if is_error {
@@ -555,7 +558,13 @@ where
                                 output,
                                 is_error,
                             ),
-                            if is_error { "error" } else { "success" },
+                            if cut_off {
+                                "cancelled"
+                            } else if is_error {
+                                "error"
+                            } else {
+                                "success"
+                            },
                             Some(tool_duration),
                         )
                     }
@@ -1480,6 +1489,47 @@ mod tests {
         assert_eq!(turn.attributes["output_tokens"], 10);
         assert_eq!(turn.attributes["cache_creation_input_tokens"], 2);
         assert_eq!(turn.attributes["cache_read_input_tokens"], 5);
+    }
+
+    /// A tool that Ctrl-C cuts off mid-run returns an error; the trace must say `cancelled`
+    /// (with the time it ran), not `error`, so a user cancel is not counted as a failing tool.
+    #[test]
+    fn session_trace_records_a_tool_cut_off_by_ctrl_c_as_cancelled() {
+        for cut_off in [true, false] {
+            let sink = Arc::new(MemoryTelemetrySink::default());
+            let tool_executor = StaticToolExecutor::new().register("add", move |_input| {
+                if cut_off {
+                    crate::current_tool_abort_signal()
+                        .expect("tools run with the turn's abort signal")
+                        .abort();
+                    Err(ToolError::new(
+                        "Command interrupted: the turn was cancelled",
+                    ))
+                } else {
+                    Err(ToolError::new("add failed"))
+                }
+            });
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                ScriptedApiClient { call_count: 0 },
+                tool_executor,
+                PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+                vec!["system".to_string()],
+            )
+            .with_session_tracer(SessionTracer::new("session-cut-off", sink.clone()));
+
+            let _ = runtime.run_turn("what is 2 + 2?", Some(&mut PromptAllowOnce));
+
+            let records = trace_records(&sink);
+            let tool = trace_named(&records, "tool_execution_finished");
+            assert_eq!(
+                tool.attributes["outcome"],
+                if cut_off { "cancelled" } else { "error" },
+                "cut off: {cut_off}"
+            );
+            assert_eq!(tool.attributes["is_error"], true);
+            assert!(tool.attributes["duration_ms"].is_u64(), "the tool ran");
+        }
     }
 
     #[test]

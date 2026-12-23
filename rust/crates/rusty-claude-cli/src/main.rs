@@ -2538,8 +2538,10 @@ impl LiveCli {
     }
 
     /// After a command that may have switched sessions (`/clear`, `/resume`, `/session`), the
-    /// previous session's telemetry ends and the new one's starts.
+    /// previous session's telemetry ends and the new one's starts. The settings are re-read
+    /// first, so a user who turned telemetry off gets no new session file from these commands.
     fn sync_telemetry_session(&mut self) {
+        self.telemetry.refresh_from_environment();
         self.telemetry.start_session(
             &self.session.id,
             &self.model,
@@ -2548,7 +2550,6 @@ impl LiveCli {
     }
 
     fn print_telemetry(&mut self) {
-        self.telemetry.refresh_from_environment();
         self.sync_telemetry_session();
         println!("{}", self.telemetry.render_report(Some(&self.session.id)));
     }
@@ -3275,6 +3276,8 @@ impl LiveCli {
         self.replace_runtime(runtime)?;
         self.persist_session()?;
         if !skipped {
+            // Settings turned off since the last turn end the recording instead.
+            self.telemetry.refresh_from_environment();
             self.telemetry.record_manual_compaction(removed);
         }
         println!("{}", format_compact_report(removed, kept, skipped));

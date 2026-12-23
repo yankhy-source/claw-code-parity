@@ -1,12 +1,16 @@
 //! The opt-in local session telemetry file: one JSONL file per session, written by a background
 //! thread and limited to an allowlist of metadata fields.
 //!
-//! Privacy is enforced here, at the last step before the disk, and not only by the code that
+//! What reaches the disk is limited here, at the last step, and not only by the code that
 //! records events: a [`SessionTracer`](crate::SessionTracer) may carry any attribute, but this
-//! sink writes nothing except the events and attributes listed in [`RECORDED_EVENTS`]. Text is
-//! only kept for a few label attributes (model, tool name, outcome, ...) and only when it looks
-//! like a label; prompts, tool inputs and outputs, file contents, error messages and environment
-//! values never reach the file.
+//! sink writes nothing except the events and attributes listed in [`RECORDED_EVENTS`], and
+//! numbers and booleans for all of them but a few label attributes (model, tool name, outcome,
+//! ...). Free text such as prompts, tool inputs and outputs or error messages therefore has no
+//! attribute to reach the file through. A label attribute is only kept when its text has the
+//! shape of a label, but that is a shape check, not a secret filter: a path or a token can have
+//! that shape. Keeping those out of the label attributes is up to the code that records events,
+//! which only puts fixed values and names claw knows into them (an unknown tool name the model
+//! made up is recorded as `unknown`).
 //!
 //! Writing never blocks or fails the caller: events go through a bounded queue (events beyond
 //! its capacity are dropped and counted), and I/O errors are reported once through the warning
