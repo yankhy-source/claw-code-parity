@@ -2492,14 +2492,8 @@ fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<(), PluginError
     ));
 
     let result = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
+        let mut file = create_atomic_temp_file(&target, &temp_path)?;
         file.write_all(contents)?;
-        if let Ok(metadata) = fs::metadata(&target) {
-            fs::set_permissions(&temp_path, metadata.permissions())?;
-        }
         file.sync_all()?;
         fs::rename(&temp_path, &target)
     })();
@@ -2507,6 +2501,30 @@ fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<(), PluginError
         let _ = fs::remove_file(&temp_path);
     }
     Ok(result?)
+}
+
+/// Creates the temp file for [`write_file_atomically`] with the target's permissions
+/// already in place. Applying them only after writing would leave the contents (e.g.
+/// API keys in `settings.json`) readable under the default 0644 for a moment, and an
+/// fd opened in that window keeps its access. On Unix the file is created with the
+/// target's mode (narrowed further by the umask), then set to exactly that mode.
+fn create_atomic_temp_file(target: &Path, temp_path: &Path) -> std::io::Result<fs::File> {
+    let target_permissions = fs::metadata(target)
+        .ok()
+        .map(|metadata| metadata.permissions());
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(permissions) = &target_permissions {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        options.mode(permissions.mode() & 0o7777);
+    }
+    let file = options.open(temp_path)?;
+    if let Some(permissions) = target_permissions {
+        file.set_permissions(permissions)?;
+    }
+    Ok(file)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3660,6 +3678,36 @@ mod tests {
                 & 0o777,
             0o600
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_temp_files_are_never_more_readable_than_the_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // given: a settings file locked down because it holds secrets
+        let root = temp_dir("settings-temp-mode");
+        let settings_path = root.join(SETTINGS_FILE_NAME);
+        write_file(&settings_path, r#"{"env":{"API_KEY":"secret"}}"#);
+        fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let temp_path = root.join(".settings.json.probe.tmp");
+        let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+
+        // when: the temp file is created, before any contents are written into it
+        let temp_file = create_atomic_temp_file(&settings_path, &temp_path).expect("temp file");
+
+        // then: nobody else can open it (an fd opened now would see the later writes)
+        assert_eq!(mode(&temp_path), 0o600);
+        drop(temp_file);
+        fs::remove_file(&temp_path).expect("remove probe");
+        update_settings_json(&settings_path, |root| {
+            ensure_object(root, "enabledPlugins")
+                .insert("demo@external".to_string(), Value::Bool(true));
+        })
+        .expect("settings update");
+        assert_eq!(mode(&settings_path), 0o600);
 
         let _ = fs::remove_dir_all(root);
     }
