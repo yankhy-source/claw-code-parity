@@ -291,6 +291,15 @@ pub fn validate_cron_expression(expression: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A cron number is plain ASCII digits; `u32::from_str` alone would also
+/// take a leading `+`, which cron does not.
+fn parse_cron_number(raw: &str) -> Option<u32> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 fn validate_cron_field(
     field: &str,
     min: u32,
@@ -302,9 +311,8 @@ fn validate_cron_field(
         if let Some(position) = names.iter().position(|name| name.eq_ignore_ascii_case(raw)) {
             return Ok(u32::try_from(position).unwrap_or(u32::MAX) + name_base);
         }
-        let value = raw
-            .parse::<u32>()
-            .map_err(|_| format!("has an invalid value {raw:?}"))?;
+        let value =
+            parse_cron_number(raw).ok_or_else(|| format!("has an invalid value {raw:?}"))?;
         if value < min || value > max {
             return Err(format!("has {value} outside {min}-{max}"));
         }
@@ -317,8 +325,8 @@ fn validate_cron_field(
             None => (item, None),
         };
         if let Some(step) = step {
-            match step.parse::<u32>() {
-                Ok(step) if step >= 1 => {}
+            match parse_cron_number(step) {
+                Some(step) if step >= 1 => {}
                 _ => return Err(format!("has an invalid step {step:?}")),
             }
         }
@@ -667,6 +675,21 @@ mod tests {
             assert!(error.contains("invalid cron expression"), "{error}");
         }
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn cron_validation_accepts_only_plain_digits() {
+        for invalid in [
+            "+5 * * * *",
+            "* * * * +1",
+            "*/+5 * * * *",
+            "1-+5 * * * *",
+            "+0 9 * * 1-5",
+        ] {
+            let error = validate_cron_expression(invalid)
+                .expect_err(&format!("{invalid:?} should be rejected"));
+            assert!(error.contains("invalid cron expression"), "{error}");
+        }
     }
 
     #[test]
