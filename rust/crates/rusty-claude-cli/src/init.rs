@@ -5,8 +5,13 @@ use std::path::{Path, PathBuf};
 /// project file that picked one would override a stricter mode from the user's own settings.
 const STARTER_CLAW_JSON: &str = concat!("{\n", "  \"permissions\": {}\n", "}\n",);
 const GITIGNORE_COMMENT: &str = "# Claw Code local artifacts";
-/// Machine-local files the runtime writes: local settings and saved sessions.
-const GITIGNORE_ENTRIES: [&str; 2] = [".claw/settings.local.json", ".claw/sessions/"];
+/// Machine-local files the runtime writes: local settings, saved sessions and tool state (such
+/// as the plan-mode flag of `EnterPlanMode`).
+const GITIGNORE_ENTRIES: [&str; 3] = [
+    ".claw/settings.local.json",
+    ".claw/sessions/",
+    ".claw/tool-state/",
+];
 /// Local files of older releases that used `.claude/`; kept out of git when they still exist.
 const LEGACY_GITIGNORE_ENTRIES: [(&str, &str); 2] = [
     (".claude/settings.local.json", ".claude/settings.local.json"),
@@ -384,6 +389,7 @@ mod tests {
         let gitignore = fs::read_to_string(root.join(".gitignore")).expect("read gitignore");
         assert!(gitignore.contains(".claw/settings.local.json"));
         assert!(gitignore.contains(".claw/sessions/"));
+        assert!(gitignore.contains(".claw/tool-state/"));
         assert!(!gitignore.contains(".claude/"), "{gitignore}");
         let claude_md = fs::read_to_string(root.join("CLAUDE.md")).expect("read claude md");
         assert!(claude_md.contains("Languages: Rust."));
@@ -430,6 +436,7 @@ mod tests {
         let gitignore = fs::read_to_string(root.join(".gitignore")).expect("read gitignore");
         assert_eq!(gitignore.matches(".claw/settings.local.json").count(), 1);
         assert_eq!(gitignore.matches(".claw/sessions/").count(), 1);
+        assert_eq!(gitignore.matches(".claw/tool-state/").count(), 1);
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
     }
@@ -461,6 +468,7 @@ mod tests {
             ".claude/settings.local.json",
             ".claw/settings.local.json",
             ".claw/sessions/",
+            ".claw/tool-state/",
             ".claude/sessions/",
         ] {
             assert_eq!(
