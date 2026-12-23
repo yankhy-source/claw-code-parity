@@ -4587,8 +4587,8 @@ fn execute_repl(input: ReplInput) -> Result<ReplOutput, String> {
 
     Ok(ReplOutput {
         language: input.language,
-        stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+        stdout: run.stdout,
+        stderr: run.stderr,
         exit_code: run.status.and_then(|status| status.code()).unwrap_or(1),
         duration_ms: started.elapsed().as_millis(),
     })
@@ -4599,7 +4599,8 @@ const DEFAULT_SUBPROCESS_TIMEOUT_MS: u64 = 120_000;
 /// Longest timeout a REPL or PowerShell run may request (matches bash).
 const MAX_SUBPROCESS_TIMEOUT_MS: u64 = 600_000;
 /// Bytes kept per output stream; the rest is drained and dropped so a chatty
-/// process cannot grow memory without bound.
+/// process cannot grow memory without bound. A marker at the end of the
+/// stream says how much was dropped.
 const MAX_SUBPROCESS_CAPTURE_BYTES: usize = 1024 * 1024;
 
 fn effective_subprocess_timeout_ms(requested: Option<u64>) -> u64 {
@@ -4610,8 +4611,8 @@ fn effective_subprocess_timeout_ms(requested: Option<u64>) -> u64 {
 
 struct CapturedRun {
     status: Option<std::process::ExitStatus>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    stdout: String,
+    stderr: String,
     timed_out: bool,
 }
 
@@ -4686,7 +4687,15 @@ fn run_captured_with_timeout(
     })
 }
 
-type CapturedBytes = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+#[derive(Default)]
+struct CapturedStream {
+    /// The first `MAX_SUBPROCESS_CAPTURE_BYTES` bytes of the stream.
+    kept: Vec<u8>,
+    /// Bytes read after that and dropped.
+    dropped: usize,
+}
+
+type CapturedBytes = std::sync::Arc<std::sync::Mutex<CapturedStream>>;
 
 fn drain_pipe<R>(pipe: Option<R>, done: std::sync::mpsc::Sender<()>) -> CapturedBytes
 where
@@ -4704,8 +4713,10 @@ where
                         let mut buffer = sink
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let room = MAX_SUBPROCESS_CAPTURE_BYTES.saturating_sub(buffer.len());
-                        buffer.extend_from_slice(&chunk[..read.min(room)]);
+                        let room = MAX_SUBPROCESS_CAPTURE_BYTES.saturating_sub(buffer.kept.len());
+                        let kept = read.min(room);
+                        buffer.kept.extend_from_slice(&chunk[..kept]);
+                        buffer.dropped += read - kept;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
@@ -4717,12 +4728,28 @@ where
     captured
 }
 
-fn take_captured(captured: &CapturedBytes) -> Vec<u8> {
-    std::mem::take(
+/// The captured text of a stream, ending in a truncation marker when bytes
+/// past the capture limit were dropped.
+fn take_captured(captured: &CapturedBytes) -> String {
+    use std::fmt::Write as _;
+
+    let stream = std::mem::take(
         &mut *captured
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
-    )
+    );
+    let mut text = String::from_utf8_lossy(&stream.kept).into_owned();
+    if stream.dropped > 0 {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let _ = write!(
+            text,
+            "[output truncated after {MAX_SUBPROCESS_CAPTURE_BYTES} bytes; {} more bytes dropped]",
+            stream.dropped
+        );
+    }
+    text
 }
 
 /// Kill the child's process group (it leads one, see
@@ -5193,8 +5220,8 @@ fn execute_shell_command(
 
     let timeout_ms = effective_subprocess_timeout_ms(timeout);
     let run = run_captured_with_timeout(&mut process, Duration::from_millis(timeout_ms))?;
-    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    let stdout = run.stdout;
+    let stderr = run.stderr;
     if run.timed_out {
         let stderr = if stderr.trim().is_empty() {
             format!("Command exceeded timeout of {timeout_ms} ms")
@@ -7718,10 +7745,23 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("reader should finish");
+        let text = super::take_captured(&captured);
         assert_eq!(
-            super::take_captured(&captured).len(),
+            text.matches('x').count(),
             super::MAX_SUBPROCESS_CAPTURE_BYTES
         );
+        assert!(text.ends_with(&format!(
+            "\n[output truncated after {} bytes; 4096 more bytes dropped]",
+            super::MAX_SUBPROCESS_CAPTURE_BYTES
+        )));
+
+        // Output under the limit is returned as is, without a marker.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let captured = super::drain_pipe(Some(std::io::Cursor::new(b"short\n".to_vec())), done_tx);
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader should finish");
+        assert_eq!(super::take_captured(&captured), "short\n");
     }
 
     #[cfg(unix)]
@@ -7739,6 +7779,31 @@ mod tests {
         let output: serde_json::Value = serde_json::from_str(&result).expect("json");
         assert_eq!(output["exitCode"], 0);
         assert_eq!(output["stdout"].as_str().expect("stdout").len(), 300_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repl_marks_output_cut_at_the_capture_limit() {
+        let limit = super::MAX_SUBPROCESS_CAPTURE_BYTES;
+        let result = execute_tool(
+            "REPL",
+            &json!({
+                "language": "sh",
+                "code": format!("head -c {} /dev/zero | tr '\\0' x", limit + 100),
+                "timeout_ms": 20000
+            }),
+        )
+        .expect("REPL with oversized output should finish");
+        let output: serde_json::Value = serde_json::from_str(&result).expect("json");
+        let stdout = output["stdout"].as_str().expect("stdout");
+        assert_eq!(stdout.matches('x').count(), limit);
+        assert!(
+            stdout.ends_with(&format!(
+                "\n[output truncated after {limit} bytes; 100 more bytes dropped]"
+            )),
+            "stdout tail: {:?}",
+            &stdout[stdout.len().saturating_sub(120)..]
+        );
     }
 
     #[cfg(unix)]
