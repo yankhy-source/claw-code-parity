@@ -114,7 +114,7 @@ Primary artifacts:
 | Notebook editing | ✅ |
 | CLAUDE.md / project memory | ✅ |
 | Durable cross-session memory (MemoryRecall / MemoryWrite, `/memory`) | ✅ |
-| Config file hierarchy (.claude.json) | ✅ |
+| Config file hierarchy (`.claw.json`, `.claw/settings.json`, `.claw/settings.local.json`) | ✅ |
 | Permission system | ✅ |
 | MCP server lifecycle | ✅ |
 | Session persistence + resume | ✅ |

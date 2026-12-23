@@ -56,6 +56,8 @@ pub trait HookProgressReporter {
     fn on_event(&mut self, event: &HookProgressEvent);
 }
 
+/// Cancellation signal of one turn (Ctrl-C in the CLI). The conversation loop, the hooks, the
+/// API stream and long-running tools (bash) all stop once it is set.
 #[derive(Debug, Clone, Default)]
 pub struct HookAbortSignal {
     aborted: Arc<AtomicBool>,
@@ -75,6 +77,42 @@ impl HookAbortSignal {
     pub fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::SeqCst)
     }
+
+    /// Resolves once the signal is set, so async work can `select!` against it.
+    pub async fn aborted(&self) {
+        while !self.is_aborted() {
+            tokio::time::sleep(ABORT_POLL_INTERVAL).await;
+        }
+    }
+}
+
+const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+thread_local! {
+    static TOOL_ABORT_SIGNAL: std::cell::RefCell<Option<HookAbortSignal>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `execute` with `signal` as the abort signal of the tool call on this thread, so tools
+/// reached through the `ToolExecutor` (which takes no signal) can still stop on cancellation.
+pub fn with_tool_abort_signal<R>(signal: &HookAbortSignal, execute: impl FnOnce() -> R) -> R {
+    struct Restore(Option<HookAbortSignal>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            TOOL_ABORT_SIGNAL.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+
+    let previous = TOOL_ABORT_SIGNAL.with(|slot| slot.borrow_mut().replace(signal.clone()));
+    let _restore = Restore(previous);
+    execute()
+}
+
+/// The abort signal of the tool call running on this thread, if any.
+#[must_use]
+pub fn current_tool_abort_signal() -> Option<HookAbortSignal> {
+    TOOL_ABORT_SIGNAL.with(|slot| slot.borrow().clone())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

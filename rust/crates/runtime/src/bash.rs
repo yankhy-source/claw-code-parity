@@ -9,6 +9,7 @@ use tokio::process::Command as TokioCommand;
 use tokio::runtime::Builder;
 use tokio::time::timeout;
 
+use crate::hooks::{current_tool_abort_signal, HookAbortSignal};
 use crate::sandbox::{
     build_linux_sandbox_command, resolve_sandbox_status_for_request, FilesystemIsolationMode,
     SandboxConfig, SandboxStatus,
@@ -68,6 +69,19 @@ pub struct BashCommandOutput {
 pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     let cwd = env::current_dir()?;
     let sandbox_status = sandbox_status_for_input(&input, &cwd);
+    let abort_signal = current_tool_abort_signal();
+    // The turn was cancelled before the command started: do not start it at all.
+    if abort_signal
+        .as_ref()
+        .is_some_and(HookAbortSignal::is_aborted)
+    {
+        return Ok(interrupted_output(
+            &input,
+            sandbox_status,
+            "Command not run: the turn was cancelled".to_string(),
+            "interrupted",
+        ));
+    }
 
     if input.run_in_background.unwrap_or(false) {
         let mut child = prepare_command(&input.command, &cwd, &sandbox_status, false);
@@ -97,13 +111,14 @@ pub fn execute_bash(input: BashCommandInput) -> io::Result<BashCommandOutput> {
     }
 
     let runtime = Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(execute_bash_async(input, sandbox_status, cwd))
+    runtime.block_on(execute_bash_async(input, sandbox_status, cwd, abort_signal))
 }
 
 async fn execute_bash_async(
     input: BashCommandInput,
     sandbox_status: SandboxStatus,
     cwd: std::path::PathBuf,
+    abort_signal: Option<HookAbortSignal>,
 ) -> io::Result<BashCommandOutput> {
     let timeout_ms = effective_timeout_ms(input.timeout);
     let mut command = prepare_tokio_command(&input.command, &cwd, &sandbox_status, true);
@@ -121,38 +136,44 @@ async fn execute_bash_async(
     let process_group = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let completed = timeout(Duration::from_millis(timeout_ms), async {
+    let collect = timeout(Duration::from_millis(timeout_ms), async {
         let (status, stdout, stderr) =
             tokio::join!(child.wait(), read_capped(stdout), read_capped(stderr));
         Ok::<_, io::Error>((status?, stdout?, stderr?))
-    })
-    .await;
+    });
+    // The command leads its own process group, so the terminal's Ctrl-C does not reach it;
+    // the turn's abort signal kills the group instead.
+    let completed = match &abort_signal {
+        Some(signal) => tokio::select! {
+            completed = collect => Some(completed),
+            () = signal.aborted() => None,
+        },
+        None => Some(collect.await),
+    };
 
     let (status, stdout, stderr) = match completed {
-        Ok(Ok(collected)) => collected,
-        Ok(Err(error)) => {
+        None => {
+            kill_process_group(&mut child, process_group).await;
+            return Ok(interrupted_output(
+                &input,
+                sandbox_status,
+                "Command interrupted: the turn was cancelled".to_string(),
+                "interrupted",
+            ));
+        }
+        Some(Ok(Ok(collected))) => collected,
+        Some(Ok(Err(error))) => {
             kill_process_group(&mut child, process_group).await;
             return Err(error);
         }
-        Err(_) => {
+        Some(Err(_)) => {
             kill_process_group(&mut child, process_group).await;
-            return Ok(BashCommandOutput {
-                stdout: String::new(),
-                stderr: format!("Command exceeded timeout of {timeout_ms} ms"),
-                raw_output_path: None,
-                interrupted: true,
-                is_image: None,
-                background_task_id: None,
-                backgrounded_by_user: None,
-                assistant_auto_backgrounded: None,
-                dangerously_disable_sandbox: input.dangerously_disable_sandbox,
-                return_code_interpretation: Some(String::from("timeout")),
-                no_output_expected: Some(true),
-                structured_content: None,
-                persisted_output_path: None,
-                persisted_output_size: None,
-                sandbox_status: Some(sandbox_status),
-            });
+            return Ok(interrupted_output(
+                &input,
+                sandbox_status,
+                format!("Command exceeded timeout of {timeout_ms} ms"),
+                "timeout",
+            ));
         }
     };
 
@@ -185,6 +206,32 @@ async fn execute_bash_async(
         persisted_output_size: None,
         sandbox_status: Some(sandbox_status),
     })
+}
+
+/// Output of a command that was killed before it finished (timeout or cancelled turn).
+fn interrupted_output(
+    input: &BashCommandInput,
+    sandbox_status: SandboxStatus,
+    stderr: String,
+    interpretation: &str,
+) -> BashCommandOutput {
+    BashCommandOutput {
+        stdout: String::new(),
+        stderr,
+        raw_output_path: None,
+        interrupted: true,
+        is_image: None,
+        background_task_id: None,
+        backgrounded_by_user: None,
+        assistant_auto_backgrounded: None,
+        dangerously_disable_sandbox: input.dangerously_disable_sandbox,
+        return_code_interpretation: Some(interpretation.to_string()),
+        no_output_expected: Some(true),
+        structured_content: None,
+        persisted_output_path: None,
+        persisted_output_size: None,
+        sandbox_status: Some(sandbox_status),
+    }
 }
 
 /// Timeout applied when the caller does not pass one (matches upstream).
@@ -416,6 +463,93 @@ mod tests {
             !marker.exists(),
             "a process started by the timed-out command kept running"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn turn_abort_signal_kills_the_running_command_and_its_children() {
+        let _guard = crate::test_env_lock();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time should move forward")
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!("bash-abort-marker-{unique}"));
+        let signal = crate::HookAbortSignal::new();
+        let trigger = signal.clone();
+        let aborter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            trigger.abort();
+        });
+        let started = std::time::Instant::now();
+
+        let output = crate::with_tool_abort_signal(&signal, || {
+            execute_bash(BashCommandInput {
+                command: format!("(sleep 1; touch '{}') & sleep 30", marker.display()),
+                timeout: Some(60_000),
+                description: None,
+                run_in_background: Some(false),
+                dangerously_disable_sandbox: None,
+                namespace_restrictions: None,
+                isolate_network: None,
+                filesystem_mode: None,
+                allowed_mounts: None,
+            })
+        })
+        .expect("bash command should execute");
+        aborter.join().expect("aborter thread");
+
+        assert!(output.interrupted);
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("interrupted")
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(crate::current_tool_abort_signal().is_none());
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
+        assert!(
+            !marker.exists(),
+            "a process started by the cancelled command kept running"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_of_an_already_cancelled_turn_never_starts() {
+        let _guard = crate::test_env_lock();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time should move forward")
+            .as_nanos();
+        let marker = std::env::temp_dir().join(format!("bash-cancelled-marker-{unique}"));
+        let signal = crate::HookAbortSignal::new();
+        signal.abort();
+
+        for run_in_background in [false, true] {
+            let output = crate::with_tool_abort_signal(&signal, || {
+                execute_bash(BashCommandInput {
+                    command: format!("touch '{}'", marker.display()),
+                    timeout: Some(10_000),
+                    description: None,
+                    run_in_background: Some(run_in_background),
+                    dangerously_disable_sandbox: None,
+                    namespace_restrictions: None,
+                    isolate_network: None,
+                    filesystem_mode: None,
+                    allowed_mounts: None,
+                })
+            })
+            .expect("bash should answer");
+
+            assert!(output.interrupted, "background: {run_in_background}");
+            assert_eq!(output.background_task_id, None);
+            assert!(
+                output.stderr.contains("not run"),
+                "background: {run_in_background}: {}",
+                output.stderr
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!marker.exists(), "the cancelled turn's command ran");
     }
 
     #[test]

@@ -63,7 +63,8 @@ pub use file_ops::{
     ReadFileOutput, StructuredPatchHunk, TextFilePayload, WriteFileOutput,
 };
 pub use hooks::{
-    HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter, HookRunResult, HookRunner,
+    current_tool_abort_signal, with_tool_abort_signal, HookAbortSignal, HookEvent,
+    HookProgressEvent, HookProgressReporter, HookRunResult, HookRunner,
 };
 pub use mcp::{
     mcp_server_signature, mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp,

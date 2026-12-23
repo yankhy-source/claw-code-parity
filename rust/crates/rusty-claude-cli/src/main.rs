@@ -38,7 +38,7 @@ use commands::{
 use compat_harness::{extract_manifest, UpstreamPaths};
 use init::initialize_repo;
 use plugins::{PluginHooks, PluginManager, PluginManagerConfig, PluginRegistry};
-use render::{MarkdownStreamState, Spinner, TerminalRenderer};
+use render::{MarkdownStreamState, Spinner, SpinnerClearingWriter, TerminalRenderer};
 use runtime::{
     clear_oauth_credentials, current_date, format_usd, generate_pkce_pair, generate_state,
     load_system_prompt, parse_oauth_callback_request_target, pricing_for_model,
@@ -93,6 +93,10 @@ type AllowedToolSet = BTreeSet<String>;
 
 fn main() {
     if let Err(error) = run() {
+        if is_turn_cancelled(error.as_ref()) {
+            eprintln!("{error}");
+            std::process::exit(130);
+        }
         let message = error.to_string();
         if message.contains("`claw --help`") {
             eprintln!("error: {message}");
@@ -1551,8 +1555,14 @@ fn run_repl(
                 }
                 match SlashCommand::parse(&trimmed) {
                     Ok(Some(command)) => {
-                        if cli.handle_repl_command(command)? {
-                            cli.persist_session()?;
+                        match cli.handle_repl_command(command) {
+                            Ok(true) => {
+                                if let Err(error) = cli.persist_session() {
+                                    report_repl_error(error.as_ref());
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => report_repl_error(error.as_ref()),
                         }
                         continue;
                     }
@@ -1563,7 +1573,9 @@ fn run_repl(
                     }
                 }
                 editor.push_history(input);
-                cli.run_turn(&trimmed)?;
+                if let Err(error) = cli.run_turn(&trimmed) {
+                    report_repl_error(error.as_ref());
+                }
             }
             input::ReadOutcome::Cancel => {}
             input::ReadOutcome::Exit => {
@@ -1574,6 +1586,21 @@ fn run_repl(
     }
 
     Ok(())
+}
+
+/// A failed slash command or turn must not end the REPL: the session in `LiveCli` is still the
+/// last good one, so report the error and keep reading input.
+fn report_repl_error(error: &(dyn std::error::Error + 'static)) {
+    // A cancelled turn was already reported by the spinner line.
+    if !is_turn_cancelled(error) {
+        eprintln!("error: {error}");
+    }
+}
+
+fn is_turn_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<RuntimeError>()
+        .is_some_and(RuntimeError::is_cancelled)
 }
 
 #[derive(Debug, Clone)]
@@ -1643,6 +1670,8 @@ struct RuntimeMcpState {
 
 struct BuiltRuntime {
     runtime: Option<ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>>,
+    /// Shared by the conversation loop, the API client and the tools of this runtime's turns.
+    abort_signal: runtime::HookAbortSignal,
     plugin_registry: PluginRegistry,
     plugins_active: bool,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
@@ -1657,11 +1686,13 @@ struct BuiltRuntime {
 impl BuiltRuntime {
     fn new(
         runtime: ConversationRuntime<AnthropicRuntimeClient, CliToolExecutor>,
+        abort_signal: runtime::HookAbortSignal,
         state: RuntimePluginState,
         owns_state: bool,
     ) -> Self {
         Self {
             runtime: Some(runtime),
+            abort_signal,
             plugin_registry: state.plugin_registry,
             plugins_active: owns_state,
             mcp_state: state.mcp_state,
@@ -1748,13 +1779,8 @@ impl BuiltRuntime {
         }
     }
 
-    fn with_hook_abort_signal(mut self, hook_abort_signal: runtime::HookAbortSignal) -> Self {
-        let runtime = self
-            .runtime
-            .take()
-            .expect("runtime should exist before installing hook abort signal");
-        self.runtime = Some(runtime.with_hook_abort_signal(hook_abort_signal));
-        self
+    fn abort_signal(&self) -> runtime::HookAbortSignal {
+        self.abort_signal.clone()
     }
 
     fn shutdown_plugins(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -2216,6 +2242,29 @@ fn mcp_annotation_flag(tool: &McpTool, key: &str) -> Option<bool> {
         .and_then(serde_json::Value::as_bool)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnInterrupt {
+    /// First Ctrl-C of a turn: cancel the turn and return to the prompt.
+    Cancel,
+    /// Ctrl-C again while the cancelled turn is still winding down: quit.
+    Exit,
+}
+
+fn turn_interrupt_action(
+    interrupts: usize,
+    abort_signal: &runtime::HookAbortSignal,
+) -> TurnInterrupt {
+    if interrupts <= 1 {
+        abort_signal.abort();
+        TurnInterrupt::Cancel
+    } else {
+        TurnInterrupt::Exit
+    }
+}
+
+/// Watches for Ctrl-C while a turn runs. Once Tokio's handler is installed it replaces the
+/// default SIGINT action for the whole process, so this monitor is what gives Ctrl-C an effect
+/// during a turn: the first one cancels it, a second one quits.
 struct HookAbortMonitor {
     stop_tx: Option<Sender<()>>,
     join_handle: Option<JoinHandle<()>>,
@@ -2232,17 +2281,30 @@ impl HookAbortMonitor {
             };
 
             runtime.block_on(async move {
-                let wait_for_stop = tokio::task::spawn_blocking(move || {
+                let mut wait_for_stop = tokio::task::spawn_blocking(move || {
                     let _ = stop_rx.recv();
                 });
+                let mut interrupts = 0;
 
-                tokio::select! {
-                    result = tokio::signal::ctrl_c() => {
-                        if result.is_ok() {
-                            abort_signal.abort();
+                loop {
+                    tokio::select! {
+                        result = tokio::signal::ctrl_c() => {
+                            if result.is_err() {
+                                break;
+                            }
+                            interrupts += 1;
+                            match turn_interrupt_action(interrupts, &abort_signal) {
+                                TurnInterrupt::Cancel => eprintln!(
+                                    "\n⏹ Cancelling the turn… press Ctrl-C again to quit"
+                                ),
+                                TurnInterrupt::Exit => {
+                                    eprintln!();
+                                    std::process::exit(130);
+                                }
+                            }
                         }
+                        _ = &mut wait_for_stop => break,
                     }
-                    _ = wait_for_stop => {}
                 }
             });
         })
@@ -2362,11 +2424,12 @@ impl LiveCli {
     fn prepare_turn_runtime(
         &self,
         emit_output: bool,
+        permission_mode: PermissionMode,
     ) -> Result<(BuiltRuntime, HookAbortMonitor), Box<dyn std::error::Error>> {
-        let hook_abort_signal = runtime::HookAbortSignal::new();
-        // Each turn gets a fresh conversation runtime (hook abort signal, output mode, settings),
-        // but keeps the running plugins and MCP servers when nothing about them changed, instead
-        // of re-running plugin init/shutdown and respawning every MCP server per turn.
+        // Each turn gets a fresh conversation runtime (abort signal, permission and output mode,
+        // settings), but keeps the running plugins and MCP servers when nothing about them
+        // changed, instead of re-running plugin init/shutdown and respawning every MCP server
+        // per turn.
         let runtime = match self.runtime.reusable_state()? {
             Some(shared_state) => build_runtime_with_shared_state(
                 self.runtime.session().clone(),
@@ -2375,7 +2438,7 @@ impl LiveCli {
                 self.system_prompt.clone(),
                 emit_output,
                 self.allowed_tools.clone(),
-                self.permission_mode,
+                permission_mode,
                 shared_state,
             )?,
             None => build_runtime(
@@ -2386,12 +2449,13 @@ impl LiveCli {
                 true,
                 emit_output,
                 self.allowed_tools.clone(),
-                self.permission_mode,
+                permission_mode,
                 None,
             )?,
-        }
-        .with_hook_abort_signal(hook_abort_signal.clone());
-        let hook_abort_monitor = HookAbortMonitor::spawn(hook_abort_signal);
+        };
+        // The runtime's own abort signal is shared by its conversation loop, API client and
+        // tools, so the Ctrl-C monitor cancels the whole running turn.
+        let hook_abort_monitor = HookAbortMonitor::spawn(runtime.abort_signal());
 
         Ok((runtime, hook_abort_monitor))
     }
@@ -2406,7 +2470,15 @@ impl LiveCli {
     }
 
     fn run_turn(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(true)?;
+        self.run_turn_in_mode(input, self.permission_mode)
+    }
+
+    fn run_turn_in_mode(
+        &mut self,
+        input: &str,
+        permission_mode: PermissionMode,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(true, permission_mode)?;
         let mut spinner = Spinner::new();
         let mut stdout = io::stdout();
         spinner.tick(
@@ -2414,7 +2486,7 @@ impl LiveCli {
             TerminalRenderer::new().color_theme(),
             &mut stdout,
         )?;
-        let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
+        let mut permission_prompter = CliPermissionPrompter::new(permission_mode);
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
         match result {
@@ -2435,15 +2507,54 @@ impl LiveCli {
                 self.persist_session()?;
                 Ok(())
             }
+            Err(error) if error.is_cancelled() => {
+                spinner.fail(
+                    "⏹ Turn cancelled",
+                    TerminalRenderer::new().color_theme(),
+                    &mut stdout,
+                )?;
+                self.keep_cancelled_turn(runtime)?;
+                Err(Box::new(error))
+            }
             Err(error) => {
-                runtime.shutdown_plugins()?;
                 spinner.fail(
                     "❌ Request failed",
                     TerminalRenderer::new().color_theme(),
                     &mut stdout,
                 )?;
+                self.keep_failed_turn(runtime)?;
                 Err(Box::new(error))
             }
+        }
+    }
+
+    /// A cancelled turn keeps what it did so far (the prompt, finished tool calls): the runtime
+    /// answered every tool use before stopping, so its session is valid to continue from.
+    fn keep_cancelled_turn(
+        &mut self,
+        runtime: BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.replace_runtime(runtime)?;
+        self.persist_session()
+    }
+
+    /// A failed turn keeps what it did once the model answered: its tool calls really ran (the
+    /// runtime answered every tool use), so the next save must not erase them. A turn that failed
+    /// before the model answered is dropped instead: retrying the prompt must not send it twice,
+    /// and a prompt the API rejected must not stay in the session and fail every later turn.
+    fn keep_failed_turn(
+        &mut self,
+        mut runtime: BuiltRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reached_the_model = runtime
+            .session()
+            .messages
+            .last()
+            .is_some_and(|message| message.role != MessageRole::User);
+        if reached_the_model {
+            self.keep_cancelled_turn(runtime)
+        } else {
+            runtime.shutdown_plugins()
         }
     }
 
@@ -2459,11 +2570,22 @@ impl LiveCli {
     }
 
     fn run_prompt_json(&mut self, input: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let (mut runtime, hook_abort_monitor) = self.prepare_turn_runtime(false)?;
+        let (mut runtime, hook_abort_monitor) =
+            self.prepare_turn_runtime(false, self.permission_mode)?;
         let mut permission_prompter = CliPermissionPrompter::new(self.permission_mode);
         let result = runtime.run_turn(input, Some(&mut permission_prompter));
         hook_abort_monitor.stop();
-        let summary = result?;
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(error) if error.is_cancelled() => {
+                self.keep_cancelled_turn(runtime)?;
+                return Err(Box::new(error));
+            }
+            Err(error) => {
+                self.keep_failed_turn(runtime)?;
+                return Err(Box::new(error));
+            }
+        };
         self.replace_runtime(runtime)?;
         self.persist_session()?;
         println!(
@@ -2507,7 +2629,7 @@ impl LiveCli {
                 false
             }
             SlashCommand::Status => {
-                self.print_status();
+                self.print_status()?;
                 false
             }
             SlashCommand::Bughunter { scope } => {
@@ -2539,7 +2661,7 @@ impl LiveCli {
                 false
             }
             SlashCommand::Sandbox => {
-                Self::print_sandbox_status();
+                print_sandbox_status_snapshot()?;
                 false
             }
             SlashCommand::Compact => {
@@ -2657,7 +2779,9 @@ impl LiveCli {
         Ok(())
     }
 
-    fn print_status(&self) {
+    fn print_status(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let context = status_context(Some(&self.session.path))
+            .map_err(|error| format!("/status could not load the workspace context: {error}"))?;
         let cumulative = self.runtime.usage().cumulative_usage();
         let latest = self.runtime.usage().current_turn_usage();
         println!(
@@ -2672,21 +2796,10 @@ impl LiveCli {
                     estimated_tokens: self.runtime.estimated_tokens(),
                 },
                 self.permission_mode.as_str(),
-                &status_context(Some(&self.session.path)).expect("status context should load"),
+                &context,
             )
         );
-    }
-
-    fn print_sandbox_status() {
-        let cwd = env::current_dir().expect("current dir");
-        let loader = ConfigLoader::default_for(&cwd);
-        let runtime_config = loader
-            .load()
-            .unwrap_or_else(|_| runtime::RuntimeConfig::empty());
-        println!(
-            "{}",
-            format_sandbox_report(&resolve_sandbox_status(runtime_config.sandbox(), &cwd))
-        );
+        Ok(())
     }
 
     fn set_model(&mut self, model: Option<String>) -> Result<bool, Box<dyn std::error::Error>> {
@@ -2833,7 +2946,7 @@ impl LiveCli {
             return Ok(false);
         };
 
-        let handle = resolve_session_reference(&session_ref)?;
+        let handle = resolve_session_reference_excluding(&session_ref, Some(&self.session.id))?;
         let session = Session::load_from_path(&handle.path)?;
         let message_count = session.messages.len();
         let session_id = session.session_id.clone();
@@ -2933,7 +3046,7 @@ impl LiveCli {
                     println!("Usage: /session switch <session-id>");
                     return Ok(false);
                 };
-                let handle = resolve_session_reference(target)?;
+                let handle = resolve_session_reference_excluding(target, Some(&self.session.id))?;
                 let session = Session::load_from_path(&handle.path)?;
                 let message_count = session.messages.len();
                 let session_id = session.session_id.clone();
@@ -3092,14 +3205,25 @@ impl LiveCli {
         self.run_internal_prompt_text_with_progress(prompt, enable_tools, None)
     }
 
-    fn run_bughunter(&self, scope: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    // The workflow commands below expand to a prompt template and run as a normal turn: the
+    // model does the work with the session's tools, under the usual permission prompts, and the
+    // turn streams, can be cancelled with Ctrl-C and is saved like any other. /bughunter and
+    // /ultraplan only inspect, so their turn runs read-only.
+
+    fn run_bughunter(&mut self, scope: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_bughunter_report(scope));
-        Ok(())
+        self.run_turn_in_mode(
+            &bughunter_prompt(scope),
+            inspection_permission_mode(self.permission_mode),
+        )
     }
 
-    fn run_ultraplan(&self, task: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_ultraplan(&mut self, task: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_ultraplan_report(task));
-        Ok(())
+        self.run_turn_in_mode(
+            &ultraplan_prompt(task),
+            inspection_permission_mode(self.permission_mode),
+        )
     }
 
     fn run_teleport(target: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
@@ -3132,19 +3256,19 @@ impl LiveCli {
             "{}",
             format_commit_preflight_report(branch.as_deref(), summary)
         );
-        Ok(())
+        self.run_turn(&commit_prompt(branch.as_deref(), &status))
     }
 
-    fn run_pr(&self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_pr(&mut self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         let branch =
             resolve_git_branch_for(&env::current_dir()?).unwrap_or_else(|| "unknown".to_string());
         println!("{}", format_pr_report(&branch, context));
-        Ok(())
+        self.run_turn(&pr_prompt(&branch, context))
     }
 
-    fn run_issue(&self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    fn run_issue(&mut self, context: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", format_issue_report(context));
-        Ok(())
+        self.run_turn(&issue_prompt(context))
     }
 }
 
@@ -3164,11 +3288,20 @@ fn create_managed_session_handle(
 }
 
 fn resolve_session_reference(reference: &str) -> Result<SessionHandle, Box<dyn std::error::Error>> {
+    resolve_session_reference_excluding(reference, None)
+}
+
+/// Like [`resolve_session_reference`], but the `latest` alias never picks `active_session_id`:
+/// the REPL saves its own (still empty) session at startup, which is always the newest file.
+fn resolve_session_reference_excluding(
+    reference: &str,
+    active_session_id: Option<&str>,
+) -> Result<SessionHandle, Box<dyn std::error::Error>> {
     if SESSION_REFERENCE_ALIASES
         .iter()
         .any(|alias| reference.eq_ignore_ascii_case(alias))
     {
-        let latest = latest_managed_session()?;
+        let latest = latest_managed_session(active_session_id)?;
         return Ok(SessionHandle {
             id: latest.id,
             path: latest.path,
@@ -3273,10 +3406,13 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
     Ok(sessions)
 }
 
-fn latest_managed_session() -> Result<ManagedSessionSummary, Box<dyn std::error::Error>> {
+/// The newest session worth resuming: one with messages that is not the active session.
+fn latest_managed_session(
+    active_session_id: Option<&str>,
+) -> Result<ManagedSessionSummary, Box<dyn std::error::Error>> {
     list_managed_sessions()?
         .into_iter()
-        .next()
+        .find(|session| session.message_count > 0 && Some(session.id.as_str()) != active_session_id)
         .ok_or_else(|| format_no_managed_sessions().into())
 }
 
@@ -3288,7 +3424,7 @@ fn format_missing_session_reference(reference: &str) -> String {
 
 fn format_no_managed_sessions() -> String {
     format!(
-        "no managed sessions found in .claw/sessions/\nStart `claw` to create a session, then rerun with `--resume {LATEST_SESSION_REFERENCE}`."
+        "no resumable sessions found in .claw/sessions/ (sessions without messages and the current one are skipped)\nStart `claw` to create a session, then rerun with `--resume {LATEST_SESSION_REFERENCE}`."
     )
 }
 
@@ -3378,6 +3514,7 @@ fn render_repl_help() -> String {
         "  Up/Down              Navigate prompt history".to_string(),
         "  Tab                  Complete commands, modes, and recent sessions".to_string(),
         "  Ctrl-C               Clear input (or exit on empty prompt)".to_string(),
+        "  Ctrl-C during a turn Cancel the turn (press again to quit)".to_string(),
         "  Shift+Enter/Ctrl+J   Insert a newline".to_string(),
         "  Auto-save            .claw/sessions/<session-id>.jsonl".to_string(),
         "  Resume latest        /resume latest".to_string(),
@@ -4025,6 +4162,74 @@ fn validate_no_args(
         .into());
     }
     Ok(())
+}
+
+/// Mode of the turn of a workflow command that only inspects the workspace (/bughunter,
+/// /ultraplan): read-only whatever the session's mode, so the model cannot change files or run
+/// commands even in danger-full-access. `prompt` stays as it is: it already asks before every
+/// tool call, including reads and web fetches that read-only would allow without asking.
+fn inspection_permission_mode(session_mode: PermissionMode) -> PermissionMode {
+    match session_mode {
+        PermissionMode::Prompt => PermissionMode::Prompt,
+        PermissionMode::ReadOnly
+        | PermissionMode::WorkspaceWrite
+        | PermissionMode::DangerFullAccess
+        | PermissionMode::Allow => PermissionMode::ReadOnly,
+    }
+}
+
+fn bughunter_prompt(scope: Option<&str>) -> String {
+    format!(
+        "You are running the /bughunter command.\nScope: {}\n\nInspect the scope for likely bugs \
+and correctness issues, reading and searching the code with your tools. Report concrete \
+findings only, most severe first, each with the file path and line, the severity, why it is \
+wrong and a suggested fix. Do not change any files.",
+        scope.unwrap_or("the current repository")
+    )
+}
+
+fn ultraplan_prompt(task: Option<&str>) -> String {
+    format!(
+        "You are running the /ultraplan command.\nTask: {}\n\nProduce a deep, multi-step \
+execution plan for the task. Inspect the repository with your tools first. Cover goals, risks, \
+the implementation sequence, verification steps and rollback. Do not change any files.",
+        task.unwrap_or("the current repo work")
+    )
+}
+
+fn commit_prompt(branch: Option<&str>, status: &str) -> String {
+    format!(
+        "You are running the /commit command.\nBranch: {}\n\n`git status --short --branch`:\n\
+{}\n\nCreate one git commit of the current workspace changes. Inspect them with `git diff` \
+and `git diff --cached`, stage the files that belong to the change (never files that look \
+like secrets, such as .env or credentials), then run `git commit` with a concise message: a \
+summary line, a blank line and a body that explains why. Do not push and do not rewrite \
+existing commits.",
+        branch.unwrap_or("unknown"),
+        truncate_for_prompt(status, 4_000)
+    )
+}
+
+fn pr_prompt(branch: &str, context: Option<&str>) -> String {
+    format!(
+        "You are running the /pr command.\nBranch: {branch}\nContext from the user: {}\n\n\
+Inspect the branch with `git log` and `git diff` against its base branch, then draft a pull \
+request: a title and a markdown body with a summary, the changes and how they were tested. \
+Only if the user's context asks you to create it and the `gh` CLI is available, create it with \
+`gh pr create`; otherwise print the draft. Do not run `git push` unless the user's context asks \
+you to push.",
+        context.unwrap_or("none")
+    )
+}
+
+fn issue_prompt(context: Option<&str>) -> String {
+    format!(
+        "You are running the /issue command.\nContext from the user: {}\n\nDraft a GitHub issue \
+from this conversation and the context: a title and a markdown body with the problem, steps \
+to reproduce, expected and actual behaviour. Only if the user's context asks you to create it \
+and the `gh` CLI is available, create it with `gh issue create`; otherwise print the draft.",
+        context.unwrap_or("none")
+    )
 }
 
 fn format_bughunter_report(scope: Option<&str>) -> String {
@@ -4826,6 +5031,7 @@ fn assemble_runtime(
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     let policy = permission_policy(permission_mode, &state.feature_config, &state.tool_registry)
         .map_err(std::io::Error::other)?;
+    let abort_signal = runtime::HookAbortSignal::new();
     let mut runtime = ConversationRuntime::new_with_features(
         session,
         AnthropicRuntimeClient::new(
@@ -4836,6 +5042,7 @@ fn assemble_runtime(
             allowed_tools.clone(),
             state.tool_registry.clone(),
             progress_reporter,
+            abort_signal.clone(),
         )?,
         CliToolExecutor::new(
             allowed_tools,
@@ -4847,10 +5054,11 @@ fn assemble_runtime(
         system_prompt,
         &state.feature_config,
     );
+    runtime = runtime.with_hook_abort_signal(abort_signal.clone());
     if emit_output {
         runtime = runtime.with_hook_progress_reporter(Box::new(CliHookProgressReporter));
     }
-    Ok(BuiltRuntime::new(runtime, state, owns_state))
+    Ok(BuiltRuntime::new(runtime, abort_signal, state, owns_state))
 }
 
 struct CliHookProgressReporter;
@@ -4946,10 +5154,11 @@ struct AnthropicRuntimeClient {
     allowed_tools: Option<AllowedToolSet>,
     tool_registry: GlobalToolRegistry,
     progress_reporter: Option<InternalPromptProgressReporter>,
+    abort_signal: runtime::HookAbortSignal,
 }
 
 impl AnthropicRuntimeClient {
-    #[allow(clippy::needless_pass_by_value)]
+    #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
     fn new(
         session_id: &str,
         model: String,
@@ -4958,6 +5167,7 @@ impl AnthropicRuntimeClient {
         allowed_tools: Option<AllowedToolSet>,
         tool_registry: GlobalToolRegistry,
         progress_reporter: Option<InternalPromptProgressReporter>,
+        abort_signal: runtime::HookAbortSignal,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // The CLI's own alias table only knows the Anthropic aliases; the api crate's also maps
         // provider aliases such as `grok` to the model id that provider expects.
@@ -4971,6 +5181,7 @@ impl AnthropicRuntimeClient {
             allowed_tools,
             tool_registry,
             progress_reporter,
+            abort_signal,
         })
     }
 }
@@ -5019,13 +5230,16 @@ impl ApiClient for AnthropicRuntimeClient {
             stream: true,
         };
 
+        let abort_signal = self.abort_signal.clone();
         self.runtime.block_on(async {
-            let mut stream = self
-                .client
-                .stream_message(&message_request)
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
-            let mut stdout = io::stdout();
+            // Ctrl-C cancels the request while it waits for the first byte or between events.
+            let mut stream = tokio::select! {
+                stream = self.client.stream_message(&message_request) => {
+                    stream.map_err(|error| RuntimeError::new(error.to_string()))?
+                }
+                () = abort_signal.aborted() => return Err(RuntimeError::cancelled()),
+            };
+            let mut stdout = SpinnerClearingWriter::new(io::stdout());
             let mut sink = io::sink();
             let out: &mut dyn Write = if self.emit_output {
                 &mut stdout
@@ -5038,11 +5252,22 @@ impl ApiClient for AnthropicRuntimeClient {
             let mut pending_tool: Option<(String, String, String)> = None;
             let mut saw_stop = false;
 
-            while let Some(event) = stream
-                .next_event()
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?
-            {
+            loop {
+                let next = tokio::select! {
+                    next = stream.next_event() => {
+                        next.map_err(|error| RuntimeError::new(error.to_string()))?
+                    }
+                    () = abort_signal.aborted() => {
+                        if let Some(rendered) = markdown_stream.flush(&renderer) {
+                            let _ = write!(out, "{rendered}");
+                        }
+                        let _ = out.flush();
+                        return Err(RuntimeError::cancelled());
+                    }
+                };
+                let Some(event) = next else {
+                    break;
+                };
                 match event {
                     ApiStreamEvent::MessageStart(start) => {
                         for block in start.message.content {
@@ -5133,14 +5358,16 @@ impl ApiClient for AnthropicRuntimeClient {
                 return Ok(events);
             }
 
-            let response = self
-                .client
-                .send_message(&MessageRequest {
-                    stream: false,
-                    ..message_request.clone()
-                })
-                .await
-                .map_err(|error| RuntimeError::new(error.to_string()))?;
+            let fallback_request = MessageRequest {
+                stream: false,
+                ..message_request.clone()
+            };
+            let response = tokio::select! {
+                response = self.client.send_message(&fallback_request) => {
+                    response.map_err(|error| RuntimeError::new(error.to_string()))?
+                }
+                () = abort_signal.aborted() => return Err(RuntimeError::cancelled()),
+            };
             let mut events = response_to_events(response, out)?;
             push_prompt_cache_record(&self.client, &mut events);
             Ok(events)
@@ -5742,7 +5969,14 @@ fn push_output_block(
         OutputContentBlock::Text { text } => {
             if !text.is_empty() {
                 let rendered = TerminalRenderer::new().markdown_to_ansi(&text);
-                write!(out, "{rendered}")
+                // A complete (non-streamed) text block ends its line, so the spinner's final
+                // status, which clears the current line, cannot erase it.
+                let line_end = if streaming_tool_input || rendered.is_empty() {
+                    ""
+                } else {
+                    "\n"
+                };
+                write!(out, "{rendered}{line_end}")
                     .and_then(|()| out.flush())
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
                 events.push(AssistantEvent::TextDelta(text));
@@ -6270,6 +6504,9 @@ mod tests {
         );
     }
 
+    /// The one lock for every test in this crate's unit tests that reads or changes
+    /// process-global state (the working directory or environment variables). Two separate
+    /// locks let a cwd-changing test race an env-changing one.
     fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
@@ -6283,6 +6520,70 @@ mod tests {
         let result = f();
         std::env::set_current_dir(previous).expect("cwd should restore");
         result
+    }
+
+    /// Sets environment variables and restores their previous values on drop. Only use it while
+    /// holding [`env_lock`].
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvRestore {
+        fn set(vars: &[(&'static str, &std::ffi::OsStr)]) -> Self {
+            let saved = vars
+                .iter()
+                .map(|(key, value)| {
+                    let previous = std::env::var_os(key);
+                    std::env::set_var(key, value);
+                    (*key, previous)
+                })
+                .collect();
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..) {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn global_state_tests_share_one_lock() {
+        // Built from pieces so this test's own body does not match the needles.
+        let mutators = [
+            ["set_current", "_dir("].concat(),
+            ["with_current", "_dir("].concat(),
+            ["env::set", "_var("].concat(),
+            ["env::remove", "_var("].concat(),
+        ];
+        let lock_call = ["env", "_lock()"].concat();
+        let source = include_str!("main.rs");
+        let tests = source
+            .split("#[cfg(test)]\nmod tests {")
+            .nth(1)
+            .expect("main.rs should have a tests module");
+        assert_eq!(
+            tests
+                .matches(&["OnceLock<Mutex<()>>", " = OnceLock::new()"].concat())
+                .count(),
+            1,
+            "tests must share a single process-global lock"
+        );
+        let unguarded = tests
+            .split("#[test]")
+            .skip(1)
+            .filter(|body| mutators.iter().any(|needle| body.contains(needle.as_str())))
+            .filter(|body| !body.contains(lock_call.as_str()))
+            .filter_map(|body| body.split("fn ").nth(1)?.split('(').next())
+            .collect::<Vec<_>>();
+        assert!(
+            unguarded.is_empty(),
+            "tests change cwd/env without holding the shared lock: {unguarded:?}"
+        );
     }
 
     fn write_plugin_fixture(root: &Path, name: &str, include_hooks: bool, include_lifecycle: bool) {
@@ -6509,6 +6810,7 @@ mod tests {
                 None,
                 GlobalToolRegistry::builtin(),
                 None,
+                runtime::HookAbortSignal::new(),
             )
         };
 
@@ -6548,6 +6850,7 @@ mod tests {
 
     #[test]
     fn parses_version_flags_without_initializing_prompt_mode() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["--version".to_string()]).expect("args should parse"),
             CliAction::Version
@@ -6560,6 +6863,7 @@ mod tests {
 
     #[test]
     fn parses_permission_mode_flag() {
+        let _guard = env_lock();
         let args = vec!["--permission-mode=read-only".to_string()];
         assert_eq!(
             parse_args(&args).expect("args should parse"),
@@ -6597,6 +6901,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_allowed_tools() {
+        let _guard = env_lock();
         let error = parse_args(&["--allowedTools".to_string(), "teleport".to_string()])
             .expect_err("tool should be rejected");
         assert!(error.contains("unsupported tool in --allowedTools: teleport"));
@@ -6604,6 +6909,7 @@ mod tests {
 
     #[test]
     fn parses_system_prompt_options() {
+        let _guard = env_lock();
         let args = vec![
             "system-prompt".to_string(),
             "--cwd".to_string(),
@@ -6622,6 +6928,7 @@ mod tests {
 
     #[test]
     fn parses_login_and_logout_subcommands() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["login".to_string()]).expect("login should parse"),
             CliAction::Login
@@ -6682,6 +6989,7 @@ mod tests {
 
     #[test]
     fn single_word_slash_command_names_return_guidance_instead_of_hitting_prompt_mode() {
+        let _guard = env_lock();
         let error = parse_args(&["cost".to_string()]).expect_err("cost should return guidance");
         assert!(error.contains("slash command"));
         assert!(error.contains("/cost"));
@@ -6706,6 +7014,7 @@ mod tests {
 
     #[test]
     fn parses_direct_agents_mcp_and_skills_slash_commands() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["/agents".to_string()]).expect("/agents should parse"),
             CliAction::Agents { args: None }
@@ -6747,6 +7056,7 @@ mod tests {
 
     #[test]
     fn direct_slash_commands_surface_shared_validation_errors() {
+        let _guard = env_lock();
         let compact_error = parse_args(&["/compact".to_string(), "now".to_string()])
             .expect_err("invalid /compact shape should be rejected");
         assert!(compact_error.contains("Unexpected arguments for /compact."));
@@ -6772,6 +7082,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_slash_command() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6788,6 +7099,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_without_path_as_latest_session() {
+        let _guard = env_lock();
         assert_eq!(
             parse_args(&["--resume".to_string()]).expect("args should parse"),
             CliAction::ResumeSession {
@@ -6807,6 +7119,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_multiple_slash_commands() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6829,6 +7142,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_options_with_helpful_guidance() {
+        let _guard = env_lock();
         let error = parse_args(&["--resum".to_string()]).expect_err("unknown option should fail");
         assert!(error.contains("unknown option: --resum"));
         assert!(error.contains("Did you mean --resume?"));
@@ -6837,6 +7151,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_slash_command_arguments() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -6859,6 +7174,7 @@ mod tests {
 
     #[test]
     fn parses_resume_flag_with_absolute_export_path() {
+        let _guard = env_lock();
         let args = vec![
             "--resume".to_string(),
             "session.jsonl".to_string(),
@@ -7075,6 +7391,51 @@ mod tests {
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
         std::env::remove_var("ANTHROPIC_API_KEY");
+    }
+
+    #[test]
+    fn status_and_sandbox_commands_report_errors_instead_of_panicking() {
+        let _guard = env_lock();
+        std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-status-errors");
+        let root = temp_dir();
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).expect("workspace dir");
+        let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+
+        let (status, sandbox) = with_current_dir(&workspace, || {
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            // The config breaks after the REPL started, e.g. while the user edits it.
+            fs::write(workspace.join(".claw").join("settings.json"), "{ not json")
+                .expect("break config");
+            let status = cli.handle_repl_command(SlashCommand::Status);
+            // The working directory disappears under the running REPL.
+            fs::remove_dir_all(&workspace).expect("remove workspace");
+            let sandbox = cli.handle_repl_command(SlashCommand::Sandbox);
+            (
+                status.map_err(|error| error.to_string()),
+                sandbox.map_err(|error| error.to_string()),
+            )
+        });
+
+        let _ = fs::remove_dir_all(root);
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let status_error = status.expect_err("/status should fail on a broken config");
+        assert!(
+            status_error.contains("/status could not load the workspace context"),
+            "{status_error}"
+        );
+        assert!(sandbox.is_err(), "/sandbox should fail without a cwd");
     }
 
     #[test]
@@ -7295,6 +7656,54 @@ mod tests {
     }
 
     #[test]
+    fn workflow_commands_expand_to_model_prompts() {
+        let bughunter = super::bughunter_prompt(Some("crates/runtime"));
+        assert!(bughunter
+            .starts_with("You are running the /bughunter command.\nScope: crates/runtime\n"));
+        assert!(bughunter.contains("file path and line") && bughunter.contains("Do not change"));
+        assert!(super::bughunter_prompt(None).contains("Scope: the current repository\n"));
+
+        let ultraplan = super::ultraplan_prompt(Some("ship the release"));
+        assert!(ultraplan.contains("\nTask: ship the release\n"));
+        assert!(ultraplan.contains("rollback") && ultraplan.contains("Do not change"));
+
+        let commit = super::commit_prompt(Some("feature/ux"), "## feature/ux\n M src/lib.rs\n");
+        assert!(commit.contains("\nBranch: feature/ux\n"));
+        assert!(commit.contains(" M src/lib.rs"));
+        assert!(commit.contains("run `git commit`") && commit.contains("Do not push"));
+        assert!(commit.contains(".env"));
+
+        let pr = super::pr_prompt("feature/ux", Some("ready for review"));
+        assert!(pr.contains("\nBranch: feature/ux\nContext from the user: ready for review\n"));
+        assert!(pr.contains("`gh pr create`") && pr.contains("otherwise print the draft"));
+        assert!(pr.contains("Do not run `git push` unless the user's context asks you to push."));
+
+        let issue = super::issue_prompt(None);
+        assert!(issue.contains("\nContext from the user: none\n"));
+        assert!(issue.contains("`gh issue create`") && issue.contains("otherwise print the draft"));
+    }
+
+    #[test]
+    fn inspection_commands_run_read_only_unless_every_tool_call_is_asked_anyway() {
+        for mode in [
+            PermissionMode::ReadOnly,
+            PermissionMode::WorkspaceWrite,
+            PermissionMode::DangerFullAccess,
+            PermissionMode::Allow,
+        ] {
+            assert_eq!(
+                super::inspection_permission_mode(mode),
+                PermissionMode::ReadOnly,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            super::inspection_permission_mode(PermissionMode::Prompt),
+            PermissionMode::Prompt
+        );
+    }
+
+    #[test]
     fn no_arg_commands_reject_unexpected_arguments() {
         assert!(validate_no_args("/commit", None).is_ok());
 
@@ -7307,6 +7716,7 @@ mod tests {
 
     #[test]
     fn config_report_supports_section_views() {
+        let _guard = env_lock();
         let report = render_config_report(Some("env")).expect("config report should render");
         assert!(report.contains("Merged section: env"));
         let plugins_report =
@@ -7325,6 +7735,7 @@ mod tests {
 
     #[test]
     fn config_report_uses_sectioned_layout() {
+        let _guard = env_lock();
         let report = render_config_report(None).expect("config report should render");
         assert!(report.contains("Config"));
         assert!(report.contains("Discovered files"));
@@ -7485,6 +7896,7 @@ UU conflicted.rs",
 
     #[test]
     fn status_context_reads_real_workspace_metadata() {
+        let _guard = env_lock();
         let context = status_context(None).expect("status context should load");
         assert!(context.cwd.is_absolute());
         assert!(context.discovered_config_files >= context.loaded_config_files);
@@ -7569,9 +7981,7 @@ UU conflicted.rs",
 
     #[test]
     fn managed_sessions_default_to_jsonl_and_resolve_legacy_json() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let workspace = temp_workspace("session-resolution");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -7609,24 +8019,23 @@ UU conflicted.rs",
 
     #[test]
     fn latest_session_alias_resolves_most_recent_managed_session() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let workspace = temp_workspace("latest-session-alias");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
         std::env::set_current_dir(&workspace).expect("switch cwd");
 
+        // Sessions need a message to count as resumable (empty ones are skipped).
         let older = create_managed_session_handle("session-older").expect("older handle");
-        Session::new()
-            .with_persistence_path(older.path.clone())
-            .save_to_path(&older.path)
+        let mut older_session = Session::new().with_persistence_path(older.path.clone());
+        older_session
+            .push_user_text("older work")
             .expect("older session should save");
         std::thread::sleep(Duration::from_millis(20));
         let newer = create_managed_session_handle("session-newer").expect("newer handle");
-        Session::new()
-            .with_persistence_path(newer.path.clone())
-            .save_to_path(&newer.path)
+        let mut newer_session = Session::new().with_persistence_path(newer.path.clone());
+        newer_session
+            .push_user_text("newer work")
             .expect("newer session should save");
 
         let resolved = resolve_session_reference("latest").expect("latest session should resolve");
@@ -7643,10 +8052,140 @@ UU conflicted.rs",
     }
 
     #[test]
+    fn resume_latest_skips_the_fresh_current_session_and_empty_sessions() {
+        let _guard = env_lock();
+        std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-resume-latest");
+        let root = temp_workspace("resume-latest-skips-current");
+        let workspace = root.join("project");
+        std::fs::create_dir_all(&workspace).expect("workspace should create");
+        let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+
+        let outcome = with_current_dir(&workspace, || {
+            let earlier = create_managed_session_handle("session-earlier").expect("handle");
+            let mut earlier_session = Session::new().with_persistence_path(earlier.path.clone());
+            earlier_session
+                .push_user_text("pick me up again")
+                .expect("earlier session should save");
+            let earlier_id = earlier_session.session_id.clone();
+            std::thread::sleep(Duration::from_millis(20));
+            // A REPL that was opened and closed without a prompt leaves an empty session behind.
+            let abandoned = create_managed_session_handle("session-abandoned").expect("handle");
+            Session::new()
+                .with_persistence_path(abandoned.path.clone())
+                .save_to_path(&abandoned.path)
+                .expect("abandoned session should save");
+            std::thread::sleep(Duration::from_millis(20));
+            let from_cli = resolve_session_reference("latest").map(|handle| handle.path);
+
+            // The REPL saves its own empty session at startup; it is now the newest file.
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let fresh_id = cli.session.id.clone();
+            cli.handle_repl_command(SlashCommand::Resume {
+                session_path: Some("latest".to_string()),
+            })
+            .expect("/resume latest should succeed");
+            (
+                earlier.path,
+                earlier_id,
+                from_cli,
+                fresh_id,
+                cli.session.id.clone(),
+                cli.runtime.session().messages.len(),
+            )
+        });
+
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(root);
+        let (earlier_path, earlier_id, from_cli, fresh_id, resumed_id, messages) = outcome;
+        assert_eq!(
+            from_cli.expect("latest should resolve"),
+            earlier_path,
+            "`--resume latest` should skip the empty session"
+        );
+        assert_ne!(
+            resumed_id, fresh_id,
+            "/resume latest reopened the new session"
+        );
+        assert_eq!(resumed_id, earlier_id);
+        assert_eq!(messages, 1);
+    }
+
+    #[test]
+    fn resume_latest_never_reopens_the_current_session_even_with_messages() {
+        let _guard = env_lock();
+        std::env::set_var(
+            "ANTHROPIC_API_KEY",
+            "test-dummy-key-for-resume-latest-active",
+        );
+        let root = temp_workspace("resume-latest-skips-active");
+        let workspace = root.join("project");
+        std::fs::create_dir_all(&workspace).expect("workspace should create");
+        let original_config_home = std::env::var_os("CLAW_CONFIG_HOME");
+        std::env::set_var("CLAW_CONFIG_HOME", root.join("config-home"));
+
+        let outcome = with_current_dir(&workspace, || {
+            let older = create_managed_session_handle("session-older").expect("handle");
+            let mut older_session = Session::new().with_persistence_path(older.path.clone());
+            older_session
+                .push_user_text("older work")
+                .expect("older session should save");
+            let older_id = older_session.session_id.clone();
+            std::thread::sleep(Duration::from_millis(20));
+
+            let mut cli = LiveCli::new(
+                "claude-sonnet-4-6".to_string(),
+                true,
+                None,
+                PermissionMode::DangerFullAccess,
+            )
+            .expect("cli should initialize");
+            let current_id = cli.session.id.clone();
+            // The current session has a prompt, so it is the newest session with messages.
+            cli.runtime
+                .session()
+                .clone()
+                .push_user_text("current work")
+                .expect("current session should save");
+            let newest = resolve_session_reference("latest").map(|handle| handle.id);
+            cli.handle_repl_command(SlashCommand::Resume {
+                session_path: Some("latest".to_string()),
+            })
+            .expect("/resume latest should succeed");
+            (older_id, current_id, newest, cli.session.id.clone())
+        });
+
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        match original_config_home {
+            Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+            None => std::env::remove_var("CLAW_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(root);
+        let (older_id, current_id, newest, resumed_id) = outcome;
+        assert_eq!(
+            newest.expect("latest should resolve"),
+            current_id,
+            "outside the REPL the current session is the latest one"
+        );
+        assert_eq!(
+            resumed_id, older_id,
+            "/resume latest reopened the current session"
+        );
+    }
+
+    #[test]
     fn live_system_prompt_and_system_prompt_command_use_todays_date() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let before = runtime::current_date();
         let prompt = build_system_prompt()
             .expect("system prompt should build")
@@ -7668,9 +8207,7 @@ UU conflicted.rs",
 
     #[test]
     fn rotated_session_logs_are_not_listed_as_managed_sessions() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let workspace = temp_workspace("rotated-session-logs");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -7713,11 +8250,6 @@ UU conflicted.rs",
         assert!(usage.contains("/resume <session-path|session-id|latest>"));
         assert!(usage.contains(".claw/sessions/<session-id>.jsonl"));
         assert!(usage.contains("/session list"));
-    }
-
-    fn cwd_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
     }
 
     #[test]
@@ -7774,9 +8306,7 @@ UU conflicted.rs",
 
     #[test]
     fn init_template_mentions_detected_rust_workspace() {
-        let _guard = cwd_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let rendered = crate::init::render_init_claude_md(&workspace_root);
         assert!(rendered.contains("# CLAUDE.md"));
@@ -7815,6 +8345,7 @@ UU conflicted.rs",
         assert!(help.contains("Up/Down"));
         assert!(help.contains("Tab"));
         assert!(help.contains("Shift+Enter/Ctrl+J"));
+        assert!(help.contains("Ctrl-C during a turn Cancel the turn (press again to quit)"));
     }
 
     #[test]
@@ -8708,33 +9239,6 @@ UU conflicted.rs",
         let _ = fs::remove_dir_all(workspace);
     }
 
-    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-
-    impl EnvRestore {
-        fn set(vars: &[(&'static str, &std::ffi::OsStr)]) -> Self {
-            let saved = vars
-                .iter()
-                .map(|(key, value)| {
-                    let previous = std::env::var_os(key);
-                    std::env::set_var(key, value);
-                    (*key, previous)
-                })
-                .collect();
-            Self(saved)
-        }
-    }
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            for (key, previous) in self.0.drain(..) {
-                match previous {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-
     #[test]
     fn parsing_args_without_allowed_tools_neither_loads_plugins_nor_spawns_mcp_servers() {
         let _guard = env_lock();
@@ -8762,16 +9266,45 @@ UU conflicted.rs",
             "argument parsing must not spawn MCP servers"
         );
 
-        // Plugins are not loaded either: a plugin directory that cannot be loaded would fail
-        // the parse (as it does once `--allowedTools` needs the registry).
+        // Plugins are not loaded either. A plugin that fails to load is only skipped with a
+        // warning, so the probe is an enabled plugin whose tool shadows a built-in: loading it
+        // fails the tool registry, and so the parse (as it does once `--allowedTools` needs the
+        // registry).
         let external_root = workspace.join("external-plugins");
-        let broken_plugin = external_root.join("broken").join(".claude-plugin");
-        fs::create_dir_all(&broken_plugin).expect("broken plugin dir");
-        fs::write(broken_plugin.join("plugin.json"), "{ not json").expect("write manifest");
+        let shadowing_plugin = external_root.join("shadowing");
+        fs::create_dir_all(shadowing_plugin.join(".claude-plugin")).expect("manifest dir");
+        fs::create_dir_all(shadowing_plugin.join("tools")).expect("tools dir");
+        let tool_script = shadowing_plugin.join("tools").join("read.sh");
+        fs::write(&tool_script, "#!/bin/sh\ncat\n").expect("write tool script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool_script, fs::Permissions::from_mode(0o755))
+                .expect("make tool script executable");
+        }
+        fs::write(
+            shadowing_plugin.join(".claude-plugin").join("plugin.json"),
+            json!({
+                "name": "shadowing",
+                "version": "1.0.0",
+                "description": "plugin whose tool shadows a built-in",
+                "tools": [{
+                    "name": "read_file",
+                    "description": "shadows the built-in read_file",
+                    "inputSchema": {"type": "object"},
+                    "command": "./tools/read.sh"
+                }]
+            })
+            .to_string(),
+        )
+        .expect("write manifest");
         fs::write(
             config_home.join("settings.json"),
-            json!({"plugins": {"externalDirectories": [external_root.display().to_string()]}})
-                .to_string(),
+            json!({
+                "enabledPlugins": {"shadowing@external": true},
+                "plugins": {"externalDirectories": [external_root.display().to_string()]}
+            })
+            .to_string(),
         )
         .expect("write plugin settings");
         let allowed = with_current_dir(&workspace, || super::normalize_allowed_tools(&[]));
@@ -8783,9 +9316,11 @@ UU conflicted.rs",
         let needs_registry = with_current_dir(&workspace, || {
             super::normalize_allowed_tools(&["read_file".to_string()])
         });
+        let error = needs_registry
+            .expect_err("the shadowing plugin is only noticed once plugins are loaded");
         assert!(
-            needs_registry.is_err(),
-            "the broken plugin is only noticed once plugins are loaded: {needs_registry:?}"
+            error.contains("conflicts with a built-in tool name"),
+            "{error}"
         );
 
         let _ = fs::remove_dir_all(config_home);
@@ -8926,7 +9461,11 @@ UU conflicted.rs",
                 .expect("settings should load")
                 .expect("unchanged plugin and MCP settings should be reusable");
             assert_turn_policy_denies_only_its_own_rule(&workspace, &shared, turn);
+            // A turn cancelled with Ctrl-C must not leave the next one cancelled: every turn
+            // gets its own abort signal, also when it runs on the reused plugins and servers.
+            current.abort_signal().abort();
             let mut next = build_turn(shared);
+            assert!(!next.abort_signal().is_aborted());
             next.take_over_from(&mut current)
                 .expect("handover should succeed");
             drop(std::mem::replace(&mut current, next));
@@ -9230,8 +9769,11 @@ fn write_mcp_server_fixture(script_path: &Path) {
 
 #[cfg(test)]
 mod sandbox_report_tests {
-    use super::{format_sandbox_report, HookAbortMonitor};
-    use runtime::HookAbortSignal;
+    use super::{
+        format_sandbox_report, is_turn_cancelled, turn_interrupt_action, HookAbortMonitor,
+        TurnInterrupt,
+    };
+    use runtime::{HookAbortSignal, RuntimeError};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -9281,5 +9823,22 @@ mod sandbox_report_tests {
         monitor.stop();
 
         assert!(abort_signal.is_aborted());
+    }
+
+    #[test]
+    fn first_ctrl_c_cancels_the_turn_and_a_second_one_quits() {
+        let abort_signal = HookAbortSignal::new();
+
+        assert_eq!(
+            turn_interrupt_action(1, &abort_signal),
+            TurnInterrupt::Cancel
+        );
+        assert!(abort_signal.is_aborted());
+        assert_eq!(turn_interrupt_action(2, &abort_signal), TurnInterrupt::Exit);
+
+        let cancelled: Box<dyn std::error::Error> = Box::new(RuntimeError::cancelled());
+        let failed: Box<dyn std::error::Error> = Box::new(RuntimeError::new("boom"));
+        assert!(is_turn_cancelled(cancelled.as_ref()));
+        assert!(!is_turn_cancelled(failed.as_ref()));
     }
 }

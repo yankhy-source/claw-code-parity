@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 
 use serde_json::{Map, Value};
@@ -8,11 +8,13 @@ use crate::compact::{
     compact_session, estimate_session_tokens, CompactionConfig, CompactionResult,
 };
 use crate::config::RuntimeFeatureConfig;
-use crate::hooks::{HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner};
+use crate::hooks::{
+    with_tool_abort_signal, HookAbortSignal, HookProgressReporter, HookRunResult, HookRunner,
+};
 use crate::permissions::{
     PermissionContext, PermissionOutcome, PermissionPolicy, PermissionPrompter,
 };
-use crate::session::{ContentBlock, ConversationMessage, Session};
+use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session, SessionError};
 use crate::usage::{TokenUsage, UsageTracker};
 
 const DEFAULT_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD: u32 = 100_000;
@@ -79,6 +81,7 @@ impl std::error::Error for ToolError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeError {
     message: String,
+    cancelled: bool,
 }
 
 impl RuntimeError {
@@ -86,9 +89,28 @@ impl RuntimeError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            cancelled: false,
         }
     }
+
+    /// The turn was stopped through its abort signal (Ctrl-C), not by a failure.
+    #[must_use]
+    pub fn cancelled() -> Self {
+        Self {
+            message: TURN_CANCELLED_MESSAGE.to_string(),
+            cancelled: true,
+        }
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
 }
+
+const TURN_CANCELLED_MESSAGE: &str = "turn cancelled by user";
+const TOOL_CANCELLED_MESSAGE: &str = "tool call cancelled by user before it ran";
+const TOOL_NOT_RUN_MESSAGE: &str = "tool call not run: the turn failed before it";
 
 impl Display for RuntimeError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -307,6 +329,13 @@ where
 
         loop {
             iterations += 1;
+            // Cancelled between requests (or while the tools of the last response ran): the
+            // session is consistent, every tool use already has its result.
+            if self.hook_abort_signal.is_aborted() {
+                let error = RuntimeError::cancelled();
+                self.record_turn_failed(iterations, &error);
+                return Err(error);
+            }
             if iterations > self.max_iterations {
                 let error = RuntimeError::new(
                     "conversation loop exceeded the maximum number of iterations",
@@ -366,6 +395,21 @@ where
             }
 
             for (tool_use_id, tool_name, input) in pending_tool_uses {
+                if self.hook_abort_signal.is_aborted() {
+                    // Answer the remaining tool uses so the saved session stays valid.
+                    let result_message = ConversationMessage::tool_result(
+                        tool_use_id,
+                        tool_name,
+                        TOOL_CANCELLED_MESSAGE.to_string(),
+                        true,
+                    );
+                    if let Err(error) = self.session.push_message(result_message.clone()) {
+                        return Err(self.fail_tool_loop(iterations, result_message, &error));
+                    }
+                    self.record_tool_finished(iterations, &result_message);
+                    tool_results.push(result_message);
+                    continue;
+                }
                 let pre_hook_result = self.run_pre_tool_use_hook(&tool_name, &input);
                 let effective_input = pre_hook_result
                     .updated_input()
@@ -413,10 +457,23 @@ where
                 };
 
                 let result_message = match permission_outcome {
+                    // Ctrl-C while the hook or the permission prompt waited: a later "yes" must
+                    // not start the tool.
+                    PermissionOutcome::Allow if self.hook_abort_signal.is_aborted() => {
+                        ConversationMessage::tool_result(
+                            tool_use_id,
+                            tool_name,
+                            TOOL_CANCELLED_MESSAGE.to_string(),
+                            true,
+                        )
+                    }
                     PermissionOutcome::Allow => {
                         self.record_tool_started(iterations, &tool_name);
+                        let tool_executor = &mut self.tool_executor;
                         let (mut output, mut is_error) =
-                            match self.tool_executor.execute(&tool_name, &effective_input) {
+                            match with_tool_abort_signal(&self.hook_abort_signal, || {
+                                tool_executor.execute(&tool_name, &effective_input)
+                            }) {
                                 Ok(output) => (output, false),
                                 Err(error) => (error.to_string(), true),
                             };
@@ -459,9 +516,9 @@ where
                         true,
                     ),
                 };
-                self.session
-                    .push_message(result_message.clone())
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
+                if let Err(error) = self.session.push_message(result_message.clone()) {
+                    return Err(self.fail_tool_loop(iterations, result_message, &error));
+                }
                 self.record_tool_finished(iterations, &result_message);
                 tool_results.push(result_message);
             }
@@ -480,6 +537,23 @@ where
         self.record_turn_completed(&summary);
 
         Ok(summary)
+    }
+
+    /// The session file could not take a tool result. The tool already ran (or was cancelled),
+    /// so its result stays in memory, together with an error result for every tool use still
+    /// waiting: a caller that keeps this session, and saves it later, can continue from it
+    /// instead of sending tool uses without results.
+    fn fail_tool_loop(
+        &mut self,
+        iterations: usize,
+        result_message: ConversationMessage,
+        error: &SessionError,
+    ) -> RuntimeError {
+        self.session.messages.push(result_message);
+        answer_unanswered_tool_uses(&mut self.session.messages, TOOL_NOT_RUN_MESSAGE);
+        let error = RuntimeError::new(error.to_string());
+        self.record_turn_failed(iterations, &error);
+        error
     }
 
     #[must_use]
@@ -738,6 +812,35 @@ fn flush_text_block(text: &mut String, blocks: &mut Vec<ContentBlock>) {
     }
 }
 
+/// Appends an error result for each tool use of the last assistant message that has none yet.
+fn answer_unanswered_tool_uses(messages: &mut Vec<ConversationMessage>, output: &str) {
+    let Some(assistant_index) = messages
+        .iter()
+        .rposition(|message| message.role == MessageRole::Assistant)
+    else {
+        return;
+    };
+    let answered = messages[assistant_index + 1..]
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    let unanswered = messages[assistant_index]
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, .. } if !answered.contains(id.as_str()) => Some(
+                ConversationMessage::tool_result(id.clone(), name.clone(), output, true),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    messages.extend(unanswered);
+}
+
 fn format_hook_message(result: &HookRunResult, fallback: &str) -> String {
     if result.messages().is_empty() {
         fallback.to_string()
@@ -938,6 +1041,196 @@ mod tests {
                 is_error: false,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn abort_signal_cancels_the_turn_and_answers_the_remaining_tool_uses() {
+        struct TwoToolsOnce {
+            calls: usize,
+        }
+        impl ApiClient for TwoToolsOnce {
+            fn stream(
+                &mut self,
+                _request: ApiRequest,
+            ) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                self.calls += 1;
+                assert_eq!(
+                    self.calls, 1,
+                    "a cancelled turn must not send another request"
+                );
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "add".to_string(),
+                        input: "2,2".to_string(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "tool-2".to_string(),
+                        name: "add".to_string(),
+                        input: "3,3".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executed_in_tool = Arc::clone(&executed);
+        // Ctrl-C arrives while the first tool runs; the tool sees the turn's signal.
+        let tool_executor = StaticToolExecutor::new().register("add", move |_input| {
+            executed_in_tool.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::current_tool_abort_signal()
+                .expect("tools run with the turn's abort signal")
+                .abort();
+            Ok("4".to_string())
+        });
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            TwoToolsOnce { calls: 0 },
+            tool_executor,
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+        );
+
+        let error = runtime
+            .run_turn("add twice", Some(&mut PromptAllowOnce))
+            .expect_err("the turn should be cancelled");
+
+        assert!(error.is_cancelled(), "{error}");
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 4, "{messages:#?}");
+        assert!(matches!(
+            &messages[2].blocks[0],
+            ContentBlock::ToolResult { is_error: false, output, .. } if output == "4"
+        ));
+        assert!(matches!(
+            &messages[3].blocks[0],
+            ContentBlock::ToolResult { is_error: true, tool_use_id, output, .. }
+                if tool_use_id == "tool-2" && output.contains("cancelled")
+        ));
+        assert!(!RuntimeError::new("boom").is_cancelled());
+    }
+
+    #[test]
+    fn ctrl_c_during_the_permission_prompt_keeps_an_approved_tool_from_running() {
+        struct OneToolOnce;
+        impl ApiClient for OneToolOnce {
+            fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                assert_eq!(request.messages.len(), 1, "a cancelled turn must stop");
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "add".to_string(),
+                        input: "2,2".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+        /// Ctrl-C arrives while the prompt waits for input; the user then answers "y".
+        struct InterruptedThenApproved(crate::HookAbortSignal);
+        impl PermissionPrompter for InterruptedThenApproved {
+            fn decide(&mut self, _request: &PermissionRequest) -> PermissionPromptDecision {
+                self.0.abort();
+                PermissionPromptDecision::Allow
+            }
+        }
+
+        let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executed_in_tool = Arc::clone(&executed);
+        let tool_executor = StaticToolExecutor::new().register("add", move |_input| {
+            executed_in_tool.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("4".to_string())
+        });
+        let signal = crate::HookAbortSignal::new();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            OneToolOnce,
+            tool_executor,
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(signal.clone());
+
+        let error = runtime
+            .run_turn("add", Some(&mut InterruptedThenApproved(signal)))
+            .expect_err("the turn should be cancelled");
+
+        assert!(error.is_cancelled(), "{error}");
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 3, "{messages:#?}");
+        assert!(matches!(
+            &messages[2].blocks[0],
+            ContentBlock::ToolResult { is_error: true, tool_use_id, output, .. }
+                if tool_use_id == "tool-1" && output.contains("cancelled")
+        ));
+    }
+
+    #[test]
+    fn a_session_write_failure_in_the_tool_loop_keeps_the_session_valid() {
+        struct TwoToolsOnce;
+        impl ApiClient for TwoToolsOnce {
+            fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+                assert_eq!(request.messages.len(), 1, "the turn must not continue");
+                Ok(vec![
+                    AssistantEvent::ToolUse {
+                        id: "tool-1".to_string(),
+                        name: "add".to_string(),
+                        input: "2,2".to_string(),
+                    },
+                    AssistantEvent::ToolUse {
+                        id: "tool-2".to_string(),
+                        name: "add".to_string(),
+                        input: "3,3".to_string(),
+                    },
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+
+        let root = temp_session_path("tool-loop-write-failure");
+        fs::create_dir_all(&root).expect("temp dir");
+        let session_path = root.join("session.jsonl");
+        let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let executed_in_tool = Arc::clone(&executed);
+        let broken_path = session_path.clone();
+        // The first tool breaks the session file (a directory now sits at its path), so its
+        // result cannot be appended.
+        let tool_executor = StaticToolExecutor::new().register("add", move |_input| {
+            executed_in_tool.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            fs::remove_file(&broken_path).expect("session file exists");
+            fs::create_dir_all(broken_path.join("blocker")).expect("blocking dir");
+            Ok("4".to_string())
+        });
+        let mut runtime = ConversationRuntime::new(
+            Session::new().with_persistence_path(session_path),
+            TwoToolsOnce,
+            tool_executor,
+            PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+            vec!["system".to_string()],
+        );
+
+        let error = runtime
+            .run_turn("add twice", Some(&mut PromptAllowOnce))
+            .expect_err("the session write should fail the turn");
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(!error.is_cancelled(), "{error}");
+        assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let messages = &runtime.session().messages;
+        assert_eq!(messages.len(), 4, "{messages:#?}");
+        assert!(matches!(
+            &messages[2].blocks[0],
+            ContentBlock::ToolResult { is_error: false, tool_use_id, output, .. }
+                if tool_use_id == "tool-1" && output == "4"
+        ));
+        assert!(matches!(
+            &messages[3].blocks[0],
+            ContentBlock::ToolResult { is_error: true, tool_use_id, output, .. }
+                if tool_use_id == "tool-2" && output.contains("not run")
         ));
     }
 
