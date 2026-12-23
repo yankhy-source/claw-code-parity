@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::{Mutex as StdMutex, OnceLock};
 
 use api::{
-    ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
+    ApiError, ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
     InputContentBlock, InputMessage, MessageDeltaEvent, MessageRequest, OpenAiCompatClient,
     OpenAiCompatConfig, OutputContentBlock, ProviderClient, StreamEvent, ToolChoice,
     ToolDefinition,
@@ -270,6 +270,46 @@ async fn openai_streaming_requests_opt_into_usage_chunks() {
     let body: serde_json::Value = serde_json::from_str(&request.body).expect("json body");
     assert_eq!(body["stream"], json!(true));
     assert_eq!(body["stream_options"], json!({"include_usage": true}));
+}
+
+#[tokio::test]
+async fn stream_message_surfaces_mid_stream_error_payload_as_typed_error() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let sse = concat!(
+        "data: {\"id\":\"chatcmpl_err\",\"model\":\"grok-3\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+        "data: {\"error\":{\"type\":\"server_error\",\"message\":\"upstream reset\"}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let server = spawn_server(
+        state,
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+
+    let client = OpenAiCompatClient::new("xai-test-key", OpenAiCompatConfig::xai())
+        .with_base_url(server.base_url());
+    let mut stream = client
+        .stream_message(&sample_request(false))
+        .await
+        .expect("stream should start");
+
+    let error = loop {
+        match stream.next_event().await {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("stream ended without surfacing the error payload"),
+            Err(error) => break error,
+        }
+    };
+    match error {
+        ApiError::StreamError {
+            error_type,
+            message,
+        } => {
+            assert_eq!(error_type, "server_error");
+            assert_eq!(message, "upstream reset");
+        }
+        other => panic!("expected typed stream error, got {other:?}"),
+    }
 }
 
 #[tokio::test]

@@ -856,6 +856,16 @@ fn parse_sse_frame(frame: &str) -> Result<Option<ChatCompletionChunk>, ApiError>
     if payload == "[DONE]" {
         return Ok(None);
     }
+    // OpenAI-compatible servers report mid-stream failures as `data: {"error":{...}}`.
+    if let Ok(envelope) = serde_json::from_str::<ErrorEnvelope>(&payload) {
+        return Err(ApiError::StreamError {
+            error_type: envelope
+                .error
+                .error_type
+                .unwrap_or_else(|| "error".to_string()),
+            message: envelope.error.message.unwrap_or_default(),
+        });
+    }
     serde_json::from_str(&payload)
         .map(Some)
         .map_err(ApiError::from)

@@ -214,6 +214,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_mid_stream_error_event() {
+        let frame = concat!(
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+        );
+
+        let event = parse_frame(frame).expect("error event should parse");
+        assert_eq!(
+            event,
+            Some(StreamEvent::Error(crate::types::StreamErrorEvent {
+                error: crate::types::StreamErrorDetail {
+                    error_type: "overloaded_error".to_string(),
+                    message: "Overloaded".to_string(),
+                },
+            }))
+        );
+    }
+
+    #[test]
     fn ignores_data_less_event_frames() {
         let frame = "event: ping\n\n";
         let event = parse_frame(frame).expect("frame without data should be ignored");

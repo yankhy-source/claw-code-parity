@@ -757,6 +757,13 @@ impl MessageStream {
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
         loop {
             if let Some(mut event) = self.pending.pop_front() {
+                if let StreamEvent::Error(error) = event {
+                    // The stream is dead after an error event; drop anything buffered behind it.
+                    self.pending.clear();
+                    self.parser = SseParser::new();
+                    self.done = true;
+                    return Err(ApiError::from(error));
+                }
                 self.fill_delta_usage_from_message_start(&mut event);
                 self.observe_event(&event);
                 return Ok(Some(event));

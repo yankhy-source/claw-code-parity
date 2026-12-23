@@ -393,6 +393,56 @@ async fn stream_message_accepts_output_only_delta_usage_and_keeps_input_counts()
 }
 
 #[tokio::test]
+async fn stream_message_surfaces_mid_stream_error_event_as_typed_error() {
+    let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
+    let sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_err\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-3-7-sonnet-latest\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let server = spawn_server(
+        state,
+        vec![http_response("200 OK", "text/event-stream", sse)],
+    )
+    .await;
+
+    let client = ApiClient::new("test-key").with_base_url(server.base_url());
+    let mut stream = client
+        .stream_message(&sample_request(false))
+        .await
+        .expect("stream should start");
+
+    assert!(matches!(
+        stream.next_event().await,
+        Ok(Some(StreamEvent::MessageStart(_)))
+    ));
+    let error = stream
+        .next_event()
+        .await
+        .expect_err("error event should fail the stream");
+    match &error {
+        ApiError::StreamError {
+            error_type,
+            message,
+        } => {
+            assert_eq!(error_type, "overloaded_error");
+            assert_eq!(message, "Overloaded");
+        }
+        other => panic!("expected typed stream error, got {other:?}"),
+    }
+    assert!(error.is_retryable());
+    assert_eq!(
+        error.to_string(),
+        "api stream error (overloaded_error): Overloaded"
+    );
+    // Nothing buffered after the error is replayed.
+    assert!(matches!(stream.next_event().await, Ok(None)));
+}
+
+#[tokio::test]
 async fn stream_message_fills_usage_on_unterminated_trailing_delta() {
     let state = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     // The body ends without the blank line that terminates the last SSE frame.

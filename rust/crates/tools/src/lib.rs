@@ -3552,6 +3552,9 @@ impl ApiClient for ProviderRuntimeClient {
                         saw_stop = true;
                         events.push(AssistantEvent::MessageStop);
                     }
+                    ApiStreamEvent::Error(error) => {
+                        return Err(RuntimeError::new(api::ApiError::from(error).to_string()));
+                    }
                 }
             }
 

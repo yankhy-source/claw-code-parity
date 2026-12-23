@@ -2,6 +2,8 @@ use std::env::VarError;
 use std::fmt::{Display, Formatter};
 use std::time::Duration;
 
+use crate::types::StreamErrorEvent;
+
 #[derive(Debug)]
 pub enum ApiError {
     MissingCredentials {
@@ -28,6 +30,11 @@ pub enum ApiError {
         last_error: Box<ApiError>,
     },
     InvalidSseFrame(&'static str),
+    /// The provider reported an error inside an already-started event stream.
+    StreamError {
+        error_type: String,
+        message: String,
+    },
     BackoffOverflow {
         attempt: u32,
         base_delay: Duration,
@@ -49,6 +56,10 @@ impl ApiError {
             Self::Http(error) => error.is_connect() || error.is_timeout() || error.is_request(),
             Self::Api { retryable, .. } => *retryable,
             Self::RetriesExhausted { last_error, .. } => last_error.is_retryable(),
+            Self::StreamError { error_type, .. } => matches!(
+                error_type.as_str(),
+                "overloaded_error" | "rate_limit_error" | "api_error" | "server_error"
+            ),
             Self::MissingCredentials { .. }
             | Self::ExpiredOAuthToken
             | Self::Auth(_)
@@ -109,6 +120,10 @@ impl Display for ApiError {
                 last_error,
             } => write!(f, "api failed after {attempts} attempts: {last_error}"),
             Self::InvalidSseFrame(message) => write!(f, "invalid sse frame: {message}"),
+            Self::StreamError {
+                error_type,
+                message,
+            } => write!(f, "api stream error ({error_type}): {message}"),
             Self::BackoffOverflow {
                 attempt,
                 base_delay,
@@ -137,6 +152,15 @@ impl From<std::io::Error> for ApiError {
 impl From<serde_json::Error> for ApiError {
     fn from(value: serde_json::Error) -> Self {
         Self::Json(value)
+    }
+}
+
+impl From<StreamErrorEvent> for ApiError {
+    fn from(value: StreamErrorEvent) -> Self {
+        Self::StreamError {
+            error_type: value.error.error_type,
+            message: value.error.message,
+        }
     }
 }
 
