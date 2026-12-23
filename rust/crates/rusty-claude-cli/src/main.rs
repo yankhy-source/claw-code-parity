@@ -4002,7 +4002,10 @@ fn build_runtime_plugin_state_with_loader(
     runtime_config: &runtime::RuntimeConfig,
 ) -> Result<RuntimePluginState, Box<dyn std::error::Error>> {
     let plugin_manager = build_plugin_manager(cwd, loader, runtime_config);
-    let plugin_registry = plugin_manager.plugin_registry()?;
+    // One broken plugin (even a disabled one) must not keep the runtime from starting:
+    // run with the plugins that loaded and warn about the rest.
+    let (plugin_registry, plugin_failures) = plugin_manager.plugin_registry_report()?.into_parts();
+    warn_plugin_load_failures(&plugin_failures);
     let plugin_hook_config =
         runtime_hook_config_from_plugin_hooks(plugin_registry.aggregated_hooks()?);
     let feature_config = runtime_config
@@ -4018,6 +4021,36 @@ fn build_runtime_plugin_state_with_loader(
         plugin_registry,
         mcp_state,
     })
+}
+
+/// Prints each plugin load failure once per process; the runtime is rebuilt on many
+/// REPL commands and should not repeat the same warning every time.
+fn warn_plugin_load_failures(failures: &[plugins::PluginLoadFailure]) {
+    static REPORTED: std::sync::OnceLock<Mutex<BTreeSet<String>>> = std::sync::OnceLock::new();
+    let mut reported = REPORTED
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for failure in failures {
+        let message = plugin_load_warning(failure);
+        if reported.insert(message.clone()) {
+            eprintln!("{message}");
+        }
+    }
+}
+
+/// A broken plugin is skipped instead of stopping startup. For a plugin the settings
+/// enable, that means its hooks (a `PreToolUse` guard, say) are silently missing, so
+/// the warning says so plainly and names the way out.
+fn plugin_load_warning(failure: &plugins::PluginLoadFailure) -> String {
+    match failure.plugin_id() {
+        Some(plugin_id) if failure.is_enabled_but_inactive() => format!(
+            "warning: enabled plugin `{plugin_id}` is NOT active: its hooks (including any \
+             PreToolUse guards), tools and lifecycle commands are skipped this session. Fix \
+             the plugin or run `/plugin disable {plugin_id}`. Cause: {failure}"
+        ),
+        _ => format!("warning: skipping plugin: {failure}"),
+    }
 }
 
 fn build_plugin_manager(
@@ -4042,6 +4075,28 @@ fn build_plugin_manager(
     plugin_config.bundled_root = plugin_settings
         .bundled_root()
         .map(|path| resolve_plugin_path(cwd, loader.config_home(), path));
+    // Project and local settings are merged after the user settings file that
+    // enable/disable write to, so they can override it (see PluginManager::enable).
+    // Other user files (the legacy `~/.claw.json`) are merged before it and only
+    // decide which key the merged config reads plugin states from.
+    let discovered = loader.discover();
+    let user_settings_path = loader.config_home().join("settings.json");
+    plugin_config.base_settings_paths = discovered
+        .iter()
+        .filter(|entry| entry.source == ConfigSource::User && entry.path != user_settings_path)
+        .map(|entry| entry.path.clone())
+        .collect();
+    let scoped_entries = discovered
+        .into_iter()
+        .filter(|entry| matches!(entry.source, ConfigSource::Project | ConfigSource::Local))
+        .collect::<Vec<_>>();
+    plugin_config.local_settings_path = scoped_entries
+        .iter()
+        .rev()
+        .find(|entry| entry.source == ConfigSource::Local)
+        .map(|entry| entry.path.clone());
+    plugin_config.override_settings_paths =
+        scoped_entries.into_iter().map(|entry| entry.path).collect();
     PluginManager::new(plugin_config)
 }
 
@@ -7660,14 +7715,215 @@ UU conflicted.rs",
             .expect("plugin state should load");
         let pre_hooks = state.feature_config.hooks().pre_tool_use();
         assert_eq!(pre_hooks.len(), 1);
+        // Plugin hooks are merged as quoted shell command lines (the fixture script has
+        // no exec bit, so it runs through `sh`) and must actually run via `sh -c`.
         assert!(
-            pre_hooks[0].ends_with("hooks/pre.sh"),
-            "expected installed plugin hook path, got {pre_hooks:?}"
+            pre_hooks[0].ends_with("hooks/pre.sh'"),
+            "expected quoted installed plugin hook path, got {pre_hooks:?}"
+        );
+        let hook_result = runtime::HookRunner::from_feature_config(&state.feature_config)
+            .run_pre_tool_use("Read", r#"{"path":"README.md"}"#);
+        assert!(
+            !hook_result.is_failed() && !hook_result.is_denied(),
+            "plugin hook should run: {:?}",
+            hook_result.messages()
+        );
+        assert_eq!(hook_result.messages(), ["plugin pre hook".to_string()]);
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn plugin_toggles_take_effect_when_project_settings_pin_the_plugin() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(workspace.join(".claw")).expect("workspace config dir");
+        fs::create_dir_all(&source_root).expect("source root");
+        write_plugin_fixture(&source_root, "pinned-demo", false, false);
+        PluginManager::new(PluginManagerConfig::new(&config_home))
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        let project_settings = workspace.join(".claw").join("settings.json");
+        let project_contents = r#"{"enabledPlugins":{"pinned-demo@external":true}}"#;
+        fs::write(&project_settings, project_contents).expect("write project settings");
+        let effective_state = || {
+            ConfigLoader::new(&workspace, &config_home)
+                .load()
+                .expect("config should load")
+                .plugins()
+                .enabled_plugins()
+                .get("pinned-demo@external")
+                .copied()
+        };
+        let toggle = |action: &str| {
+            let loader = ConfigLoader::new(&workspace, &config_home);
+            let runtime_config = loader.load().expect("config should load");
+            let mut manager = super::build_plugin_manager(&workspace, &loader, &runtime_config);
+            super::handle_plugins_slash_command(Some(action), Some("pinned-demo"), &mut manager)
+                .expect("toggle should succeed")
+                .message
+        };
+
+        let disabled = toggle("disable");
+        assert_eq!(
+            effective_state(),
+            Some(false),
+            "disable must win over the project pin: {disabled}"
+        );
+        assert!(
+            disabled.contains("settings.local.json"),
+            "the report should name the file that was written: {disabled}"
+        );
+        let enabled = toggle("enable");
+        assert_eq!(effective_state(), Some(true), "{enabled}");
+        assert_eq!(
+            fs::read_to_string(&project_settings).expect("project settings"),
+            project_contents,
+            "the shared project settings file is left alone"
         );
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(workspace);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn plugin_toggles_take_effect_when_the_legacy_user_config_uses_plugins_enabled() {
+        // Nested so the legacy `<config_home>/../.claw.json` is private to this test.
+        let root = temp_dir();
+        let config_home = root.join("config");
+        let workspace = root.join("workspace");
+        let source_root = root.join("source");
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        write_plugin_fixture(&source_root, "legacy-demo", false, false);
+        PluginManager::new(PluginManagerConfig::new(&config_home))
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        // Any scope defining `plugins.enabled` makes the merged config ignore
+        // `enabledPlugins`, including the legacy `~/.claw.json`.
+        fs::write(
+            root.join(".claw.json"),
+            r#"{"plugins":{"enabled":{"legacy-demo@external":true}}}"#,
+        )
+        .expect("write legacy user config");
+        let effective_state = || {
+            ConfigLoader::new(&workspace, &config_home)
+                .load()
+                .expect("config should load")
+                .plugins()
+                .enabled_plugins()
+                .get("legacy-demo@external")
+                .copied()
+        };
+        assert_eq!(effective_state(), Some(true));
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("config should load");
+        let mut manager = super::build_plugin_manager(&workspace, &loader, &runtime_config);
+        let disabled =
+            super::handle_plugins_slash_command(Some("disable"), Some("legacy-demo"), &mut manager)
+                .expect("disable should succeed")
+                .message;
+
+        assert_eq!(effective_state(), Some(false), "{disabled}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn build_runtime_plugin_state_skips_broken_plugins_instead_of_failing() {
+        let config_home = temp_dir();
+        let workspace = temp_dir();
+        let source_root = temp_dir();
+        fs::create_dir_all(&config_home).expect("config home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&source_root).expect("source root");
+        write_plugin_fixture(&source_root, "healthy-runtime-demo", true, false);
+
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(source_root.to_str().expect("utf8 source path"))
+            .expect("plugin install should succeed");
+        // A second, disabled plugin whose hook file has gone missing.
+        let broken_root = manager.install_root().join("broken-runtime-demo");
+        fs::create_dir_all(broken_root.join(".claude-plugin")).expect("broken manifest dir");
+        fs::write(
+            broken_root.join(".claude-plugin").join("plugin.json"),
+            r#"{"name":"broken-runtime-demo","version":"1.0.0","description":"broken","hooks":{"PreToolUse":["./hooks/missing.sh"]}}"#,
+        )
+        .expect("write broken manifest");
+
+        let loader = ConfigLoader::new(&workspace, &config_home);
+        let runtime_config = loader.load().expect("runtime config should load");
+        let state = build_runtime_plugin_state_with_loader(&workspace, &loader, &runtime_config)
+            .expect("a broken plugin must not prevent the runtime from starting");
+
+        assert!(state
+            .plugin_registry
+            .contains("healthy-runtime-demo@external"));
+        assert!(!state
+            .plugin_registry
+            .contains("broken-runtime-demo@external"));
+        assert_eq!(state.feature_config.hooks().pre_tool_use().len(), 1);
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(workspace);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn an_enabled_plugin_that_fails_to_load_gets_a_loud_warning() {
+        let root = temp_dir();
+        let config_home = root.join("config");
+        let external_dir = root.join("external");
+        for name in ["guard", "idle"] {
+            let plugin_root = external_dir.join(name);
+            fs::create_dir_all(plugin_root.join(".claude-plugin")).expect("manifest dir");
+            fs::write(
+                plugin_root.join(".claude-plugin").join("plugin.json"),
+                format!(
+                    r#"{{"name":"{name}","version":"1.0.0","description":"broken","hooks":{{"PreToolUse":["./hooks/missing.sh"]}}}}"#
+                ),
+            )
+            .expect("write broken manifest");
+        }
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_dir];
+        config
+            .enabled_plugins
+            .insert("guard@external".to_string(), true);
+        let report = PluginManager::new(config)
+            .plugin_registry_report()
+            .expect("report should build");
+        let warning_for = |plugin_id: &str| {
+            report
+                .failures()
+                .iter()
+                .find(|failure| failure.plugin_id() == Some(plugin_id))
+                .map_or_else(
+                    || panic!("no failure for {plugin_id}"),
+                    super::plugin_load_warning,
+                )
+        };
+
+        let guard = warning_for("guard@external");
+        let idle = warning_for("idle@external");
+
+        assert!(
+            guard.contains("enabled plugin `guard@external` is NOT active"),
+            "{guard}"
+        );
+        assert!(guard.contains("/plugin disable guard@external"), "{guard}");
+        assert!(idle.starts_with("warning: skipping plugin: "), "{idle}");
+        assert!(!idle.contains("NOT active"), "{idle}");
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

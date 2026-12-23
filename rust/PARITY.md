@@ -98,7 +98,9 @@ Hashes below come from `git log --oneline`. Merge line counts come from `git sho
 
 - 27 original specs (pre-today) — all with real handlers
 - 40 new specs — parse + stub handler ("not yet implemented")
-- Remaining ~74 upstream entries are internal modules/dialogs/steps, not user `/commands`
+- Remaining ~74 upstream entries are internal modules/dialogs/steps, not user `/commands`;
+  they are no longer advertised in `/help`, completion or suggestions because they have no
+  parser (a test now asserts every advertised spec parses)
 
 ### Behavioral Feature Checkpoints (completed work + remaining gaps)
 

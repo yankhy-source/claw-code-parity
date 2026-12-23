@@ -124,6 +124,7 @@ pub struct PluginManifest {
     pub lifecycle: PluginLifecycle,
     #[serde(default)]
     pub tools: Vec<PluginToolManifest>,
+    /// Metadata only; see [`PluginCommandManifest`].
     #[serde(default)]
     pub commands: Vec<PluginCommandManifest>,
 }
@@ -211,6 +212,13 @@ pub struct PluginToolDefinition {
     pub input_schema: Value,
 }
 
+/// A `commands` entry of a plugin manifest.
+///
+/// Commands are parsed and validated for shape only (non-empty `name`,
+/// `description` and `command`, unique names). They are **not** loaded: no slash
+/// command is registered for them and `command` is never executed, so the file it
+/// names is not required to exist. Use `hooks`, `lifecycle` or `tools` for plugin
+/// behaviour that should run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCommandManifest {
     pub name: String,
@@ -311,8 +319,16 @@ impl PluginTool {
             .stderr(Stdio::piped())
             .env("CLAWD_PLUGIN_ID", &self.plugin_id)
             .env("CLAWD_PLUGIN_NAME", &self.plugin_name)
-            .env("CLAWD_TOOL_NAME", &self.definition.name)
-            .env("CLAWD_TOOL_INPUT", &input_json);
+            .env("CLAWD_TOOL_NAME", &self.definition.name);
+        // Same contract as the hook runner: a single oversized environment entry makes
+        // spawn fail with E2BIG, so large inputs go to stdin only and are flagged. The
+        // 32 KiB cap (not the ~128 KiB kernel limit) leaves room for the rest of the
+        // environment; tools that read only the env var must read stdin above it.
+        if input_json.len() <= hooks::MAX_HOOK_ENV_PAYLOAD_BYTES {
+            process.env("CLAWD_TOOL_INPUT", &input_json);
+        } else {
+            process.env("CLAWD_TOOL_INPUT_OMITTED", "1");
+        }
         if let Some(root) = &self.root {
             process
                 .current_dir(root)
@@ -320,9 +336,15 @@ impl PluginTool {
         }
 
         let mut child = process.spawn()?;
-        if let Some(stdin) = child.stdin.as_mut() {
-            use std::io::Write as _;
-            stdin.write_all(input_json.as_bytes())?;
+        // Feed stdin on a helper thread while `wait_with_output` drains stdout/stderr:
+        // writing synchronously deadlocks once both pipes fill up, and a tool that exits
+        // without reading its input would turn the resulting broken pipe into a failure.
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = input_json.into_bytes();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = stdin.write_all(&payload);
+            });
         }
 
         let output = child.wait_with_output()?;
@@ -368,12 +390,18 @@ pub struct InstalledPluginRecord {
     pub source: PluginInstallSource,
     pub installed_at_unix_ms: u128,
     pub updated_at_unix_ms: u128,
+    /// Keys this version does not know about, kept so rewrites do not drop them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledPluginRegistry {
     #[serde(default)]
     pub plugins: BTreeMap<String, InstalledPluginRecord>,
+    /// Keys this version does not know about, kept so rewrites do not drop them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 fn default_plugin_kind() -> PluginKind {
@@ -661,23 +689,72 @@ pub struct PluginLoadFailure {
     pub kind: PluginKind,
     pub source: String,
     error: Box<PluginError>,
+    plugin_id: Option<String>,
+    default_enabled: bool,
+    enabled_but_inactive: bool,
 }
 
 impl PluginLoadFailure {
+    /// The plugin id and `defaultEnabled` are read leniently from the manifest at
+    /// `plugin_root` (if its `name` can still be read), so a broken plugin can be
+    /// named in reports and disabled by id.
     #[must_use]
     pub fn new(plugin_root: PathBuf, kind: PluginKind, source: String, error: PluginError) -> Self {
+        let (plugin_id, default_enabled) = read_manifest_identity(&plugin_root)
+            .map_or((None, false), |(name, default_enabled)| {
+                (Some(plugin_id(&name, kind.marketplace())), default_enabled)
+            });
         Self {
             plugin_root,
             kind,
             source,
             error: Box::new(error),
+            plugin_id,
+            default_enabled,
+            enabled_but_inactive: false,
         }
+    }
+
+    /// Uses the id recorded at install time, which is known even when the manifest
+    /// can no longer be read.
+    fn with_plugin_id(mut self, plugin_id: &str) -> Self {
+        self.plugin_id = Some(plugin_id.to_string());
+        self
     }
 
     #[must_use]
     pub fn error(&self) -> &PluginError {
         self.error.as_ref()
     }
+
+    /// The id of the plugin that failed to load, when it could be determined.
+    #[must_use]
+    pub fn plugin_id(&self) -> Option<&str> {
+        self.plugin_id.as_deref()
+    }
+
+    /// Whether the settings enable this plugin and no healthy copy of it loaded, i.e.
+    /// its hooks (including any `PreToolUse` guard), tools and lifecycle commands are
+    /// missing from the session instead of merely unused.
+    #[must_use]
+    pub fn is_enabled_but_inactive(&self) -> bool {
+        self.enabled_but_inactive
+    }
+}
+
+/// Reads `name` and `defaultEnabled` from a manifest that may otherwise be invalid.
+fn read_manifest_identity(root: &Path) -> Option<(String, bool)> {
+    let contents = fs::read_to_string(plugin_manifest_path(root).ok()?).ok()?;
+    let manifest = serde_json::from_str::<Value>(&contents).ok()?;
+    let name = manifest.get("name")?.as_str()?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    let default_enabled = manifest
+        .get("defaultEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some((name.to_string(), default_enabled))
 }
 
 impl Display for PluginLoadFailure {
@@ -697,12 +774,25 @@ impl Display for PluginLoadFailure {
 pub struct PluginRegistryReport {
     registry: PluginRegistry,
     failures: Vec<PluginLoadFailure>,
+    external_directory_ids: BTreeSet<String>,
 }
 
 impl PluginRegistryReport {
     #[must_use]
     pub fn new(registry: PluginRegistry, failures: Vec<PluginLoadFailure>) -> Self {
-        Self { registry, failures }
+        Self {
+            registry,
+            failures,
+            external_directory_ids: BTreeSet::new(),
+        }
+    }
+
+    /// Whether the plugin was loaded in place from one of the configured
+    /// `external_dirs`. Such plugins can be enabled or disabled, but the manager does
+    /// not own their files, so they cannot be updated or uninstalled through it.
+    #[must_use]
+    pub fn is_external_directory_plugin(&self, plugin_id: &str) -> bool {
+        self.external_directory_ids.contains(plugin_id)
     }
 
     #[must_use]
@@ -731,6 +821,13 @@ impl PluginRegistryReport {
         } else {
             Err(PluginError::LoadFailures(self.failures))
         }
+    }
+
+    /// Splits the report into the registry of plugins that loaded and the failures,
+    /// for callers that keep working with the healthy plugins and report the rest.
+    #[must_use]
+    pub fn into_parts(self) -> (PluginRegistry, Vec<PluginLoadFailure>) {
+        (self.registry, self.failures)
     }
 }
 
@@ -789,14 +886,31 @@ impl PluginRegistry {
         self.plugins.iter().map(RegisteredPlugin::summary).collect()
     }
 
+    /// Hooks of all enabled plugins as shell command lines, ready for `sh -c`.
+    ///
+    /// Path entries from a manifest are resolved to absolute paths at load time; here
+    /// they are quoted (so paths with spaces or quotes survive the shell) and scripts
+    /// without the executable bit are run through `sh`.
     pub fn aggregated_hooks(&self) -> Result<PluginHooks, PluginError> {
-        self.plugins
+        let hooks = self
+            .plugins
             .iter()
             .filter(|plugin| plugin.is_enabled())
             .try_fold(PluginHooks::default(), |acc, plugin| {
                 plugin.validate()?;
-                Ok(acc.merged_with(plugin.hooks()))
-            })
+                Ok::<_, PluginError>(acc.merged_with(plugin.hooks()))
+            })?;
+        let to_command_lines = |entries: Vec<String>| -> Vec<String> {
+            entries
+                .iter()
+                .map(|entry| hook_command_line(entry))
+                .collect()
+        };
+        Ok(PluginHooks {
+            pre_tool_use: to_command_lines(hooks.pre_tool_use),
+            post_tool_use: to_command_lines(hooks.post_tool_use),
+            post_tool_use_failure: to_command_lines(hooks.post_tool_use_failure),
+        })
     }
 
     pub fn aggregated_tools(&self) -> Result<Vec<PluginTool>, PluginError> {
@@ -820,24 +934,38 @@ impl PluginRegistry {
         Ok(tools)
     }
 
+    /// Runs the init lifecycle of every enabled plugin in id order. If one fails, the
+    /// plugins that were already initialized are shut down again (in reverse order)
+    /// before the error is returned, so a failed start never leaks running plugins.
     pub fn initialize(&self) -> Result<(), PluginError> {
+        let mut initialized = Vec::new();
         for plugin in self.plugins.iter().filter(|plugin| plugin.is_enabled()) {
-            plugin.validate()?;
-            plugin.initialize()?;
+            if let Err(error) = plugin.validate().and_then(|()| plugin.initialize()) {
+                let mut errors = vec![error];
+                errors.extend(
+                    initialized
+                        .iter()
+                        .rev()
+                        .filter_map(|plugin: &&RegisteredPlugin| plugin.shutdown().err()),
+                );
+                return PluginError::aggregate(errors);
+            }
+            initialized.push(plugin);
         }
         Ok(())
     }
 
+    /// Runs the shutdown lifecycle of every enabled plugin in reverse id order. A
+    /// failing plugin does not stop the others; all failures are reported together.
     pub fn shutdown(&self) -> Result<(), PluginError> {
-        for plugin in self
-            .plugins
-            .iter()
-            .rev()
-            .filter(|plugin| plugin.is_enabled())
-        {
-            plugin.shutdown()?;
-        }
-        Ok(())
+        PluginError::aggregate(
+            self.plugins
+                .iter()
+                .rev()
+                .filter(|plugin| plugin.is_enabled())
+                .filter_map(|plugin| plugin.shutdown().err())
+                .collect(),
+        )
     }
 }
 
@@ -849,6 +977,17 @@ pub struct PluginManagerConfig {
     pub install_root: Option<PathBuf>,
     pub registry_path: Option<PathBuf>,
     pub bundled_root: Option<PathBuf>,
+    /// Settings files merged *before* the user settings file (e.g. the legacy
+    /// `~/.claw.json`). They cannot override what enable/disable write, but when one
+    /// defines `plugins.enabled` the merged config reads plugin states only from there.
+    pub base_settings_paths: Vec<PathBuf>,
+    /// Settings files merged *after* the user settings file, lowest precedence first
+    /// (e.g. a project's `.claw.json`, `.claw/settings.json`, `.claw/settings.local.json`).
+    /// A plugin state they pin overrides what enable/disable write to user settings.
+    pub override_settings_paths: Vec<PathBuf>,
+    /// Machine-local settings file that wins over every other scope. When a higher
+    /// scope pins a different state, enable/disable write here so the change applies.
+    pub local_settings_path: Option<PathBuf>,
 }
 
 impl PluginManagerConfig {
@@ -861,8 +1000,22 @@ impl PluginManagerConfig {
             install_root: None,
             registry_path: None,
             bundled_root: None,
+            base_settings_paths: Vec::new(),
+            override_settings_paths: Vec::new(),
+            local_settings_path: None,
         }
     }
+}
+
+/// Where an enable/disable was persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginStateChange {
+    /// Settings file the new state was written to.
+    pub settings_path: PathBuf,
+    /// A higher-precedence settings file that still pins a different state, so the
+    /// change does not take effect until that file is edited. Only set when no
+    /// [`PluginManagerConfig::local_settings_path`] is available to override it.
+    pub overridden_by: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -978,6 +1131,18 @@ pub enum PluginError {
     InvalidManifest(String),
     NotFound(String),
     CommandFailed(String),
+    /// Several independent failures, e.g. more than one plugin failing its lifecycle.
+    Multiple(Vec<PluginError>),
+}
+
+impl PluginError {
+    fn aggregate(mut errors: Vec<Self>) -> Result<(), Self> {
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.remove(0)),
+            _ => Err(Self::Multiple(errors)),
+        }
+    }
 }
 
 impl Display for PluginError {
@@ -1000,6 +1165,15 @@ impl Display for PluginError {
                         write!(f, "; ")?;
                     }
                     write!(f, "{failure}")?;
+                }
+                Ok(())
+            }
+            Self::Multiple(errors) => {
+                for (index, error) in errors.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, "; ")?;
+                    }
+                    write!(f, "{error}")?;
                 }
                 Ok(())
             }
@@ -1062,10 +1236,12 @@ impl PluginManager {
         self.plugin_registry_report()?.into_registry()
     }
 
+    /// Discovers every plugin, collecting per-plugin load failures in the report
+    /// instead of failing as a whole. Use [`PluginRegistryReport::into_registry`] for
+    /// the strict behaviour or [`PluginRegistryReport::into_parts`] to degrade.
     pub fn plugin_registry_report(&self) -> Result<PluginRegistryReport, PluginError> {
-        self.sync_bundled_plugins()?;
-
         let mut discovery = PluginDiscovery::default();
+        discovery.failures.extend(self.sync_bundled_plugins()?);
         discovery.plugins.extend(builtin_plugins());
 
         let installed = self.discover_installed_plugins_with_failures()?;
@@ -1073,9 +1249,16 @@ impl PluginManager {
 
         let external =
             self.discover_external_directory_plugins_with_failures(&discovery.plugins)?;
+        let external_directory_ids = external
+            .plugins
+            .iter()
+            .map(|plugin| plugin.metadata().id.clone())
+            .collect();
         discovery.extend(external);
 
-        Ok(self.build_registry_report(discovery))
+        let mut report = self.build_registry_report(discovery);
+        report.external_directory_ids = external_directory_ids;
+        Ok(report)
     }
 
     pub fn list_plugins(&self) -> Result<Vec<PluginSummary>, PluginError> {
@@ -1136,6 +1319,7 @@ impl PluginManager {
             source: install_source,
             installed_at_unix_ms: now,
             updated_at_unix_ms: now,
+            extra: Map::new(),
         };
 
         let mut registry = self.load_registry()?;
@@ -1151,22 +1335,79 @@ impl PluginManager {
         })
     }
 
-    pub fn enable(&mut self, plugin_id: &str) -> Result<(), PluginError> {
-        self.ensure_known_plugin(plugin_id)?;
-        self.write_enabled_state(plugin_id, Some(true))?;
-        self.config
-            .enabled_plugins
-            .insert(plugin_id.to_string(), true);
-        Ok(())
+    pub fn enable(&mut self, plugin_id: &str) -> Result<PluginStateChange, PluginError> {
+        self.set_enabled(plugin_id, true)
     }
 
-    pub fn disable(&mut self, plugin_id: &str) -> Result<(), PluginError> {
-        self.ensure_known_plugin(plugin_id)?;
-        self.write_enabled_state(plugin_id, Some(false))?;
+    pub fn disable(&mut self, plugin_id: &str) -> Result<PluginStateChange, PluginError> {
+        self.set_enabled(plugin_id, false)
+    }
+
+    /// Persists the plugin state in the scope that decides it: the user settings
+    /// file, unless a higher-precedence file pins a different state, in which case
+    /// the machine-local settings file (highest precedence) is written instead, or
+    /// the override is reported if no local file is configured.
+    fn set_enabled(
+        &mut self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<PluginStateChange, PluginError> {
+        self.ensure_known_plugin(plugin_id, enabled)?;
+        let pinned_by = self
+            .config
+            .override_settings_paths
+            .iter()
+            .rev()
+            .find_map(|path| {
+                pinned_plugin_state(path, plugin_id).map(|state| (path.clone(), state))
+            })
+            .filter(|(_, state)| *state != enabled)
+            .map(|(path, _)| path);
+        let (settings_path, overridden_by) = match (pinned_by, &self.config.local_settings_path) {
+            (Some(_), Some(local)) => (local.clone(), None),
+            (pinned_by, _) => (self.settings_path(), pinned_by),
+        };
+        let key_path = self.enabled_state_key_path();
+        update_settings_json(&settings_path, |root| {
+            let states = match key_path {
+                EnabledStateKey::EnabledPlugins => ensure_object(root, "enabledPlugins"),
+                EnabledStateKey::PluginsEnabled => {
+                    ensure_object(ensure_object(root, "plugins"), "enabled")
+                }
+            };
+            states.insert(plugin_id.to_string(), Value::Bool(enabled));
+        })?;
         self.config
             .enabled_plugins
-            .insert(plugin_id.to_string(), false);
-        Ok(())
+            .insert(plugin_id.to_string(), enabled);
+        Ok(PluginStateChange {
+            settings_path,
+            overridden_by,
+        })
+    }
+
+    /// The merged config reads plugin states from `plugins.enabled` as soon as any
+    /// scope defines it (ignoring `enabledPlugins` entirely), else from `enabledPlugins`.
+    fn enabled_state_key_path(&self) -> EnabledStateKey {
+        let uses_plugins_enabled = self
+            .config
+            .base_settings_paths
+            .iter()
+            .cloned()
+            .chain(std::iter::once(self.settings_path()))
+            .chain(self.config.override_settings_paths.iter().cloned())
+            .any(|path| {
+                read_settings_object(&path).is_some_and(|root| {
+                    root.get("plugins")
+                        .and_then(|plugins| plugins.get("enabled"))
+                        .is_some_and(Value::is_object)
+                })
+            });
+        if uses_plugins_enabled {
+            EnabledStateKey::PluginsEnabled
+        } else {
+            EnabledStateKey::EnabledPlugins
+        }
     }
 
     pub fn uninstall(&mut self, plugin_id: &str) -> Result<(), PluginError> {
@@ -1244,6 +1485,7 @@ impl PluginManager {
                 || install_path.display().to_string(),
                 |record| describe_install_source(&record.source),
             );
+            let recorded_id = matched_record.map(|record| record.id.clone());
             match load_plugin_definition(&install_path, kind, source.clone(), kind.marketplace()) {
                 Ok(plugin) => {
                     if seen_ids.insert(plugin.metadata().id.clone()) {
@@ -1252,12 +1494,14 @@ impl PluginManager {
                     }
                 }
                 Err(error) => {
-                    discovery.push_failure(PluginLoadFailure::new(
-                        install_path,
-                        kind,
-                        source,
-                        error,
-                    ));
+                    // Mark the path as seen so the registry pass below does not load
+                    // (and report) the same broken plugin a second time.
+                    seen_paths.insert(install_path.clone());
+                    let failure = PluginLoadFailure::new(install_path, kind, source, error);
+                    discovery.push_failure(match &recorded_id {
+                        Some(plugin_id) => failure.with_plugin_id(plugin_id),
+                        None => failure,
+                    });
                 }
             }
         }
@@ -1285,12 +1529,15 @@ impl PluginManager {
                     }
                 }
                 Err(error) => {
-                    discovery.push_failure(PluginLoadFailure::new(
-                        record.install_path.clone(),
-                        record.kind,
-                        source,
-                        error,
-                    ));
+                    discovery.push_failure(
+                        PluginLoadFailure::new(
+                            record.install_path.clone(),
+                            record.kind,
+                            source,
+                            error,
+                        )
+                        .with_plugin_id(&record.id),
+                    );
                 }
             }
         }
@@ -1345,11 +1592,16 @@ impl PluginManager {
     }
 
     pub fn installed_plugin_registry_report(&self) -> Result<PluginRegistryReport, PluginError> {
-        self.sync_bundled_plugins()?;
-        Ok(self.build_registry_report(self.discover_installed_plugins_with_failures()?))
+        let mut discovery = PluginDiscovery::default();
+        discovery.failures.extend(self.sync_bundled_plugins()?);
+        discovery.extend(self.discover_installed_plugins_with_failures()?);
+        Ok(self.build_registry_report(discovery))
     }
 
-    fn sync_bundled_plugins(&self) -> Result<(), PluginError> {
+    /// Copies bundled plugins into the install root. A bundled source that fails to
+    /// load is reported as a failure instead of aborting the sync; its previously
+    /// synced copy (if any) is kept rather than pruned.
+    fn sync_bundled_plugins(&self) -> Result<Vec<PluginLoadFailure>, PluginError> {
         let bundled_root = self
             .config
             .bundled_root
@@ -1360,9 +1612,34 @@ impl PluginManager {
         let mut changed = false;
         let install_root = self.install_root();
         let mut active_bundled_ids = BTreeSet::new();
+        let mut failures = Vec::new();
 
         for source_root in bundled_plugins {
-            let manifest = load_plugin_from_directory(&source_root)?;
+            let manifest = match load_plugin_from_directory(&source_root) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    // Keep (do not prune) the copy synced from this source earlier.
+                    let broken_source = PluginInstallSource::LocalPath {
+                        path: source_root.clone(),
+                    };
+                    active_bundled_ids.extend(
+                        registry
+                            .plugins
+                            .values()
+                            .filter(|record| {
+                                record.kind == PluginKind::Bundled && record.source == broken_source
+                            })
+                            .map(|record| record.id.clone()),
+                    );
+                    failures.push(PluginLoadFailure::new(
+                        source_root.clone(),
+                        PluginKind::Bundled,
+                        source_root.display().to_string(),
+                        error,
+                    ));
+                    continue;
+                }
+            };
             let plugin_id = plugin_id(&manifest.name, BUNDLED_MARKETPLACE);
             active_bundled_ids.insert(plugin_id.clone());
             let install_path = install_root.join(sanitize_plugin_id(&plugin_id));
@@ -1403,6 +1680,9 @@ impl PluginManager {
                     source: PluginInstallSource::LocalPath { path: source_root },
                     installed_at_unix_ms,
                     updated_at_unix_ms: now,
+                    extra: existing_record
+                        .map(|record| record.extra.clone())
+                        .unwrap_or_default(),
                 },
             );
             changed = true;
@@ -1430,7 +1710,7 @@ impl PluginManager {
             self.store_registry(&registry)?;
         }
 
-        Ok(())
+        Ok(failures)
     }
 
     fn is_enabled(&self, metadata: &PluginMetadata) -> bool {
@@ -1444,13 +1724,28 @@ impl PluginManager {
             })
     }
 
-    fn ensure_known_plugin(&self, plugin_id: &str) -> Result<(), PluginError> {
-        if self.plugin_registry()?.contains(plugin_id) {
-            Ok(())
-        } else {
-            Err(PluginError::NotFound(format!(
+    fn ensure_known_plugin(&self, plugin_id: &str, enabling: bool) -> Result<(), PluginError> {
+        // Use the degraded report: a broken plugin elsewhere must not block toggling
+        // a healthy one.
+        let report = self.plugin_registry_report()?;
+        if report.registry().contains(plugin_id) {
+            return Ok(());
+        }
+        // A plugin that fails to load can still be disabled (silencing its load
+        // warning), but enabling it would claim a state that cannot take effect.
+        match report
+            .failures()
+            .iter()
+            .find(|failure| failure.plugin_id() == Some(plugin_id))
+        {
+            Some(_) if !enabling => Ok(()),
+            Some(failure) => Err(PluginError::CommandFailed(format!(
+                "plugin `{plugin_id}` cannot be enabled because it fails to load: {}",
+                failure.error()
+            ))),
+            None => Err(PluginError::NotFound(format!(
                 "plugin `{plugin_id}` is not installed or discoverable"
-            )))
+            ))),
         }
     }
 
@@ -1467,12 +1762,10 @@ impl PluginManager {
     }
 
     fn store_registry(&self, registry: &InstalledPluginRegistry) -> Result<(), PluginError> {
-        let path = self.registry_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, serde_json::to_string_pretty(registry)?)?;
-        Ok(())
+        write_file_atomically(
+            &self.registry_path(),
+            serde_json::to_string_pretty(registry)?.as_bytes(),
+        )
     }
 
     fn write_enabled_state(
@@ -1498,19 +1791,32 @@ impl PluginManager {
     }
 
     fn build_registry_report(&self, discovery: PluginDiscovery) -> PluginRegistryReport {
-        PluginRegistryReport::new(
-            PluginRegistry::new(
-                discovery
-                    .plugins
-                    .into_iter()
-                    .map(|plugin| {
-                        let enabled = self.is_enabled(plugin.metadata());
-                        RegisteredPlugin::new(plugin, enabled)
-                    })
-                    .collect(),
-            ),
-            discovery.failures,
-        )
+        let registry = PluginRegistry::new(
+            discovery
+                .plugins
+                .into_iter()
+                .map(|plugin| {
+                    let enabled = self.is_enabled(plugin.metadata());
+                    RegisteredPlugin::new(plugin, enabled)
+                })
+                .collect(),
+        );
+        let mut failures = discovery.failures;
+        for failure in &mut failures {
+            failure.enabled_but_inactive = failure.plugin_id.as_deref().is_some_and(|id| {
+                !registry.contains(id)
+                    && self
+                        .config
+                        .enabled_plugins
+                        .get(id)
+                        .copied()
+                        .unwrap_or(match failure.kind {
+                            PluginKind::External => false,
+                            PluginKind::Builtin | PluginKind::Bundled => failure.default_enabled,
+                        })
+            });
+        }
+        PluginRegistryReport::new(registry, failures)
     }
 }
 
@@ -1648,7 +1954,7 @@ fn build_plugin_manifest(
         &mut errors,
     );
     let tools = build_manifest_tools(root, raw.tools, &mut errors);
-    let commands = build_manifest_commands(root, raw.commands, &mut errors);
+    let commands = build_manifest_commands(raw.commands, &mut errors);
 
     if !errors.is_empty() {
         return Err(PluginError::ManifestValidation(errors));
@@ -1780,7 +2086,6 @@ fn build_manifest_tools(
 }
 
 fn build_manifest_commands(
-    root: &Path,
     commands: Vec<PluginCommandManifest>,
     errors: &mut Vec<PluginManifestValidationError>,
 ) -> Vec<PluginCommandManifest> {
@@ -1811,14 +2116,14 @@ fn build_manifest_commands(
                 name: Some(name.clone()),
             });
         }
+        // Commands are metadata only (see `PluginCommandManifest`): their target is never
+        // executed, so only its presence is checked, not that the file exists.
         if command.command.trim().is_empty() {
             errors.push(PluginManifestValidationError::EmptyEntryField {
                 kind: "command",
                 field: "command",
                 name: Some(name.clone()),
             });
-        } else {
-            validate_command_entry(root, &command.command, "command", errors);
         }
         validated.push(command);
     }
@@ -2002,6 +2307,48 @@ fn is_literal_command(entry: &str) -> bool {
     !entry.starts_with("./") && !entry.starts_with("../") && !Path::new(entry).is_absolute()
 }
 
+/// Turns a resolved hook entry into a shell command line. Literal commands are
+/// already shell syntax; path entries become a quoted path (see [`path_command_line`]).
+fn hook_command_line(entry: &str) -> String {
+    if is_literal_command(entry) {
+        entry.to_string()
+    } else {
+        path_command_line(Path::new(entry))
+    }
+}
+
+/// Shell command line that runs the file at `path`: executables run directly (so any
+/// shebang interpreter or binary works) and other files are handed to `sh`, so plain
+/// scripts without the executable bit keep working. The path is always quoted.
+pub(crate) fn path_command_line(path: &Path) -> String {
+    let display = path.display().to_string();
+    if cfg!(windows) {
+        format!("\"{display}\"")
+    } else if is_executable_file(path) {
+        shell_quote(&display)
+    } else {
+        format!("sh {}", shell_quote(&display))
+    }
+}
+
+/// POSIX single-quote escaping: `it's` becomes `'it'\''s'`.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(_path: &Path) -> bool {
+    false
+}
+
 fn run_lifecycle_commands(
     metadata: &PluginMetadata,
     lifecycle: &PluginLifecycle,
@@ -2013,23 +2360,23 @@ fn run_lifecycle_commands(
     }
 
     for command in commands {
-        let mut process = if Path::new(command).exists() {
-            if cfg!(windows) {
-                let mut process = Command::new("cmd");
-                process.arg("/C").arg(command);
-                process
-            } else {
-                let mut process = Command::new("sh");
-                process.arg(command);
-                process
-            }
-        } else if cfg!(windows) {
+        let mut process = if cfg!(windows) {
             let mut process = Command::new("cmd");
             process.arg("/C").arg(command);
             process
         } else {
+            // A path runs through the same quoted command line as hooks: executables
+            // (python scripts, binaries, ...) are exec'd by the shell, which also runs
+            // an executable file without a shebang as a shell script (ENOEXEC), and
+            // other files are handed to `sh`.
+            let path = Path::new(command);
+            let command_line = if path.exists() {
+                path_command_line(path)
+            } else {
+                command.clone()
+            };
             let mut process = Command::new("sh");
-            process.arg("-c").arg(command);
+            process.arg("-c").arg(command_line);
             process
         };
         if let Some(root) = &metadata.root {
@@ -2059,7 +2406,21 @@ fn run_lifecycle_commands(
 fn resolve_local_source(source: &str) -> Result<PathBuf, PluginError> {
     let path = PathBuf::from(source);
     if path.exists() {
-        Ok(path)
+        // Store an absolute path: the source is re-read by `update`, which may run
+        // from a different working directory than the original install. Only the
+        // parent is canonicalized, so a symlinked source (e.g. `plugin-current`) is
+        // kept as named and `update` follows where the link points at that time.
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                Ok(fs::canonicalize(parent)?.join(name))
+            }
+            _ => Ok(fs::canonicalize(&path)?),
+        }
     } else {
         Err(PluginError::NotFound(format!(
             "plugin source `{source}` was not found"
@@ -2193,8 +2554,108 @@ fn update_settings_json(
         ))
     })?;
     update(object);
-    fs::write(path, serde_json::to_string_pretty(&root)?)?;
-    Ok(())
+    write_file_atomically(path, serde_json::to_string_pretty(&root)?.as_bytes())
+}
+
+/// Replaces `path` with `contents` atomically: the data goes to a uniquely named temp
+/// file next to the target, which is then renamed over it, so readers never see a
+/// truncated or half-written file and concurrent writers never share a temp file.
+/// A symlinked target (e.g. managed dotfiles) is written through, not replaced, and the
+/// existing file's permissions are kept.
+fn write_file_atomically(path: &Path, contents: &[u8]) -> Result<(), PluginError> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let target = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    };
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = target.file_name().map_or_else(
+        || "file".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos()),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let result = (|| -> std::io::Result<()> {
+        let mut file = create_atomic_temp_file(&target, &temp_path)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&temp_path, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    Ok(result?)
+}
+
+/// Creates the temp file for [`write_file_atomically`] with the target's permissions
+/// already in place. Applying them only after writing would leave the contents (e.g.
+/// API keys in `settings.json`) readable under the default 0644 for a moment, and an
+/// fd opened in that window keeps its access. On Unix the file is created with the
+/// target's mode (narrowed further by the umask), then set to exactly that mode.
+fn create_atomic_temp_file(target: &Path, temp_path: &Path) -> std::io::Result<fs::File> {
+    let target_permissions = fs::metadata(target)
+        .ok()
+        .map(|metadata| metadata.permissions());
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(permissions) = &target_permissions {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        options.mode(permissions.mode() & 0o7777);
+    }
+    let file = options.open(temp_path)?;
+    if let Some(permissions) = target_permissions {
+        file.set_permissions(permissions)?;
+    }
+    Ok(file)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnabledStateKey {
+    EnabledPlugins,
+    PluginsEnabled,
+}
+
+fn read_settings_object(path: &Path) -> Option<Map<String, Value>> {
+    let contents = fs::read_to_string(path).ok()?;
+    match serde_json::from_str::<Value>(&contents).ok()? {
+        Value::Object(root) => Some(root),
+        _ => None,
+    }
+}
+
+/// The state a settings file pins for `plugin_id`, via `enabledPlugins` or
+/// `plugins.enabled` (the latter wins when both are present, like the config loader).
+fn pinned_plugin_state(path: &Path, plugin_id: &str) -> Option<bool> {
+    let root = read_settings_object(path)?;
+    let from_plugins_enabled = root
+        .get("plugins")
+        .and_then(|plugins| plugins.get("enabled"))
+        .and_then(|enabled| enabled.get(plugin_id))
+        .and_then(Value::as_bool);
+    from_plugins_enabled.or_else(|| {
+        root.get("enabledPlugins")
+            .and_then(|enabled| enabled.get(plugin_id))
+            .and_then(Value::as_bool)
+    })
 }
 
 fn ensure_object<'a>(root: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
@@ -2615,14 +3076,51 @@ mod tests {
                     PluginManifestValidationError::PathIsDirectory { kind, path }
                     if *kind == "tool" && path.ends_with(Path::new("tools/tool-dir"))
                 )));
-                assert!(errors.iter().any(|error| matches!(
+                // Manifest `commands` are metadata only (never executed), so their
+                // `command` path is not required to exist or to be a file.
+                assert!(!errors.iter().any(|error| matches!(
                     error,
-                    PluginManifestValidationError::PathIsDirectory { kind, path }
-                    if *kind == "command" && path.ends_with(Path::new("commands/sync-dir"))
+                    PluginManifestValidationError::PathIsDirectory { kind, .. }
+                        | PluginManifestValidationError::MissingPath { kind, .. }
+                    if *kind == "command"
                 )));
             }
             other => panic!("expected manifest validation errors, got {other}"),
         }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn load_plugin_from_directory_does_not_require_files_for_metadata_only_commands() {
+        // given
+        let root = temp_dir("manifest-metadata-commands");
+        write_file(
+            root.join(MANIFEST_FILE_NAME).as_path(),
+            r#"{
+  "name": "metadata-commands",
+  "version": "1.0.0",
+  "description": "Commands are parsed but not loaded",
+  "commands": [
+    {"name": "sync", "description": "Sync command", "command": "./commands/missing.sh"},
+    {"name": "review", "description": "Review prompt", "command": "commands/review.md"}
+  ]
+}"#,
+        );
+
+        // when
+        let manifest = load_plugin_from_directory(&root);
+
+        // then
+        let manifest = manifest.expect("metadata-only commands should not require files");
+        assert_eq!(
+            manifest
+                .commands
+                .iter()
+                .map(|command| command.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sync", "review"]
+        );
 
         let _ = fs::remove_dir_all(root);
     }
@@ -2887,6 +3385,7 @@ mod tests {
                 },
                 installed_at_unix_ms: 1,
                 updated_at_unix_ms: 1,
+                extra: Map::new(),
             },
         );
         manager.store_registry(&registry).expect("store registry");
@@ -2947,6 +3446,7 @@ mod tests {
                 },
                 installed_at_unix_ms: 1,
                 updated_at_unix_ms: 1,
+                extra: Map::new(),
             },
         );
         manager.store_registry(&registry).expect("store registry");
@@ -2993,6 +3493,7 @@ mod tests {
                 },
                 installed_at_unix_ms: 1,
                 updated_at_unix_ms: 1,
+                extra: Map::new(),
             },
         );
         manager.store_registry(&registry).expect("store registry");
@@ -3075,6 +3576,279 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(bundled_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_records_canonical_absolute_path_for_relative_local_sources() {
+        // given
+        let config_home = temp_dir("relative-home");
+        let source_root = temp_dir("relative-source");
+        write_external_plugin(&source_root, "relative-demo", "1.0.0");
+        // Reach the source through a relative path from the (unchanged) process cwd.
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut relative_source = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            relative_source.push("..");
+        }
+        let relative_source =
+            relative_source.join(source_root.strip_prefix("/").expect("absolute temp dir"));
+        assert!(relative_source.is_relative());
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+
+        // when
+        manager
+            .install(relative_source.to_str().expect("utf8 path"))
+            .expect("install from relative path should succeed");
+
+        // then
+        let registry = manager.load_registry().expect("registry should load");
+        let record = registry
+            .plugins
+            .get("relative-demo@external")
+            .expect("installed record");
+        assert_eq!(
+            record.source,
+            PluginInstallSource::LocalPath {
+                path: fs::canonicalize(&source_root).expect("canonical source"),
+            }
+        );
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_from_a_symlinked_source_keeps_the_link_so_update_follows_it() {
+        // given: a "current" symlink pointing at the v1 checkout
+        let config_home = temp_dir("symlinked-source-home");
+        let sources = temp_dir("symlinked-source");
+        write_external_plugin(&sources.join("v1"), "linked-demo", "1.0.0");
+        write_external_plugin(&sources.join("v2"), "linked-demo", "2.0.0");
+        let current = sources.join("current");
+        std::os::unix::fs::symlink(sources.join("v1"), &current).expect("symlink");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(current.to_str().expect("utf8 path"))
+            .expect("install from symlink should succeed");
+
+        // when: the link moves on to v2
+        fs::remove_file(&current).expect("remove link");
+        std::os::unix::fs::symlink(sources.join("v2"), &current).expect("retarget symlink");
+        let update = manager
+            .update("linked-demo@external")
+            .expect("update should succeed");
+
+        // then
+        assert_eq!(update.new_version, "2.0.0");
+        let registry = manager.load_registry().expect("registry should load");
+        assert_eq!(
+            registry.plugins["linked-demo@external"].source,
+            PluginInstallSource::LocalPath {
+                path: fs::canonicalize(&sources)
+                    .expect("canonical sources")
+                    .join("current"),
+            }
+        );
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(sources);
+    }
+
+    #[test]
+    fn registry_rewrites_preserve_unknown_keys() {
+        // given
+        let config_home = temp_dir("registry-unknown-keys-home");
+        let first_source = temp_dir("registry-unknown-keys-first");
+        let second_source = temp_dir("registry-unknown-keys-second");
+        write_external_plugin(&first_source, "first", "1.0.0");
+        write_external_plugin(&second_source, "second", "1.0.0");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(first_source.to_str().expect("utf8 path"))
+            .expect("first install");
+        let registry_path = manager.registry_path();
+        let mut stored: Value =
+            serde_json::from_str(&fs::read_to_string(&registry_path).expect("registry"))
+                .expect("registry json");
+        stored["schemaVersion"] = Value::from(2);
+        stored["plugins"]["first@external"]["marketplaceUrl"] =
+            Value::from("https://plugins.example/first");
+        fs::write(&registry_path, stored.to_string()).expect("seed unknown keys");
+
+        // when
+        manager
+            .install(second_source.to_str().expect("utf8 path"))
+            .expect("second install rewrites the registry");
+
+        // then
+        let rewritten: Value =
+            serde_json::from_str(&fs::read_to_string(&registry_path).expect("registry"))
+                .expect("registry json");
+        assert_eq!(rewritten["schemaVersion"], 2);
+        assert_eq!(
+            rewritten["plugins"]["first@external"]["marketplaceUrl"],
+            "https://plugins.example/first"
+        );
+        assert!(rewritten["plugins"]["second@external"].is_object());
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(first_source);
+        let _ = fs::remove_dir_all(second_source);
+    }
+
+    #[test]
+    fn settings_updates_are_atomic_and_use_unique_temp_files() {
+        // given
+        let root = temp_dir("settings-atomic");
+        let settings_path = root.join(SETTINGS_FILE_NAME);
+        write_file(&settings_path, r#"{"model":"opus","custom":{"keep":true}}"#);
+        let padding = "p".repeat(512 * 1024);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let settings_path = settings_path.clone();
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut torn_reads = 0_usize;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(contents) = fs::read_to_string(&settings_path) {
+                        if serde_json::from_str::<Value>(&contents).is_err() {
+                            torn_reads += 1;
+                        }
+                    }
+                }
+                torn_reads
+            })
+        };
+
+        // when
+        let writers = (0..4)
+            .map(|writer| {
+                let settings_path = settings_path.clone();
+                let padding = padding.clone();
+                std::thread::spawn(move || {
+                    (0..25)
+                        .map(|round| {
+                            update_settings_json(&settings_path, |root| {
+                                root.insert("padding".to_string(), Value::from(padding.as_str()));
+                                ensure_object(root, "enabledPlugins").insert(
+                                    format!("writer-{writer}@external"),
+                                    Value::Bool(round % 2 == 0),
+                                );
+                            })
+                            .map_err(|error| error.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = writers
+            .into_iter()
+            .flat_map(|writer| writer.join().expect("writer thread"))
+            .collect::<Vec<_>>();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let torn_reads = reader.join().expect("reader thread");
+
+        // then
+        assert!(
+            results.iter().all(Result::is_ok),
+            "concurrent writers must not clobber each other's temp file: {:?}",
+            results.iter().find(|result| result.is_err())
+        );
+        assert_eq!(torn_reads, 0, "readers must never observe a partial file");
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).expect("settings"))
+                .expect("settings json");
+        assert_eq!(settings["model"], "opus");
+        assert_eq!(settings["custom"]["keep"], true);
+        let leftovers = fs::read_dir(&root)
+            .expect("settings dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != SETTINGS_FILE_NAME)
+            .collect::<Vec<_>>();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_updates_write_through_symlinks_and_keep_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // given
+        let root = temp_dir("settings-symlink");
+        let dotfiles = root.join("dotfiles");
+        let real_settings = dotfiles.join("claw-settings.json");
+        write_file(&real_settings, r#"{"model":"opus"}"#);
+        fs::set_permissions(&real_settings, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let config_home = root.join("config");
+        fs::create_dir_all(&config_home).expect("config home");
+        let settings_path = config_home.join(SETTINGS_FILE_NAME);
+        std::os::unix::fs::symlink(&real_settings, &settings_path).expect("symlink");
+
+        // when
+        update_settings_json(&settings_path, |root| {
+            ensure_object(root, "enabledPlugins")
+                .insert("demo@external".to_string(), Value::Bool(true));
+        })
+        .expect("update through symlink");
+
+        // then
+        assert!(fs::symlink_metadata(&settings_path)
+            .expect("settings metadata")
+            .file_type()
+            .is_symlink());
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(&real_settings).expect("settings"))
+                .expect("settings json");
+        assert_eq!(settings["model"], "opus");
+        assert_eq!(settings["enabledPlugins"]["demo@external"], true);
+        assert_eq!(
+            fs::metadata(&real_settings)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_temp_files_are_never_more_readable_than_the_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // given: a settings file locked down because it holds secrets
+        let root = temp_dir("settings-temp-mode");
+        let settings_path = root.join(SETTINGS_FILE_NAME);
+        write_file(&settings_path, r#"{"env":{"API_KEY":"secret"}}"#);
+        fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let temp_path = root.join(".settings.json.probe.tmp");
+        let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+
+        // when: the temp file is created, before any contents are written into it
+        let temp_file = create_atomic_temp_file(&settings_path, &temp_path).expect("temp file");
+
+        // then: nobody else can open it (an fd opened now would see the later writes)
+        assert_eq!(mode(&temp_path), 0o600);
+        drop(temp_file);
+        fs::remove_file(&temp_path).expect("remove probe");
+        update_settings_json(&settings_path, |root| {
+            ensure_object(root, "enabledPlugins")
+                .insert("demo@external".to_string(), Value::Bool(true));
+        })
+        .expect("settings update");
+        assert_eq!(mode(&settings_path), 0o600);
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3163,6 +3937,34 @@ mod tests {
     }
 
     #[test]
+    fn plugin_registry_report_marks_external_directory_plugins() {
+        // given
+        let config_home = temp_dir("external-marker-home");
+        let external_root = temp_dir("external-marker-dir");
+        let source_root = temp_dir("external-marker-source");
+        write_external_plugin(&external_root.join("in-place"), "in-place", "1.0.0");
+        write_external_plugin(&source_root, "installed", "1.0.0");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_root.clone()];
+        let mut manager = PluginManager::new(config);
+        manager
+            .install(source_root.to_str().expect("utf8 path"))
+            .expect("install should succeed");
+
+        // when
+        let report = manager.plugin_registry_report().expect("report");
+
+        // then
+        assert!(report.is_external_directory_plugin("in-place@external"));
+        assert!(!report.is_external_directory_plugin("installed@external"));
+        assert!(report.registry().contains("installed@external"));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(external_root);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
     fn installed_plugin_registry_report_collects_load_failures_from_install_root() {
         // given
         let config_home = temp_dir("installed-report-home");
@@ -3187,6 +3989,301 @@ mod tests {
         assert!(report.failures()[0]
             .plugin_root
             .ends_with(Path::new("broken")));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(bundled_root);
+    }
+
+    #[test]
+    fn enable_and_disable_ignore_unrelated_broken_plugins() {
+        // given
+        let config_home = temp_dir("toggle-broken-home");
+        let source_root = temp_dir("toggle-broken-source");
+        write_external_plugin(&source_root, "healthy", "1.0.0");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(source_root.to_str().expect("utf8 path"))
+            .expect("install should succeed");
+        write_broken_plugin(
+            &manager.install_root().join("broken-disabled"),
+            "broken-disabled",
+        );
+
+        // when
+        let disabled = manager.disable("healthy@external");
+        let enabled = manager.enable("healthy@external");
+        let report = manager
+            .plugin_registry_report()
+            .expect("report should build");
+
+        // then
+        assert!(disabled.is_ok(), "{disabled:?}");
+        assert!(enabled.is_ok(), "{enabled:?}");
+        assert!(report.registry().contains("healthy@external"));
+        assert_eq!(report.failures().len(), 1);
+        assert!(report.failures()[0]
+            .plugin_root
+            .ends_with(Path::new("broken-disabled")));
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[test]
+    fn broken_plugins_can_be_disabled_by_id_and_are_flagged_while_enabled() {
+        // given: an enabled guard plugin whose hook file has gone missing, and a
+        // broken plugin that is disabled anyway
+        let config_home = temp_dir("broken-toggle-by-id-home");
+        let external_dir = temp_dir("broken-toggle-by-id-external");
+        write_broken_plugin(&external_dir.join("guard"), "guard");
+        write_broken_plugin(&external_dir.join("idle"), "idle");
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.external_dirs = vec![external_dir.clone()];
+        config
+            .enabled_plugins
+            .insert("guard@external".to_string(), true);
+        let mut manager = PluginManager::new(config);
+        let is_inactive = |report: &PluginRegistryReport, plugin_id: &str| {
+            report
+                .failures()
+                .iter()
+                .find(|failure| failure.plugin_id() == Some(plugin_id))
+                .unwrap_or_else(|| panic!("failure for {plugin_id}"))
+                .is_enabled_but_inactive()
+        };
+
+        // when
+        let before = manager.plugin_registry_report().expect("report");
+        let enabled = manager.enable("idle@external");
+        let disabled = manager.disable("guard@external");
+        let after = manager.plugin_registry_report().expect("report");
+
+        // then
+        assert!(is_inactive(&before, "guard@external"));
+        assert!(!is_inactive(&before, "idle@external"));
+        assert!(
+            matches!(&enabled, Err(PluginError::CommandFailed(message)) if message.contains("fails to load")),
+            "{enabled:?}"
+        );
+        assert!(disabled.is_ok(), "{disabled:?}");
+        assert_eq!(
+            read_json(&manager.settings_path())["enabledPlugins"]["guard@external"],
+            false
+        );
+        assert!(
+            !is_inactive(&after, "guard@external"),
+            "once disabled, the broken plugin is only reported"
+        );
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(external_dir);
+    }
+
+    #[test]
+    fn an_installed_plugin_that_breaks_is_reported_once_under_its_recorded_id() {
+        // given: an installed (and therefore enabled) plugin whose hook file is deleted
+        let config_home = temp_dir("installed-breaks-home");
+        let source_root = temp_dir("installed-breaks-source");
+        write_external_plugin(&source_root, "fragile", "1.0.0");
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        let install = manager
+            .install(source_root.to_str().expect("utf8 path"))
+            .expect("install should succeed");
+        fs::remove_file(install.install_path.join("hooks").join("pre.sh")).expect("break hook");
+
+        // when
+        let report = manager.plugin_registry_report().expect("report");
+
+        // then
+        let failures = report
+            .failures()
+            .iter()
+            .filter(|failure| failure.plugin_root == install.install_path)
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].plugin_id(), Some("fragile@external"));
+        assert!(failures[0].is_enabled_but_inactive());
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    fn scoped_manager(root: &Path, project_settings: &str, with_local: bool) -> PluginManager {
+        let bundled_root = root.join("bundled");
+        write_bundled_plugin(&bundled_root.join("starter"), "starter", "0.1.0", false);
+        write_file(
+            &root.join("project").join("settings.json"),
+            project_settings,
+        );
+        let mut config = PluginManagerConfig::new(root.join("home"));
+        config.bundled_root = Some(bundled_root);
+        config.override_settings_paths = vec![
+            root.join("project").join("settings.json"),
+            root.join("project").join("settings.local.json"),
+        ];
+        config.local_settings_path =
+            with_local.then(|| root.join("project").join("settings.local.json"));
+        PluginManager::new(config)
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).expect("settings file")).expect("json")
+    }
+
+    #[test]
+    fn plugin_toggles_write_the_local_scope_when_a_project_pin_would_win() {
+        // given
+        let root = temp_dir("scope-local");
+        let mut manager = scoped_manager(
+            &root,
+            r#"{"enabledPlugins":{"starter@bundled":true}}"#,
+            true,
+        );
+
+        // when
+        let disabled = manager.disable("starter@bundled").expect("disable");
+        let enabled = manager.enable("starter@bundled").expect("enable");
+
+        // then
+        let local = root.join("project").join("settings.local.json");
+        assert_eq!(disabled.settings_path, local);
+        assert_eq!(disabled.overridden_by, None);
+        assert_eq!(
+            enabled.settings_path, local,
+            "the local entry now pins the state, so it keeps being the one to update"
+        );
+        assert_eq!(read_json(&local)["enabledPlugins"]["starter@bundled"], true);
+        assert_eq!(
+            read_json(&root.join("project").join("settings.json"))["enabledPlugins"]
+                ["starter@bundled"],
+            true
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_toggles_report_an_override_when_no_local_scope_is_available() {
+        // given
+        let root = temp_dir("scope-report");
+        let mut manager = scoped_manager(
+            &root,
+            r#"{"enabledPlugins":{"starter@bundled":true}}"#,
+            false,
+        );
+
+        // when
+        let disabled = manager.disable("starter@bundled").expect("disable");
+        let enabled = manager.enable("starter@bundled").expect("enable");
+
+        // then
+        assert_eq!(disabled.settings_path, manager.settings_path());
+        assert_eq!(
+            disabled.overridden_by,
+            Some(root.join("project").join("settings.json"))
+        );
+        assert_eq!(
+            enabled.overridden_by, None,
+            "the project pin agrees with enable, so nothing overrides it"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_toggles_use_plugins_enabled_when_a_scope_defines_it() {
+        // given
+        let root = temp_dir("scope-plugins-enabled");
+        let mut manager = scoped_manager(
+            &root,
+            r#"{"plugins":{"enabled":{"other@external":true}}}"#,
+            true,
+        );
+
+        // when
+        let enabled = manager.enable("starter@bundled").expect("enable");
+
+        // then
+        assert_eq!(enabled.settings_path, manager.settings_path());
+        let user = read_json(&manager.settings_path());
+        assert_eq!(user["plugins"]["enabled"]["starter@bundled"], true);
+        assert!(user.get("enabledPlugins").is_none(), "{user}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_toggles_use_plugins_enabled_when_a_base_scope_defines_it() {
+        // given: only the legacy user file (merged before settings.json) uses it
+        let root = temp_dir("scope-base-plugins-enabled");
+        let legacy = root.join("legacy.claw.json");
+        write_file(
+            &legacy,
+            r#"{"plugins":{"enabled":{"other@external":true}}}"#,
+        );
+        let mut manager = scoped_manager(&root, "{}", true);
+        manager.config.base_settings_paths = vec![legacy.clone()];
+
+        // when
+        let disabled = manager.disable("starter@bundled").expect("disable");
+
+        // then
+        assert_eq!(disabled.settings_path, manager.settings_path());
+        let user = read_json(&manager.settings_path());
+        assert_eq!(user["plugins"]["enabled"]["starter@bundled"], false);
+        assert!(user.get("enabledPlugins").is_none(), "{user}");
+        assert_eq!(
+            fs::read_to_string(&legacy).expect("legacy"),
+            r#"{"plugins":{"enabled":{"other@external":true}}}"#,
+            "the lower-precedence file is only read"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn broken_bundled_plugin_sources_are_reported_instead_of_aborting() {
+        // given
+        let config_home = temp_dir("bundled-broken-home");
+        let bundled_root = temp_dir("bundled-broken-root");
+        write_bundled_plugin(&bundled_root.join("starter"), "starter", "0.1.0", false);
+        write_bundled_plugin(&bundled_root.join("helper"), "helper", "0.1.0", false);
+        let mut config = PluginManagerConfig::new(&config_home);
+        config.bundled_root = Some(bundled_root.clone());
+        let manager = PluginManager::new(config);
+        manager
+            .plugin_registry_report()
+            .expect("initial bundled sync should succeed");
+        // A later bundled release ships a broken copy of `helper`.
+        write_broken_plugin(&bundled_root.join("helper"), "helper");
+
+        // when
+        let report = manager
+            .plugin_registry_report()
+            .expect("a broken bundled source must not abort discovery");
+        let installed = manager
+            .installed_plugin_registry_report()
+            .expect("installed report should build");
+
+        // then
+        assert!(report.registry().contains("starter@bundled"));
+        assert!(
+            report.registry().contains("helper@bundled"),
+            "the previously synced copy of helper keeps working"
+        );
+        assert!(report
+            .failures()
+            .iter()
+            .any(|failure| failure.plugin_root == bundled_root.join("helper")));
+        assert!(installed
+            .failures()
+            .iter()
+            .any(|failure| failure.plugin_root == bundled_root.join("helper")));
+        assert!(manager
+            .load_registry()
+            .expect("registry")
+            .plugins
+            .contains_key("helper@bundled"));
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(bundled_root);
@@ -3269,6 +4366,89 @@ mod tests {
         let _ = fs::remove_dir_all(source_root);
     }
 
+    fn lifecycle_registry(root: &Path, log: &Path, failing: &[(&str, &str)]) -> PluginRegistry {
+        let plugins = ["alpha", "bravo", "charlie"]
+            .into_iter()
+            .map(|name| {
+                let plugin_root = root.join(name);
+                for phase in ["init", "shutdown"] {
+                    let exit = if failing.contains(&(name, phase)) {
+                        "exit 1"
+                    } else {
+                        "exit 0"
+                    };
+                    write_file(
+                        &plugin_root.join("lifecycle").join(format!("{phase}.sh")),
+                        &format!(
+                            "#!/bin/sh\nprintf '{phase} {name}\\n' >> '{}'\n{exit}\n",
+                            log.display()
+                        ),
+                    );
+                }
+                write_file(
+                    &plugin_root.join(MANIFEST_FILE_NAME),
+                    &format!(
+                        r#"{{"name":"{name}","version":"1.0.0","description":"lifecycle order","lifecycle":{{"Init":["./lifecycle/init.sh"],"Shutdown":["./lifecycle/shutdown.sh"]}}}}"#
+                    ),
+                );
+                let definition = load_plugin_definition(
+                    &plugin_root,
+                    PluginKind::External,
+                    plugin_root.display().to_string(),
+                    EXTERNAL_MARKETPLACE,
+                )
+                .expect("lifecycle plugin should load");
+                RegisteredPlugin::new(definition, true)
+            })
+            .collect();
+        PluginRegistry::new(plugins)
+    }
+
+    #[test]
+    fn plugin_registry_shutdown_runs_every_plugin_and_aggregates_failures() {
+        // given
+        let root = temp_dir("lifecycle-shutdown-all");
+        let log = root.join("lifecycle.log");
+        let registry = lifecycle_registry(&root, &log, &[("bravo", "shutdown")]);
+
+        // when
+        let error = registry
+            .shutdown()
+            .expect_err("failing shutdown should be reported");
+
+        // then
+        assert!(error.to_string().contains("bravo@external"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&log).expect("log"),
+            "shutdown charlie\nshutdown bravo\nshutdown alpha\n"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_registry_initialize_failure_shuts_down_already_initialized_plugins() {
+        // given
+        let root = temp_dir("lifecycle-init-rollback");
+        let log = root.join("lifecycle.log");
+        let registry = lifecycle_registry(&root, &log, &[("bravo", "init")]);
+
+        // when
+        let error = registry
+            .initialize()
+            .expect_err("failing init should be reported");
+
+        // then
+        assert!(error.to_string().contains("bravo@external"), "{error}");
+        assert_eq!(
+            fs::read_to_string(&log).expect("log"),
+            "init alpha\ninit bravo\nshutdown alpha\n",
+            "alpha was initialized and must be shut down; charlie never started"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn aggregates_and_executes_plugin_tools() {
         let config_home = temp_dir("tool-home");
@@ -3295,6 +4475,189 @@ mod tests {
 
         let _ = fs::remove_dir_all(config_home);
         let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        write_file(path, contents);
+        let mut permissions = fs::metadata(path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions).expect("chmod");
+    }
+
+    #[cfg(unix)]
+    fn script_tool(root: &Path, name: &str, script: &str) -> PluginTool {
+        let script_path = root.join("tools").join(format!("{name}.sh"));
+        write_executable(&script_path, script);
+        PluginTool::new(
+            "io-demo@external",
+            "io-demo",
+            PluginToolDefinition {
+                name: name.to_string(),
+                description: None,
+                input_schema: serde_json::json!({ "type": "object" }),
+            },
+            script_path.display().to_string(),
+            Vec::new(),
+            PluginToolPermission::WorkspaceWrite,
+            Some(root.to_path_buf()),
+        )
+    }
+
+    #[cfg(unix)]
+    fn execute_with_deadline(tool: &PluginTool, input: &Value) -> Result<String, String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let tool = tool.clone();
+        let input = input.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(tool.execute(&input).map_err(|error| error.to_string()));
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| Err("plugin tool did not finish (pipe deadlock)".to_string()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_tools_survive_large_inputs_and_tools_that_ignore_stdin() {
+        // given
+        let root = temp_dir("tool-io");
+        let reader = script_tool(
+            &root,
+            "reader",
+            "#!/bin/sh\nprintf '%s:%s' \"${CLAWD_TOOL_INPUT_OMITTED:-0}\" \"$(wc -c)\"\n",
+        );
+        let ignorer = script_tool(&root, "ignorer", "#!/bin/sh\nprintf 'ignored stdin'\n");
+        let chatty = script_tool(
+            &root,
+            "chatty",
+            "#!/bin/sh\nhead -c 262144 /dev/zero | tr '\\0' 'y'\ncat >/dev/null\n",
+        );
+        let small = serde_json::json!({ "content": "hello" });
+        let medium = serde_json::json!({ "content": "m".repeat(100 * 1024) });
+        let huge = serde_json::json!({ "content": "x".repeat(512 * 1024) });
+
+        // when
+        let small_output = execute_with_deadline(&reader, &small);
+        let huge_output = execute_with_deadline(&reader, &huge);
+        let ignored_output = execute_with_deadline(&ignorer, &medium);
+        let chatty_output = execute_with_deadline(&chatty, &medium);
+
+        // then
+        assert_eq!(
+            small_output,
+            Ok(format!("0:{}", small.to_string().len())),
+            "small inputs keep CLAWD_TOOL_INPUT and still arrive on stdin"
+        );
+        assert_eq!(
+            huge_output,
+            Ok(format!("1:{}", huge.to_string().len())),
+            "inputs above the env cap are flagged and delivered on stdin only"
+        );
+        assert_eq!(ignored_output, Ok("ignored stdin".to_string()));
+        assert_eq!(chatty_output.map(|output| output.len()), Ok(262_144));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aggregated_hooks_are_shell_safe_for_spaced_and_non_executable_paths() {
+        // given
+        let config_home = temp_dir("hook quoting home");
+        let source_root = temp_dir("hook quoting source");
+        write_file(
+            &source_root.join("hooks").join("plain hook.sh"),
+            "printf 'plain hook ran'\n",
+        );
+        write_executable(
+            &source_root.join("hooks").join("it's python.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.stdout.write('python hook ran')\n",
+        );
+        write_file(
+            &source_root.join(MANIFEST_FILE_NAME),
+            r#"{"name":"quoting","version":"1.0.0","description":"hook quoting","hooks":{"PreToolUse":["./hooks/plain hook.sh","./hooks/it's python.py"]}}"#,
+        );
+        let mut manager = PluginManager::new(PluginManagerConfig::new(&config_home));
+        manager
+            .install(source_root.to_str().expect("utf8 path"))
+            .expect("install should succeed");
+
+        // when
+        let hooks = manager.aggregated_hooks().expect("hooks should aggregate");
+
+        // then
+        assert_eq!(hooks.pre_tool_use.len(), 2);
+        for (command, expected) in hooks
+            .pre_tool_use
+            .iter()
+            .zip(["plain hook ran", "python hook ran"])
+        {
+            // The runtime hook runner executes plugin hooks through `sh -c`.
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(command)
+                .output()
+                .expect("sh should start");
+            assert!(
+                output.status.success(),
+                "`{command}` failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        }
+
+        let _ = fs::remove_dir_all(config_home);
+        let _ = fs::remove_dir_all(source_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_path_commands_run_executables_directly_and_scripts_through_sh() {
+        // given
+        let root = temp_dir("lifecycle direct exec");
+        write_executable(
+            &root.join("lifecycle").join("init.py"),
+            "#!/usr/bin/env python3\nwith open('lifecycle.log', 'a') as log:\n    log.write('init python\\n')\n",
+        );
+        // Executable but without a shebang: exec(2) refuses it (ENOEXEC); a shell
+        // runs such a file as a shell script, as `sh <path>` did before.
+        write_executable(
+            &root.join("lifecycle").join("init no shebang.sh"),
+            "printf 'init no shebang\\n' >> lifecycle.log\n",
+        );
+        write_file(
+            &root.join("lifecycle").join("shutdown.sh"),
+            "printf 'shutdown sh\\n' >> lifecycle.log\n",
+        );
+        write_file(
+            &root.join(MANIFEST_FILE_NAME),
+            r#"{"name":"direct","version":"1.0.0","description":"direct exec","lifecycle":{"Init":["./lifecycle/init.py","./lifecycle/init no shebang.sh"],"Shutdown":["./lifecycle/shutdown.sh"]}}"#,
+        );
+        let definition = load_plugin_definition(
+            &root,
+            PluginKind::External,
+            root.display().to_string(),
+            EXTERNAL_MARKETPLACE,
+        )
+        .expect("plugin should load");
+        let registry = PluginRegistry::new(vec![RegisteredPlugin::new(definition, true)]);
+
+        // when
+        let init = registry.initialize();
+        let shutdown = registry.shutdown();
+
+        // then
+        assert!(init.is_ok(), "{init:?}");
+        assert!(shutdown.is_ok(), "{shutdown:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("lifecycle.log")).expect("log"),
+            "init python\ninit no shebang\nshutdown sh\n"
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
